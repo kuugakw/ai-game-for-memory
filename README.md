@@ -14,6 +14,8 @@
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
 > 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
+>
+> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
 
 ---
 
@@ -30,6 +32,7 @@ MemoryHub（Rust 库 / agfm CLI）
    ├── 分类归档 archival  按粗分类整理后的档案（幂等、可重放）
    ├── 快照 snapshots     任意状态的精确存档 / 精确恢复
    ├── 知识库 knowledge   世界事实、NPC 设定、错误修复……可检索、可审查、可更新
+   ├── 事件 memory episodes 谁在何时何地做了什么：游戏时间、参与者、地点与重要度，可检索、可巩固为知识
    ├── 决策审查 decisions 高风险动作的正反合 + 可逆性 / 恢复路径闸门
    ├── 行为三态 behaviors 可复用、可完成、可退场的做事方法
    └── 上下文 context     有 token 上界的当前窗口，清空前自动存档
@@ -50,7 +53,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 118 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 123 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -69,9 +72,9 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH 会话日志修复、
 自动注入与上下文续接包。
 
-适用范围不同：插件管理**一个项目里多个对话**的长期协作记忆；本 crate 面向**一个游戏存档 / 一个 NPC /
-一个离线 Agent 实例**的可嵌入记忆。需要多实例 / 多角色时，由宿主为每个角色或存档开一个 workspace，
-在宿主层做范围与权限控制。后续是否增加显式的命名空间 / 作用域，见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+适用范围不同：插件管理**一个项目里多个对话**的长期协作记忆；本 crate 是可嵌入的记忆层。
+游戏事件（Episode）已有 `scope` 分区标签与游戏时间；知识卡片仍没有内建命名空间 / ACL，
+需要硬隔离时由宿主为角色或存档开不同 workspace，并在宿主层做范围与权限控制。
 
 ---
 
@@ -232,7 +235,7 @@ agfm -w save_001_memory doctor
 
 ---
 
-## 七层能力
+## 八层能力
 
 | 层 | 磁盘位置 | 作用 |
 |---|---|---|
@@ -240,6 +243,7 @@ agfm -w save_001_memory doctor
 | 分类归档 | `archival/<category>.jsonl` | 幂等、可重放的事务整理结果；每批带 `START_MARKER` 审计 |
 | 快照 | `snapshots/<id>.json` | 全量 JSON 状态 + 可选上下文；精确恢复 |
 | 知识库 | `knowledge/<stem>_<hash>.json` | 一条一句的结构化知识；JSON 是唯一事实来源 |
+| 游戏事件 | `episodes/<stem>_<hash>.json` | 游戏时间、作用域、参与者、地点、重要度；可检索并可巩固为知识证据 |
 | 决策 | `workflow/reviews/<decision_id>.json` | 正反理由、可逆性声明、结论与审计 |
 | 行为三态 | `workflow/behaviors/<stem>_<hash>.json` | `in_progress / done / retired` + `transitions.log` |
 | 上下文 | `context_state.json` | 有 token 上界的当前窗口 |
@@ -337,7 +341,74 @@ agfm -w save_001_memory doctor
 - `list_knowledge(Some(category))`、`knowledge_stats()` 查看内容；
 - 文件名用 `hashed_stem`（ASCII 脱敏 + 8 位哈希）**总是带哈希**，因此 `Foo` 与 `foo` 在大小写不敏感文件系统上也不会互相覆盖。
 
-### 5. 本地检索
+### 5. 游戏事件记忆 Episode（游戏线新增）
+
+知识卡回答“相信什么”，Episode 回答“何时、何地、谁经历了什么”。NPC 对话、承诺、目击和动作
+可以单独写入事件层，不会随上下文窗口淘汰，也不要求宿主自己全量读取归档 JSONL。
+
+```rust
+use ai_game_for_memory::{EpisodeRequest, EpisodeSearchOptions, RememberRequest};
+
+// game_time 是宿主定义的游戏内时钟（回合、分钟或任意单调整数），不是真实时间。
+let episode = hub.record_episode(
+    EpisodeRequest::new(120, "老约翰在酒馆答应今晚把仓库钥匙交给 Ellie")
+        .kind("promise")
+        .scope("save:slot-1/npc:ellie")
+        .participants(["老约翰", "Ellie"])
+        .location("酒馆")
+        .importance(5)
+        .tag("主线")
+        .source("dialogue-turn-42"),
+)?;
+
+let recent = hub.search_episodes(
+    "酒馆 仓库钥匙 答应",
+    &EpisodeSearchOptions::default()
+        .scope("save:slot-1/npc:ellie")
+        .participant("Ellie")
+        .game_time_range(100, 200)
+        .min_importance(4),
+)?;
+assert_eq!(recent[0].episode.episode_id, episode.episode_id);
+
+// 把事件巩固成知识卡片；事件 ID 自动进入 evidence（kind = "episode"）。
+hub.remember_from_episode(
+    &episode.episode_id,
+    RememberRequest::new("老约翰答应把仓库钥匙交给 Ellie", "world_facts")
+        .source("dialogue"),
+)?;
+```
+
+- **字段**：`game_time`、`summary` 必填；`kind` 默认 `event`、`scope` 默认 `world`、
+  `importance` 默认 3 且只接受 `1..=5`；可选 `participants / location / tags / source / details`；
+  `recorded_at` 是实际保存时间，与游戏内时间分开。`participants` / `tags` 会 trim 并在规范化后去重。
+- **记录**：`record_episode` 原子写 `episodes/<stem>_<hash>.json`，成功后才进入索引；默认 ID
+  `ep_<16hex>`，也可传 `episode_id`。事件只追加，重复显式 ID 返回 `InvalidInput`；
+  若目标文件存在但加载失败，返回 `Corrupt` 拒绝覆盖，保留取证机会。
+- **检索**：`search_episodes(query, &EpisodeSearchOptions::default())` 支持 `top_k`、`scope`、
+  必须全部出席的 `participant` 或 `participants([..])`、`location`、`kind`、
+  `game_time_range(from, to)`（闭区间）和 `min_importance`。作用域、参与者、地点、类型按
+  NFKC + 小写 + 压缩空白比较；地点 / 类型 / 作用域是“存在且相等”才通过。
+- **BM25 与排序**：在 `summary + kind + participants + location + tags` 上做本地词面检索，
+  `k1=1.2, b=0.75`，没有共同 token 返回空；同分按重要度、游戏时间、保存时间、ID。
+  空查询是浏览：返回过滤后的全部候选，按游戏时间倒序（不按重要度压过时间）。纯标点查询返回空。
+  返回 `EpisodeHit { episode, score, snippet }`，`score` 不可跨查询比较。
+- **作用域边界**：`scope` 是分区标签，**不是权限系统**。它让同一 workspace 能区分存档或角色视角，
+  但库不会认证调用者；宿主必须只为 NPC 查询其可见作用域，不能把别的 scope 结果交给它。
+  知识卡片目前没有 scope；跨作用域世界事实共享 / 权限模型仍是后续工作。
+- **查看、删除与持久化**：`get_episode`、`list_episodes(Some(scope))`（游戏时间升序）、
+  `episode_count`、`episode_stats`。`remove_episode(id)` 先删文件再清索引，返回是否删除了已加载或
+  磁盘上存在的精确 ID（因此也能清理取证后的损坏文件）。启动时从 JSON 重建索引；损坏单文件被跳过，
+  `doctor()` 在 `episodes` 层报告。`clear_all` 把 `episodes/` 纳入同一事务；`stats` /
+  `full_cleanup` 报告事件数量。
+- **巩固为知识**：`remember_from_episode(episode_id, RememberRequest)` 仍完全遵守 `remember` 的
+  冲突 / 确认闸门与默认“模型自述未确认”；它只额外把事件作为 `Evidence { kind: "episode" }` 附上。
+  若正文已是 `unchanged`，仍会通过元数据更新补上这条证据（可能 `revision + 1`）；多个事件可累积，
+  重复巩固同一事件不会重复加证据或反复升版本。
+- **尚未做**：重要度目前只是字段与过滤 / 排序依据，不会自动淘汰或强化 Episode；完整游戏时间线、
+  知识有效期与读档回滚尚未实现。
+
+### 6. 本地检索
 
 | 模式 | 行为 |
 |---|---|
@@ -358,7 +429,7 @@ agfm -w save_001_memory doctor
   `hybrid_vector_weight = 0` 表示 hybrid 不启用向量通道，不会泄漏零分向量命中；
 - 内存索引由文档构建，写入 / 覆盖 / 删除时增量维护；启动时从 `knowledge/*.json` 重建。单篇 JSON 损坏会被跳过，`doctor()` 报告。
 
-### 6. 决策审查：正反合 + 结构闸门
+### 7. 决策审查：正反合 + 结构闸门
 
 ```rust
 let review = hub.review_decision(
@@ -387,7 +458,7 @@ assert!(review.approved);
 > ⚠️ 这是**流程约束**，不是安全边界：`risk_level`、`irreversible` 都是调用方声明的。宿主（尤其
 > 暴露给 LLM 工具时）必须确保声明诚实；真正的不可逆操作仍应配合备份 / 权限 / 人工授权。
 
-### 7. 行为三态
+### 8. 行为三态
 
 ```rust
 hub.register_behavior(
@@ -405,7 +476,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - 状态发生变化（包括 `register` 时状态不同）追加一行 `workflow/transitions.log`：`{transition_id, timestamp, behavior_id, from, to}`；状态文件在提交期间会临时带 `pending_transition`，下次打开据此补齐或清理日志（正常完成后该字段不写出）；
 - 状态相同的重复调用是幂等的，不追加日志；未知 ID 的 `complete/activate/retire` 返回 `Ok(false)`，`get_behavior` 返回 `None`。
 
-### 8. 上下文窗口
+### 9. 上下文窗口
 
 - `add_to_context(text, source)` 把 `[source] text` 作为一条 `ContextEntry` 追加；`text` 为空返回 `Ok(false)`；
 - `current_tokens` 是各条目估算之和（条目正文 + 换行）：中文约 1.5 字符 / token，其他约 4 字符 / token；只是估算，不是 tokenizer；
@@ -454,7 +525,7 @@ let hub = MemoryHub::with_config(config)?;
 
 ```text
 my_workspace/
-├── meta.json                    # {"format":"ai-game-for-memory","schema_version":1,...}
+├── meta.json                    # {"format":"ai-game-for-memory","schema_version":2,...}
 ├── .agfm.lock                   # 独占锁文件（内容无意义，不要删）
 ├── context_state.json           # 结构化上下文状态
 ├── staging/
@@ -466,6 +537,8 @@ my_workspace/
 │   └── before_boss_fight_20261217_193000.json
 ├── knowledge/
 │   └── k_921036f3a1b2_3f6a1c2d.json
+├── episodes/
+│   └── evt_tavern_promise_<hash>.json
 └── workflow/
     ├── behaviors/<stem>_<hash>.json
     ├── reviews/decision_<16hex>.json
@@ -474,12 +547,14 @@ my_workspace/
 
 **保证**
 
-- 所有整文件 JSON 状态（meta / context / 知识 / 快照 / 行为 / 决策审查）通过临时文件 + `sync_all` + rename 原子替换；
+- 所有整文件 JSON 状态（meta / context / 知识 / 事件 / 快照 / 行为 / 决策审查）通过临时文件 + `sync_all` + rename 原子替换；
 - 内存状态在写盘失败时回滚：`ContextWindow` 的 `add / clear / restore_*` 失败不留下幽灵条目；`remove_knowledge` 删除失败时保持内存与磁盘一致；`clear_context` 清空失败时会回滚本次自动快照；行为状态变化先把 pending 迁移意图写入行为 JSON，再追加带同一 `transition_id` 的 `transitions.log` 行，最后清除 pending；普通失败会撤销刚发布的状态，进程中断则由下次打开补齐或清理日志；
 - 同一个 workspace 只能被一个 `MemoryHub` 实例打开（同进程 / 跨进程）：打开时对 `.agfm.lock` 取操作系统级独占锁，拿不到返回 `MemoryError::Locked`；进程崩溃由操作系统自动释放锁；
 - 流水与归档的 JSONL 追加是“写入 + flush”；单行坏数据被读取时跳过，`doctor()` 可查；重新打开会修复被截断的行尾；
 - `full_cleanup()` 先归档；本次归档有 `failed` 条目（包括无法解析的坏行）时跳过过期文件清理；当前正在写的文件永不清理；
-- `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
+- `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
+
+**格式版本**：当前 `SCHEMA_VERSION = 2`（新增 `episodes/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识 Episode 的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件层。更高版本仍一律拒绝。
 
 **不保证**
 
@@ -555,7 +630,10 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 
 **后续可做（按价值排序）**
 
-- [ ] 显式的命名空间 / 作用域（同进程多个 NPC / 存档，带读取权限）与跨作用域检索；
+- [x] 游戏事件 Episode：作用域分区标签、游戏时间、参与者 / 地点 / 重要度与本地回查（当前仅 Rust API）；
+- [ ] 知识卡片的显式命名空间 / 所有权 / 信念与跨作用域权限模型（Episode 的 `scope` 不是 ACL）；
+- [ ] 真正的 Memory checkpoint / branch（读档回滚知识、事件、归档、行为与决策，而非只恢复上下文）；
+- [ ] 知识有效期 / as_of 历史视图，以及重要度驱动的上下文保留、强化、衰减与自动巩固；
 - [ ] 知识关系图（概念 + 有类型关系 + 多跳联想）——插件已验证有价值，但要面向游戏场景简化；
 - [ ] 更结构化的决策理由（不是长度，而是引用证据 / 关联快照），以及可恢复操作自动校验前置快照存在；
 - [ ] 长文档分块与 chunk 级评分、可选真实 embedding / reranker trait；

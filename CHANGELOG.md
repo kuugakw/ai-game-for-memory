@@ -1,5 +1,25 @@
 # 更新记录
 
+## Unreleased — 游戏事件记忆（Episode）
+
+### 新增
+
+- **独立 Episode 层**：新增 `Episode`、`EpisodeRequest`、`EpisodeSearchOptions`、`EpisodeHit`、`EpisodeStore` 及 `MemoryHub::record_episode / get_episode / list_episodes / search_episodes / remove_episode / episode_count / episode_stats / remember_from_episode`。事件保存游戏内时间 `game_time`、作用域 `scope`、类型、参与者、地点、重要度 `1..=5`、标签、来源、结构化 `details` 与真实保存时间 `recorded_at`，不依赖上下文窗口，也不占用知识分类。
+- **按游戏视角回查**：`search_episodes` 支持作用域、全部出席的参与者（规范化后比较）、地点、类型、游戏时间闭区间、最低重要度、`top_k`；在摘要 / 类型 / 参与者 / 地点 / 标签上做 BM25（`k1=1.2, b=0.75`）。空查询按游戏时间倒序浏览，非空查询无共同 token 返回空。
+- **事件 → 知识证据**：`remember_from_episode` 复用原冲突 / 确认闸门，把 `Evidence { kind: "episode", reference: episode_id, at: recorded_at }` 写入证据链；正文已存在而 `remember` 返回 `unchanged` 时通过元数据更新补证据，多个事件可累积，重复同一事件幂等。
+- **持久化与诊断**：`episodes/<hashed_stem>.json` 原子写入，成功后才更新内存 BM25 索引；启动重建索引，损坏单文件跳过并让 `doctor()` 在 `episodes` 层报告；显式 ID 已存在或对应损坏文件时拒绝覆盖；`remove_episode` 仍可按精确 ID 清理取证后的损坏文件。`clear_all` 把 `episodes/` 纳入同一 rename 事务，`stats` 增加 `episodes / episodes_by_scope`，`full_cleanup` 报告事件总数。
+- **示例与文档**：新增 `examples/game_episode.rs`，README / DESIGN 记录 API、语义与边界；新增 5 项 `tests/episodes.rs` 集成测试。
+
+### 格式 / API 变化
+
+- `SCHEMA_VERSION` 升级为 `2`。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动升级 `meta.json`，之后不认识 Episode 的旧二进制会被 `UnsupportedFormat` 拒绝。这是未发布变更，正式发版时需按新增字段与格式升级选择合适版本号。
+- `HubStats` 新增 `episodes`、`episodes_by_scope`，`CleanupReport` 新增 `episodes`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode 类型与常量。
+- `scope` 是调用方负责的分区标签，不是权限 / ACL；知识卡片作用域、信念模型、游戏时间有效期、生命周期自动化和完整 Memory checkpoint / branch 仍未实现。
+
+### 验证（开发分支）
+
+- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **123 项测试（39 单元 + 83 集成 + 1 文档）** 通过；WSL 上 `cargo run --example game_episode` 通过。此时未发版。
+
 ## 0.1.2 — 2026-12-18 · 元数据更新、清理事务与诊断协调
 
 ### 新增

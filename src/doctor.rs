@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::behavior::Behavior;
 use crate::context;
 use crate::decision::DecisionReview;
+use crate::episode::Episode;
 use crate::error::Result;
 use crate::hub::{FORMAT_NAME, SCHEMA_VERSION};
 use crate::knowledge::KnowledgeDoc;
@@ -460,6 +461,15 @@ fn diagnose_workspace_unlocked(workspace: impl AsRef<Path>) -> DoctorReport {
         &mut issues,
     ) {
         check_json_file::<KnowledgeDoc>(root, &path, "knowledge", &mut checked, &mut issues);
+    }
+    for path in list_files(
+        root,
+        &root.join("episodes"),
+        "json",
+        "episodes",
+        &mut issues,
+    ) {
+        check_json_file::<Episode>(root, &path, "episodes", &mut checked, &mut issues);
     }
     for path in list_files(
         root,

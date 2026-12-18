@@ -1,0 +1,750 @@
+//! 游戏事件记忆（Episode）：NPC 的对话、行动、承诺与目击。
+//!
+//! 知识层保存“事实 / 信念”，Episode 层保存“何时、何地、谁参与、发生了什么”。
+//! 事件是只追加的独立记录，不会因为上下文窗口淘汰而消失；可以按作用域、游戏时间、
+//! 参与者、地点、类型与重要度过滤，再用本地 BM25 检索摘要。
+//!
+//! 这一层不替代归档流水：归档保留原始过程，Episode 是宿主明确记录的可检索剧情事件。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{MemoryError, Result};
+use crate::knowledge::Evidence;
+use crate::text;
+use crate::util;
+
+/// 未显式指定时 `search_episodes` 返回的最大条数。
+pub const DEFAULT_EPISODE_TOP_K: usize = 10;
+/// 重要度允许的最小值。
+pub const MIN_EPISODE_IMPORTANCE: u8 = 1;
+/// 重要度允许的最大值。
+pub const MAX_EPISODE_IMPORTANCE: u8 = 5;
+
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+const DEFAULT_KIND: &str = "event";
+const DEFAULT_SCOPE: &str = "world";
+const DEFAULT_IMPORTANCE: u8 = 3;
+
+fn default_kind() -> String {
+    DEFAULT_KIND.to_string()
+}
+
+fn default_scope() -> String {
+    DEFAULT_SCOPE.to_string()
+}
+
+fn default_importance() -> u8 {
+    DEFAULT_IMPORTANCE
+}
+
+/// 一条已持久化的游戏事件。
+///
+/// `game_time` 是宿主定义的游戏内时间刻度（可以是分钟、回合数或任意单调整数），
+/// 与 `recorded_at` 的真实保存时间完全分开。`scope` 是不透明的作用域标签，
+/// 例如 `world`、`save:slot-1`、`npc:alice`；只有完全相等的规范化作用域才会互相召回。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Episode {
+    /// 唯一标识。
+    pub episode_id: String,
+    /// 宿主定义的游戏内时间刻度。
+    pub game_time: i64,
+    /// 事件摘要，也是主要的词面检索正文。
+    pub summary: String,
+    /// 事件类型，如 `dialogue`、`action`、`promise`、`observation`。
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// 作用域标签；默认 `world`。
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    /// 参与者标识；检索时要求同时包含过滤条件里的每一位。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
+    /// 地点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// 剧情重要度 `1..=5`，默认 3。
+    #[serde(default = "default_importance")]
+    pub importance: u8,
+    /// 标签，也参与词面检索。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// 来源标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// 结构化补充信息；核心检索只索引摘要、类型、参与者、地点和标签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    /// 实际保存时间（RFC 3339），不是游戏内时间。
+    pub recorded_at: String,
+}
+
+impl Episode {
+    /// 把本事件转换成知识条目可引用的证据。
+    pub fn evidence(&self) -> Evidence {
+        let mut evidence = Evidence::new("episode", &self.episode_id);
+        evidence.at = Some(self.recorded_at.clone());
+        evidence
+    }
+}
+
+/// 记录一条事件的请求。
+#[derive(Debug, Clone)]
+pub struct EpisodeRequest {
+    /// 可选显式 ID；不传时生成唯一的 `ep_<16hex>`。
+    pub episode_id: Option<String>,
+    /// 游戏内时间刻度。
+    pub game_time: i64,
+    /// 事件摘要。
+    pub summary: String,
+    /// 事件类型。
+    pub kind: String,
+    /// 作用域标签。
+    pub scope: String,
+    /// 参与者。
+    pub participants: Vec<String>,
+    /// 地点。
+    pub location: Option<String>,
+    /// 剧情重要度 `1..=5`。
+    pub importance: u8,
+    /// 标签。
+    pub tags: Vec<String>,
+    /// 来源标识。
+    pub source: Option<String>,
+    /// 结构化补充数据。
+    pub details: Option<Value>,
+}
+
+impl EpisodeRequest {
+    /// 创建一条默认 `kind=event`、`scope=world`、`importance=3` 的事件请求。
+    pub fn new(game_time: i64, summary: impl Into<String>) -> Self {
+        Self {
+            episode_id: None,
+            game_time,
+            summary: summary.into(),
+            kind: DEFAULT_KIND.to_string(),
+            scope: DEFAULT_SCOPE.to_string(),
+            participants: Vec::new(),
+            location: None,
+            importance: DEFAULT_IMPORTANCE,
+            tags: Vec::new(),
+            source: None,
+            details: None,
+        }
+    }
+
+    /// 指定显式事件 ID。ID 已存在或对应损坏文件时，`record_episode` 会拒绝覆盖。
+    pub fn episode_id(mut self, episode_id: impl Into<String>) -> Self {
+        self.episode_id = Some(episode_id.into());
+        self
+    }
+
+    /// 设置事件类型。
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = kind.into();
+        self
+    }
+
+    /// 设置作用域。
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = scope.into();
+        self
+    }
+
+    /// 追加一位参与者。
+    pub fn participant(mut self, participant: impl Into<String>) -> Self {
+        self.participants.push(participant.into());
+        self
+    }
+
+    /// 追加多位参与者。
+    pub fn participants<I, S>(mut self, participants: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.participants
+            .extend(participants.into_iter().map(Into::into));
+        self
+    }
+
+    /// 设置地点。
+    pub fn location(mut self, location: impl Into<String>) -> Self {
+        self.location = Some(location.into());
+        self
+    }
+
+    /// 设置剧情重要度 `1..=5`。
+    pub fn importance(mut self, importance: u8) -> Self {
+        self.importance = importance;
+        self
+    }
+
+    /// 追加一个标签。
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.tags.push(tag.into());
+        self
+    }
+
+    /// 追加多个标签。
+    pub fn tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tags.extend(tags.into_iter().map(Into::into));
+        self
+    }
+
+    /// 设置来源标识。
+    pub fn source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// 附加任意结构化详情；详情原样保存，不参与核心检索。
+    pub fn details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+
+/// Episode 检索选项。
+///
+/// 所有过滤条件同时生效；`participants` 里的每一位都必须出现在事件参与者中。
+/// `from_game_time` / `to_game_time` 都是闭区间。`scope` 过滤是分区而不是权限系统：
+/// 调用方负责只向某个 NPC 暴露其可见作用域的检索结果。
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeSearchOptions {
+    /// 返回条数，`None` 时用 [`DEFAULT_EPISODE_TOP_K`]；显式 0 返回 `InvalidInput`。
+    pub top_k: Option<usize>,
+    /// 限定规范化后完全相等的作用域。
+    pub scope: Option<String>,
+    /// 必须全部出席的参与者。
+    pub participants: Vec<String>,
+    /// 限定地点。
+    pub location: Option<String>,
+    /// 限定事件类型。
+    pub kind: Option<String>,
+    /// 游戏时间下界（含）。
+    pub from_game_time: Option<i64>,
+    /// 游戏时间上界（含）。
+    pub to_game_time: Option<i64>,
+    /// 最低重要度。
+    pub min_importance: Option<u8>,
+}
+
+impl EpisodeSearchOptions {
+    /// 设置返回条数。
+    pub fn top_k(mut self, top_k: usize) -> Self {
+        self.top_k = Some(top_k);
+        self
+    }
+
+    /// 限定作用域。
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    /// 追加一位必须出席的参与者。
+    pub fn participant(mut self, participant: impl Into<String>) -> Self {
+        self.participants.push(participant.into());
+        self
+    }
+
+    /// 追加多位必须全部出席的参与者。
+    pub fn participants<I, S>(mut self, participants: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.participants
+            .extend(participants.into_iter().map(Into::into));
+        self
+    }
+
+    /// 限定地点。
+    pub fn location(mut self, location: impl Into<String>) -> Self {
+        self.location = Some(location.into());
+        self
+    }
+
+    /// 限定事件类型。
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    /// 设置游戏时间闭区间。
+    pub fn game_time_range(mut self, from: i64, to: i64) -> Self {
+        self.from_game_time = Some(from);
+        self.to_game_time = Some(to);
+        self
+    }
+
+    /// 设置最低重要度。
+    pub fn min_importance(mut self, importance: u8) -> Self {
+        self.min_importance = Some(importance);
+        self
+    }
+}
+
+/// 一条 Episode 检索命中。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EpisodeHit {
+    /// 命中事件。
+    pub episode: Episode,
+    /// BM25 得分；空查询的浏览结果为 0。只在同一查询内可比。
+    pub score: f64,
+    /// 围绕命中词的摘要片段；完整正文仍在 `episode.summary`。
+    pub snippet: String,
+}
+
+struct EpisodeIndex {
+    tf: HashMap<String, u32>,
+    len: usize,
+}
+
+/// Episode 存储与内存 BM25 索引。
+pub struct EpisodeStore {
+    dir: PathBuf,
+    episodes: BTreeMap<String, Episode>,
+    index: HashMap<String, EpisodeIndex>,
+}
+
+impl EpisodeStore {
+    pub(crate) fn new(workspace: &Path) -> Result<Self> {
+        let dir = workspace.join("episodes");
+        fs::create_dir_all(&dir)?;
+        let mut store = Self {
+            dir,
+            episodes: BTreeMap::new(),
+            index: HashMap::new(),
+        };
+        store.load()?;
+        Ok(store)
+    }
+
+    /// Episode 目录。
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn episode_path(&self, episode_id: &str) -> PathBuf {
+        self.dir
+            .join(format!("{}.json", util::hashed_stem(episode_id, "episode")))
+    }
+
+    fn load(&mut self) -> Result<()> {
+        self.episodes.clear();
+        self.index.clear();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let bytes = fs::read(&path)?;
+            // 坏的单个事件不阻止其它事件加载；doctor() 会报告该文件。
+            let Ok(episode) = serde_json::from_slice::<Episode>(&bytes) else {
+                continue;
+            };
+            if episode.episode_id.trim().is_empty() {
+                continue;
+            }
+            let index = build_index(&episode);
+            let episode_id = episode.episode_id.clone();
+            self.episodes.insert(episode_id.clone(), episode);
+            self.index.insert(episode_id, index);
+        }
+        Ok(())
+    }
+
+    fn next_episode_id(&self) -> String {
+        loop {
+            let candidate = format!("ep_{}", util::unique_hex(16));
+            if !self.episodes.contains_key(&candidate) && !self.episode_path(&candidate).exists() {
+                return candidate;
+            }
+        }
+    }
+
+    /// 记录一条事件并原子写入单文件；写入失败不改内存。
+    pub fn record(&mut self, request: EpisodeRequest) -> Result<Episode> {
+        let summary = required_trimmed(&request.summary, "summary")?;
+        let kind = required_trimmed(&request.kind, "kind")?;
+        let scope = required_trimmed(&request.scope, "scope")?;
+        if !(MIN_EPISODE_IMPORTANCE..=MAX_EPISODE_IMPORTANCE).contains(&request.importance) {
+            return Err(MemoryError::InvalidInput(format!(
+                "importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
+            )));
+        }
+        let participants = normalized_list(request.participants, "participant")?;
+        let tags = normalized_list(request.tags, "tag")?;
+        let location = normalized_optional(request.location, "location")?;
+        let source = normalized_optional(request.source, "source")?;
+        let episode_id = match request.episode_id {
+            Some(id) => {
+                let id = id.trim().to_string();
+                if id.is_empty() {
+                    return Err(MemoryError::InvalidInput(
+                        "episode_id 必须为非空字符串".into(),
+                    ));
+                }
+                if self.episodes.contains_key(&id) {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "episode_id `{id}` 已存在；事件只追加，不支持覆盖"
+                    )));
+                }
+                id
+            }
+            None => self.next_episode_id(),
+        };
+
+        let path = self.episode_path(&episode_id);
+        match fs::metadata(&path) {
+            Ok(_) => {
+                return Err(MemoryError::Corrupt(format!(
+                    "{} 已存在但未能加载；拒绝覆盖可能是唯一副本的损坏事件文件",
+                    path.display()
+                )))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let episode = Episode {
+            episode_id,
+            game_time: request.game_time,
+            summary,
+            kind,
+            scope,
+            participants,
+            location,
+            importance: request.importance,
+            tags,
+            source,
+            details: request.details,
+            recorded_at: util::now_timestamp(),
+        };
+        util::write_json_atomic(&path, &episode)?;
+        self.index
+            .insert(episode.episode_id.clone(), build_index(&episode));
+        self.episodes
+            .insert(episode.episode_id.clone(), episode.clone());
+        Ok(episode)
+    }
+
+    /// 按 ID 取事件。
+    pub fn get(&self, episode_id: &str) -> Option<&Episode> {
+        self.episodes.get(episode_id)
+    }
+
+    /// 列出全部事件（可按作用域限定），按游戏时间、保存时间、ID 升序。
+    pub fn list(&self, scope: Option<&str>) -> Vec<Episode> {
+        let scope = scope.map(text::canonical_text);
+        let mut episodes: Vec<Episode> = self
+            .episodes
+            .values()
+            .filter(|episode| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| canonical_equals(scope, &episode.scope))
+            })
+            .cloned()
+            .collect();
+        episodes.sort_by(|a, b| {
+            a.game_time
+                .cmp(&b.game_time)
+                .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+                .then_with(|| a.episode_id.cmp(&b.episode_id))
+        });
+        episodes
+    }
+
+    /// 删除事件：先删磁盘文件，成功后再移除内存索引；文件已不存在时仍清理内存。
+    ///
+    /// 也允许按精确 ID 删除加载时被跳过的损坏文件，便于宿主在备份取证后显式清理；
+    /// ID 不存在时返回 `false`。
+    pub fn remove(&mut self, episode_id: &str) -> Result<bool> {
+        let path = self.episode_path(episode_id);
+        let file_existed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        let was_loaded = self.episodes.remove(episode_id).is_some();
+        self.index.remove(episode_id);
+        Ok(was_loaded || file_existed)
+    }
+
+    /// 仅清空内存视图，供 `MemoryHub::clear_all` 提交后调用。
+    pub(crate) fn reset_after_clear(&mut self) {
+        self.episodes.clear();
+        self.index.clear();
+    }
+
+    /// 事件总数。
+    pub fn len(&self) -> usize {
+        self.episodes.len()
+    }
+
+    /// 是否没有任何事件。
+    pub fn is_empty(&self) -> bool {
+        self.episodes.is_empty()
+    }
+
+    /// 按作用域统计事件数量。
+    pub fn scope_stats(&self) -> BTreeMap<String, usize> {
+        let mut stats = BTreeMap::new();
+        for episode in self.episodes.values() {
+            *stats.entry(episode.scope.clone()).or_insert(0) += 1;
+        }
+        stats
+    }
+
+    /// 检索事件。
+    ///
+    /// 非空查询使用 BM25，只在摘要、类型、参与者、地点、标签中做词面匹配；没有共同
+    /// token 的事件不返回。空查询是带过滤条件的浏览：返回全部候选，按游戏时间倒序。
+    /// 非空但只有标点的查询返回空，与知识检索一致。
+    pub fn search(&self, query: &str, options: &EpisodeSearchOptions) -> Result<Vec<EpisodeHit>> {
+        self.validate_search_options(options)?;
+        let trimmed = query.trim();
+        let query_tokens = text::tokenize(trimmed);
+        if !trimmed.is_empty() && query_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query_terms: Vec<String> = query_tokens
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let filter_scope = options.scope.as_deref().map(text::canonical_text);
+        let filter_participants: Vec<String> = options
+            .participants
+            .iter()
+            .map(|participant| text::canonical_text(participant.trim()))
+            .collect();
+        let filter_location = options.location.as_deref().map(text::canonical_text);
+        let filter_kind = options.kind.as_deref().map(text::canonical_text);
+
+        let candidates: Vec<&Episode> = self
+            .episodes
+            .values()
+            .filter(|episode| {
+                filter_scope
+                    .as_ref()
+                    .is_none_or(|scope| canonical_equals(scope, &episode.scope))
+                    && filter_location.as_ref().is_none_or(|location| {
+                        episode
+                            .location
+                            .as_ref()
+                            .is_some_and(|value| canonical_equals(location, value))
+                    })
+                    && filter_kind
+                        .as_ref()
+                        .is_none_or(|kind| canonical_equals(kind, &episode.kind))
+                    && options
+                        .from_game_time
+                        .is_none_or(|from| episode.game_time >= from)
+                    && options
+                        .to_game_time
+                        .is_none_or(|to| episode.game_time <= to)
+                    && options
+                        .min_importance
+                        .is_none_or(|min| episode.importance >= min)
+                    && filter_participants.iter().all(|required| {
+                        episode
+                            .participants
+                            .iter()
+                            .any(|actual| canonical_equals(required, actual))
+                    })
+            })
+            .collect();
+
+        let mut terms = query_terms.clone();
+        terms.sort();
+        let mut document_frequency: HashMap<&str, usize> = HashMap::new();
+        if !terms.is_empty() {
+            for term in &terms {
+                let frequency = candidates
+                    .iter()
+                    .filter(|episode| {
+                        self.index
+                            .get(&episode.episode_id)
+                            .is_some_and(|index| index.tf.contains_key(term))
+                    })
+                    .count();
+                document_frequency.insert(term, frequency);
+            }
+        }
+        let count = candidates.len() as f64;
+        let average_length = if candidates.is_empty() {
+            0.0
+        } else {
+            candidates
+                .iter()
+                .map(|episode| {
+                    self.index
+                        .get(&episode.episode_id)
+                        .map_or(0, |index| index.len) as f64
+                })
+                .sum::<f64>()
+                / count
+        };
+
+        let mut hits = Vec::new();
+        for episode in candidates {
+            let index = self.index.get(&episode.episode_id);
+            let score = if terms.is_empty() {
+                0.0
+            } else {
+                let Some(index) = index else {
+                    continue;
+                };
+                let mut score = 0.0;
+                for term in &terms {
+                    let tf = *index.tf.get(term).unwrap_or(&0) as f64;
+                    if tf == 0.0 {
+                        continue;
+                    }
+                    let df = *document_frequency.get(term.as_str()).unwrap_or(&0) as f64;
+                    let idf = (1.0 + (count - df + 0.5) / (df + 0.5)).ln();
+                    let length_norm = 1.0 - BM25_B + BM25_B * index.len as f64 / average_length;
+                    score += idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * length_norm);
+                }
+                if score <= 0.0 {
+                    continue;
+                }
+                score
+            };
+            hits.push(EpisodeHit {
+                episode: episode.clone(),
+                score,
+                snippet: text::snippet(&episode.summary, &query_tokens, 120),
+            });
+        }
+        hits.sort_by(|a, b| {
+            let relevance = if terms.is_empty() {
+                // 空查询是“最近发生了什么”的浏览：游戏时间优先于重要度与词面分数。
+                b.episode
+                    .game_time
+                    .cmp(&a.episode.game_time)
+                    .then_with(|| b.episode.importance.cmp(&a.episode.importance))
+            } else {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.episode.importance.cmp(&a.episode.importance))
+                    .then_with(|| b.episode.game_time.cmp(&a.episode.game_time))
+            };
+            relevance
+                .then_with(|| b.episode.recorded_at.cmp(&a.episode.recorded_at))
+                .then_with(|| a.episode.episode_id.cmp(&b.episode.episode_id))
+        });
+        let top_k = options.top_k.unwrap_or(DEFAULT_EPISODE_TOP_K);
+        hits.truncate(top_k);
+        Ok(hits)
+    }
+
+    fn validate_search_options(&self, options: &EpisodeSearchOptions) -> Result<()> {
+        if options.top_k == Some(0) {
+            return Err(MemoryError::InvalidInput("top_k 必须大于 0".into()));
+        }
+        if let (Some(from), Some(to)) = (options.from_game_time, options.to_game_time) {
+            if from > to {
+                return Err(MemoryError::InvalidInput(
+                    "from_game_time 不能大于 to_game_time".into(),
+                ));
+            }
+        }
+        if let Some(importance) = options.min_importance {
+            if !(MIN_EPISODE_IMPORTANCE..=MAX_EPISODE_IMPORTANCE).contains(&importance) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "min_importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
+                )));
+            }
+        }
+        for participant in &options.participants {
+            if participant.trim().is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "participant 过滤条件必须为非空字符串".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn required_trimmed(value: &str, field: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(MemoryError::InvalidInput(format!(
+            "{field} 必须为非空字符串"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalized_optional(value: Option<String>, field: &str) -> Result<Option<String>> {
+    match value {
+        Some(value) => Ok(Some(required_trimmed(&value, field)?)),
+        None => Ok(None),
+    }
+}
+
+fn normalized_list(values: Vec<String>, field: &str) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(MemoryError::InvalidInput(format!(
+                "{field} 必须为非空字符串"
+            )));
+        }
+        let canonical = text::canonical_text(trimmed);
+        if seen.insert(canonical) {
+            result.push(trimmed.to_string());
+        }
+    }
+    Ok(result)
+}
+
+fn canonical_equals(left: &str, right: &str) -> bool {
+    text::canonical_text(left) == text::canonical_text(right)
+}
+
+fn build_index(episode: &Episode) -> EpisodeIndex {
+    let mut tokens = text::tokenize(&episode.summary);
+    tokens.extend(text::tokenize(&episode.kind));
+    if let Some(location) = &episode.location {
+        tokens.extend(text::tokenize(location));
+    }
+    for participant in &episode.participants {
+        tokens.extend(text::tokenize(participant));
+    }
+    for tag in &episode.tags {
+        tokens.extend(text::tokenize(tag));
+    }
+    let len = tokens.len();
+    EpisodeIndex {
+        tf: text::token_frequencies(&tokens),
+        len,
+    }
+}

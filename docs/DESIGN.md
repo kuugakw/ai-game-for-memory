@@ -41,6 +41,7 @@
   └──────────┘ 自动加入    │        │ create_snapshot / restore       │
                           │        ▼                                  │
   remember / search ──────► KnowledgeStore（docs JSON + 内存索引）    │
+  record / search_episode ► EpisodeStore（events JSON + BM25 索引）   │
   review_decision ────────► DecisionStore（reviews/<id>.json）       │
   behavior_* ─────────────► BehaviorStore（behaviors/ + transitions） │
   snapshot_* ─────────────► SnapshotStore（全量 JSON + 可选上下文）   │
@@ -48,7 +49,7 @@
 ```
 
 `MemoryHub` 打开 workspace 时按固定顺序做：校验配置 → 创建目录 → 取独占文件锁 → 检查 / 写入
-`meta.json`（`schema_version`）→ 初始化七个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
+`meta.json`（`schema_version`）→ 初始化八个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
 （快照包含上下文、清上下文前打快照、归档消耗 staging 等）。
 
 源码模块：
@@ -60,6 +61,7 @@
 | `src/archival.rs` | 第二层：路由、幂等、START_MARKER、计数 |
 | `src/snapshot.rs` | 第三层：快照 CRUD、名称 / 前缀解析、安全 ID |
 | `src/knowledge.rs` | 知识卡片、治理闸门、内存索引、BM25 / 向量 / RRF 检索 |
+| `src/episode.rs` | 游戏事件记忆：作用域 / 游戏时间过滤、BM25 检索、持久化与损坏保护 |
 | `src/decision.rs` | 决策请求 / 审查记录 / 结构闸门 / 审计统计 |
 | `src/behavior.rs` | 行为三态与切换日志 |
 | `src/context.rs` | 上下文窗口、截断、淘汰、持久化、旧格式读取 |
@@ -222,12 +224,40 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   极小但合法的 `context_eviction_ratio` 被浮点舍入成“一条都不淘汰”时，`evict_once` 会在多条时强制至少淘汰一条。
 - `context_state.json` 兼容原型扁平文本：`{context_window, context_tokens}` → 按非空行转为条目、重算 tokens。
 
-### 3.9 错误与体检
+### 3.9 游戏事件记忆：知识之外保留“经历”
+
+通用 RAG 的知识卡能回答“世界是什么样”，却不能单独回答“昨晚在酒馆谁答应过什么”。归档流水虽然
+保存了原始过程，但没有面向游戏的查询模型；上下文窗口又会淘汰。因此游戏线新增独立的 `EpisodeStore`，
+它不是知识卡的别名，也不自动从 staging 乱推断：宿主明确记录一条可检索剧情事件。
+
+- **数据模型**：`episode_id / game_time / summary / kind / scope / participants / location /
+  importance / tags / source / details / recorded_at`。`game_time` 是宿主定义的单调整数刻度，
+  `recorded_at` 才是真实保存时钟；两者不混。`importance` 只接受 `1..=5`，默认 3。
+- **只追加与失败边界**：一事件一个 JSON，原子写成功后才更新内存；显式 ID 已存在返回 `InvalidInput`，
+  目标路径存在却没被加载返回 `Corrupt`，不覆盖损坏文件。`remove` 先删文件再删内存，并可按精确 ID
+  清理取证后的损坏文件。启动时坏文件跳过，`doctor()` 在 `episodes` 层报告；`clear_all` 纳入
+  `episodes/` 的同一事务，提交后清空内存视图。
+- **作用域不是 ACL**：`scope` 是调用方可选的分区标签（默认 `world`），过滤是规范化后的精确相等；
+  它允许一个 workspace 分存多个存档 / NPC 视角，但库没有身份认证，不能阻止调用方查询别的 scope。
+  把结果交给哪个 NPC 由宿主负责。知识卡片尚无 scope；跨 scope 世界事实如何共享仍未定。
+- **检索**：`search_episodes` 先按 scope、全部 participants、location、kind、闭区间 game_time、
+  最低重要度过滤候选，再在 `summary + kind + participants + location + tags` 上做 BM25
+  （`k1=1.2, b=0.75`；N / df 用过滤后的候选语料）。非空查询无共同 token 返回空；空查询按游戏时间倒序
+  浏览，重要度只是字段，不用来压过“最近发生”。返回 `{episode, score, snippet}`。
+- **巩固为知识**：`remember_from_episode` 复用原知识闸门，只保证附上 `Evidence(kind="episode",
+  reference=episode_id, at=recorded_at)`；不把事件自动升级为已确认事实。`unchanged` 时通过元数据
+  更新补证据，保留已有证据，重复同一事件幂等。冲突被拦截时不写知识也不留下新证据。
+- **边界**：没有按重要度自动保留 / 衰减 / 巩固调度，没有游戏内有效期、as_of 历史视图，也没有把
+  Episode 纳入 MemoryHub 快照回滚。它们是后续生命周期与 checkpoint 主题，不在这个增量里假装完成。
+
+### 3.10 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝；
+  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（新增 `episodes/`）；版本 1 仍可打开，所有 Store
+  成功加载后把标记原子升级为 2，此后不支持版本 2 的旧二进制会拒绝打开，避免它忽略事件层或用旧的
+  `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
   它会对已存在的 `.agfm.lock` 取共享锁并持有到扫描结束，因此活跃写者不能同时追加；若独占锁已被写者持有，
   返回 `DoctorReport { healthy:false, busy:true, checked_files:0, issues:[workspace/请稍后重试] }`，
@@ -250,6 +280,8 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `is_safe_snapshot_id`）。
 9. 空文本、空分类、非法枚举、越界 confidence、空或非有限向量、维度不一致的查询向量等一律
    `MemoryError::InvalidInput` / `Config`，不静默降级。
+10. Episode 每个 `episode_id` 只对应一条记录：写入成功才入索引，显式 ID 与损坏路径都不覆盖；
+    删除与 `clear_all` 提交后索引 / 内存不留已删事件的命中。
 
 ## 5. 借鉴自 DSH 插件 vs 刻意不搬
 
@@ -262,7 +294,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 | 长文档切块、渐进披露、缓存 | 为万级知识库优化 | v0.1 全量内存索引 + 摘要片段；无 LRU / chunk 评分 |
 | 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 未做：对游戏记忆生命周期需要更简单的策略，先把 trust 与治理做对 |
 | 知识关系图 | 概念 + 8 种关系 + 多跳 | 未做，列为后续 |
-| 对话隔离 / 共享 / ACL | 插件核心场景 | 不做：宿主用独立 workspace 表达作用域 |
+| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识仍用独立 workspace 做硬隔离；Episode 有调用方负责的 scope 分区标签，但不是权限系统；统一共享视图 / ACL 未做 |
 | 面板 / MCP / HTTP / SQLite / 本地模型 / 同步 / 修复 | DSH 平台能力 | 全部不做 |
 | 细节经验 | 大小写文件名冲突、索引去重、标签 / 分类入索引、内容归一化、删除不留幽灵命中、路径脱敏、原子写、锁、体检、“模型自述”测试 | 全部吸收并写入测试 |
 
@@ -283,10 +315,12 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 7. 后续工作（开放问题）
 
-1. **作用域**：多 NPC / 多存档共享部分记忆（世界事实）而隔离私有记忆——是 workspace 内建 namespaces，
-   还是宿主多个 hub + 只读合并视图？
+1. **作用域与信念**：Episode 已有 scope 标签，但知识卡还没有 namespaces / holder / belief；多 NPC /
+   多存档安全共享世界事实并隔离私有记忆，仍需确定权限模型与跨 scope 检索 / 合并视图。
 2. **关系图**：面向游戏的轻量概念 / 关系，是否需要以及最小 API；不能照搬插件的 400 行关系发现。
 3. **生命周期**：模型写入的低价值知识永久保留？需要 TTL / 重要度 / 归档（参考插件但简化）。
 4. **更强的冲突判定**：按槽位 / 属性检测（“HP 上限 = 100 → 200”）而不仅靠 Jaccard；需要领域结构。
 5. **性能**：索引全量内存、全量扫描查 df；到万级 / 十万级文档时的倒排 / 缓存策略；
-6. **平台**：主要面向 Windows；已在 Windows（MSVC，Rust 1.85.1）与 WSL Linux 上验证 fmt / clippy / 118 项测试 / demo，CI 只跑 `windows-latest`；macOS 未验证。
+6. **游戏存档与生命周期**：真正的 Memory checkpoint / branch、游戏时间有效期与 as_of、重要度驱动的
+   强化 / 衰减 / 自动巩固；Episode 现在只提供字段、过滤和人工调用巩固。
+7. **平台**：主要面向 Windows；已在 Windows（MSVC，Rust 1.85.1）与 WSL Linux 上验证 fmt / clippy / 全量测试 / demo，CI 只跑 `windows-latest`；macOS 未验证。

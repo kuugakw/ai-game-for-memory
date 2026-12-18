@@ -3,6 +3,7 @@
 //!
 //! - 纯 Rust、纯文件（JSON / JSONL）、无网络、无向量数据库依赖；
 //! - 入口是 [`MemoryHub`]；
+//! - 游戏线新增 [`EpisodeStore`]：带游戏时间、作用域、参与者、地点、重要度的事件记忆；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
 //! ```
@@ -29,6 +30,7 @@ pub mod config;
 pub mod context;
 pub mod decision;
 pub mod doctor;
+pub mod episode;
 pub mod error;
 pub mod hub;
 pub mod knowledge;
@@ -45,6 +47,10 @@ pub use config::Config;
 pub use context::{ContextEntry, ContextInfo, ContextState, ContextWindow};
 pub use decision::{DecisionAudit, DecisionGate, DecisionRequest, DecisionReview, DecisionStore};
 pub use doctor::{diagnose_workspace, DoctorReport, HealthIssue};
+pub use episode::{
+    Episode, EpisodeHit, EpisodeRequest, EpisodeSearchOptions, EpisodeStore, DEFAULT_EPISODE_TOP_K,
+    MAX_EPISODE_IMPORTANCE, MIN_EPISODE_IMPORTANCE,
+};
 pub use error::{MemoryError, Result};
 pub use hub::{CleanupReport, HubStats, MemoryHub, FORMAT_NAME, SCHEMA_VERSION};
 pub use knowledge::{

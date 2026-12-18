@@ -56,7 +56,7 @@ fn meta_file_is_created_and_newer_schema_is_rejected() {
     let meta: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
     assert_eq!(meta["format"], "ai-game-for-memory");
-    assert_eq!(meta["schema_version"], 1);
+    assert_eq!(meta["schema_version"], 2);
 
     let mut newer = meta.clone();
     newer["schema_version"] = serde_json::json!(999);
@@ -65,6 +65,18 @@ fn meta_file_is_created_and_newer_schema_is_rejected() {
         Err(MemoryError::UnsupportedFormat(_)) => {}
         Ok(_) => panic!("不应打开更高版本的格式"),
         Err(other) => panic!("expected UnsupportedFormat, got {other:?}"),
+    }
+
+    // 旧版 meta 可在新二进制中打开；成功后升级标记，阻止仍不识别 Episode 的旧写入者。
+    let mut older = meta;
+    older["schema_version"] = serde_json::json!(1);
+    fs::write(&meta_path, serde_json::to_vec(&older).unwrap()).unwrap();
+    {
+        let _hub = open_hub(&dir);
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(upgraded["schema_version"], 2);
+        assert_eq!(upgraded["format"], "ai-game-for-memory");
     }
 }
 

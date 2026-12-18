@@ -979,6 +979,7 @@ fn run(cli: Cli) -> CliResult {
             println!("清理过期流水文件: {}", report.expired_staging_removed);
             println!("归档分类: {:?}", report.archival_categories);
             println!("知识分类统计: {:?}", report.knowledge_category_stats);
+            println!("事件记忆: {}", report.episodes);
             println!(
                 "上下文: {}/{} tokens；快照数: {}",
                 report.context_info.current_tokens,
@@ -1000,6 +1001,7 @@ fn run(cli: Cli) -> CliResult {
                 "知识文档: {} {:?}",
                 stats.knowledge_docs, stats.knowledge_by_category
             );
+            println!("事件记忆: {} {:?}", stats.episodes, stats.episodes_by_scope);
             println!("行为模式: {}", stats.behaviors);
             println!(
                 "上下文: {}/{} tokens（{} 条）",

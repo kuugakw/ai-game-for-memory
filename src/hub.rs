@@ -1,10 +1,11 @@
 //! `MemoryHub`：整个记忆引擎的统一入口。
 //!
-//! 它协调七个子系统：
+//! 它协调八个子系统：
 //! - [`StagingLog`] 临时流水
 //! - [`ArchivalStore`] 分类归档
 //! - [`SnapshotStore`] 精确状态快照
 //! - [`KnowledgeStore`] 知识库 + 本地检索
+//! - [`crate::episode::EpisodeStore`] 游戏事件记忆（Episode）
 //! - [`DecisionStore`] 决策审查
 //! - [`BehaviorStore`] 行为三态
 //! - [`ContextWindow`] 有上界的上下文窗口
@@ -26,10 +27,11 @@ use crate::config::Config;
 use crate::context::{ContextInfo, ContextWindow};
 use crate::decision::{DecisionRequest, DecisionReview, DecisionStore};
 use crate::doctor::DoctorReport;
+use crate::episode::{Episode, EpisodeHit, EpisodeRequest, EpisodeSearchOptions, EpisodeStore};
 use crate::error::{MemoryError, Result};
 use crate::knowledge::{
-    KnowledgeDoc, KnowledgeStore, KnowledgeUpdate, RememberRequest, RememberResult, SearchHit,
-    SearchOptions,
+    KnowledgeDoc, KnowledgeStore, KnowledgeUpdate, RememberRequest, RememberResult, RememberStatus,
+    SearchHit, SearchOptions,
 };
 use crate::lock::WorkspaceLock;
 use crate::model::{
@@ -40,7 +42,10 @@ use crate::staging::{StageOptions, StagingLog, StagingRecord, StagingScan};
 use crate::util;
 
 /// 当前磁盘格式版本；出现在 `<workspace>/meta.json`。
-pub const SCHEMA_VERSION: u64 = 1;
+///
+/// 版本 2 新增 `episodes/` 事件层，旧版本二进制不识别它；打开版本 1 的 workspace
+/// 成功后会把 `meta.json` 升级到版本 2，从而阻止旧二进制继续写入同一个 workspace。
+pub const SCHEMA_VERSION: u64 = 2;
 /// 磁盘格式的标识名。
 pub const FORMAT_NAME: &str = "ai-game-for-memory";
 /// `clear_all` 的事务目录；位于 workspace 根下，不属于业务数据。
@@ -48,11 +53,12 @@ const CLEAR_TX_DIR: &str = ".agfm-clear-tx";
 const CLEAR_TX_FORMAT: &str = "agfm-clear-transaction";
 const CLEAR_TX_VERSION: u32 = 1;
 /// clear_all 纳入同一事务的路径（相对 workspace）。meta.json 与文件锁不在其中。
-const CLEAR_TARGETS: [&str; 8] = [
+const CLEAR_TARGETS: [&str; 9] = [
     "staging",
     "archival",
     "snapshots",
     "knowledge",
+    "episodes",
     "workflow/behaviors",
     "workflow/reviews",
     "workflow/transitions.log",
@@ -195,6 +201,8 @@ pub struct CleanupReport {
     pub archival_categories: Vec<String>,
     /// 各知识分类的文档数。
     pub knowledge_category_stats: BTreeMap<String, usize>,
+    /// 当前事件记忆数量。
+    pub episodes: usize,
     /// 上下文窗口信息。
     pub context_info: ContextInfo,
     /// 当前快照数量。
@@ -216,6 +224,10 @@ pub struct HubStats {
     pub knowledge_docs: usize,
     /// 各知识分类的文档数。
     pub knowledge_by_category: BTreeMap<String, usize>,
+    /// 游戏事件总数。
+    pub episodes: usize,
+    /// 各作用域的事件数。
+    pub episodes_by_scope: BTreeMap<String, usize>,
     /// 行为模式数量。
     pub behaviors: usize,
     /// 上下文窗口信息。
@@ -233,6 +245,7 @@ pub struct MemoryHub {
     archival: ArchivalStore,
     snapshots: SnapshotStore,
     knowledge: KnowledgeStore,
+    episodes: EpisodeStore,
     decisions: DecisionStore,
     behaviors: BehaviorStore,
     context: ContextWindow,
@@ -252,6 +265,7 @@ impl MemoryHub {
         let lock = WorkspaceLock::acquire(&workspace)?;
 
         let meta_path = workspace.join("meta.json");
+        let mut meta_to_upgrade: Option<Value> = None;
         if meta_path.exists() {
             let bytes = fs::read(&meta_path)?;
             let meta: Value = serde_json::from_slice(&bytes).map_err(|err| {
@@ -278,6 +292,9 @@ impl MemoryHub {
                     meta_path.display()
                 )));
             }
+            if version < SCHEMA_VERSION {
+                meta_to_upgrade = Some(meta);
+            }
         } else {
             util::write_json_atomic(
                 &meta_path,
@@ -301,6 +318,7 @@ impl MemoryHub {
             config.conflict_threshold,
             config.hybrid_vector_weight,
         )?;
+        let episodes = EpisodeStore::new(&workspace)?;
         let decisions = DecisionStore::new(&workspace, config.review_high_risk_only)?;
         let behaviors = BehaviorStore::new(&workspace)?;
         let context = ContextWindow::open(
@@ -308,6 +326,11 @@ impl MemoryHub {
             config.context_max_tokens,
             config.context_eviction_ratio,
         )?;
+        if let Some(mut meta) = meta_to_upgrade {
+            // 所有 Store 成功加载后才升级标记；写入失败则本次打开失败且旧标记保持不变。
+            meta["schema_version"] = json!(SCHEMA_VERSION);
+            util::write_json_atomic(&meta_path, &meta)?;
+        }
 
         Ok(Self {
             config,
@@ -317,6 +340,7 @@ impl MemoryHub {
             archival,
             snapshots,
             knowledge,
+            episodes,
             decisions,
             behaviors,
             context,
@@ -574,6 +598,93 @@ impl MemoryHub {
     }
 
     // ------------------------------------------------------------------
+    // 游戏事件记忆（Episode）
+    // ------------------------------------------------------------------
+
+    /// 记录一条带游戏时间、作用域与参与者的事件；原子写盘成功后才进入内存索引。
+    pub fn record_episode(&mut self, request: EpisodeRequest) -> Result<Episode> {
+        self.episodes.record(request)
+    }
+
+    /// 按 ID 获取一条事件。
+    pub fn get_episode(&self, episode_id: &str) -> Option<&Episode> {
+        self.episodes.get(episode_id)
+    }
+
+    /// 列出事件（可按作用域限定），按游戏时间升序。
+    pub fn list_episodes(&self, scope: Option<&str>) -> Vec<Episode> {
+        self.episodes.list(scope)
+    }
+
+    /// 按游戏时间、角色、地点、类型、重要度过滤并对事件摘要做 BM25 检索。
+    pub fn search_episodes(
+        &self,
+        query: &str,
+        options: &EpisodeSearchOptions,
+    ) -> Result<Vec<EpisodeHit>> {
+        self.episodes.search(query, options)
+    }
+
+    /// 删除一条事件并同步移除索引；返回是否确实删除了。
+    pub fn remove_episode(&mut self, episode_id: &str) -> Result<bool> {
+        self.episodes.remove(episode_id)
+    }
+
+    /// 事件总数。
+    pub fn episode_count(&self) -> usize {
+        self.episodes.len()
+    }
+
+    /// 各作用域的事件数。
+    pub fn episode_stats(&self) -> BTreeMap<String, usize> {
+        self.episodes.scope_stats()
+    }
+
+    /// 把事件巩固为一条知识，并把事件 ID 写入证据链。
+    ///
+    /// 正文与元数据仍完全遵守 [`MemoryHub::remember`] 的冲突 / 确认规则；本方法只额外
+    /// 保证 `Evidence { kind: "episode", reference: episode_id, at: recorded_at }` 被记录。
+    /// 若同一正文已存在而 `remember` 返回 `unchanged`，仍会通过元数据更新补齐这条证据
+    /// （可能使该条知识的 `revision + 1`）。多个事件可依次巩固到同一知识条目，证据累积。
+    pub fn remember_from_episode(
+        &mut self,
+        episode_id: &str,
+        mut request: RememberRequest,
+    ) -> Result<RememberResult> {
+        let episode = self
+            .episodes
+            .get(episode_id)
+            .cloned()
+            .ok_or_else(|| MemoryError::NotFound(format!("事件 `{episode_id}` 不存在")))?;
+        if !request
+            .evidence
+            .iter()
+            .any(|evidence| evidence.kind == "episode" && evidence.reference == episode_id)
+        {
+            request.evidence.push(episode.evidence());
+        }
+        let mut result = self.remember(request)?;
+        if result.status == RememberStatus::Unchanged {
+            let doc = result.doc.clone().ok_or_else(|| {
+                MemoryError::Corrupt("unchanged 结果缺少已有知识文档".to_string())
+            })?;
+            let already_linked = doc
+                .evidence
+                .iter()
+                .any(|evidence| evidence.kind == "episode" && evidence.reference == episode_id);
+            if !already_linked {
+                let mut evidence = doc.evidence.clone();
+                evidence.push(episode.evidence());
+                result.doc = Some(self.update_knowledge_metadata(
+                    &doc.doc_id,
+                    KnowledgeUpdate::new().evidence(evidence),
+                )?);
+            }
+        }
+        Ok(result)
+    }
+
+    // ------------------------------------------------------------------
     // 决策审查 + 行为三态
     // ------------------------------------------------------------------
 
@@ -730,6 +841,7 @@ impl MemoryHub {
         };
         let archival_categories = self.list_archival_categories()?;
         let knowledge_category_stats = self.knowledge_stats();
+        let episodes = self.episodes.len();
         let context_info = self.context_info();
         let snapshots = self.list_snapshots()?.len();
         Ok(CleanupReport {
@@ -737,6 +849,7 @@ impl MemoryHub {
             expired_staging_removed,
             archival_categories,
             knowledge_category_stats,
+            episodes,
             context_info,
             snapshots,
         })
@@ -834,6 +947,7 @@ impl MemoryHub {
         self.staging.reset_after_clear();
         self.archival.reset_after_clear();
         self.knowledge.reset_after_clear();
+        self.episodes.reset_after_clear();
         self.behaviors.reset_after_clear();
         self.context.reset_after_clear();
         for dir in [
@@ -841,6 +955,7 @@ impl MemoryHub {
             "archival",
             "snapshots",
             "knowledge",
+            "episodes",
             "workflow/behaviors",
             "workflow/reviews",
         ] {
@@ -863,6 +978,8 @@ impl MemoryHub {
         let snapshots = self.snapshots.list()?.len();
         let knowledge_by_category = self.knowledge_stats();
         let knowledge_docs = knowledge_by_category.values().sum();
+        let episodes = self.episodes.len();
+        let episodes_by_scope = self.episode_stats();
         let behaviors = self.behaviors.list(None).len();
         let active_staging_file = self
             .staging
@@ -875,6 +992,8 @@ impl MemoryHub {
             snapshots,
             knowledge_docs,
             knowledge_by_category,
+            episodes,
+            episodes_by_scope,
             behaviors,
             context: self.context_info(),
             active_staging_file,
