@@ -256,7 +256,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   （`None` = 客观事实，`Some("alice")` = Alice 相信的命题），`is_belief()` 只是后者是否为 `Some`。
   旧 JSON 缺字段时 serde 默认 `world` / `None`，因此 `ai-game-for-memory 0.1.2` 的卡片无需迁移。
   `verified` 只表示宿主确认过这张卡；确认过“Alice 相信 X”不等于 X 客观为真。
-- **冲突域是 `(category, scope, holder)`**：规范化后三者全同才精确去重或做 Jaccard 相似闸门；
+- **冲突域是 `(category, scope, holder)`**：分类精确相同，`scope / holder` 规范化后相同，才精确去重或做 Jaccard 相似闸门；
   同样正文可以同时作为世界事实、Alice 的信念、Bob 的信念存在。默认 world/事实沿用旧确定性 ID 种子；
   带视角的新条目把 scope / holder 纳入自动 ID，避免误共用。0 阈值仍做同视角精确去重。
   生成 ID 在非默认视角间只是几乎不碰撞，真正唯一性由域内 canonical 去重保证。

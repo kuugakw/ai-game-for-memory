@@ -11,7 +11,7 @@
 - **示例与文档**：新增 `examples/game_episode.rs`，README / DESIGN 记录 API、语义与边界；新增 5 项 `tests/episodes.rs` 集成测试。
 - **知识卡片 `scope / holder`**：`KnowledgeDoc`、`RememberRequest` 新增 `scope`（默认 `world`）与 `holder: Option<String>`（`None` 是客观事实，`Some(name)` 是指定角色相信的命题），`KnowledgeDoc::is_belief()`。旧版知识 JSON 缺字段时自动按 `world` / 事实加载，不做文件迁移。同一句正文可同时是世界真相与某 NPC 的误信，不互相覆盖或去重。
 - **按视角联合读取**：新增 `KnowledgeView { scopes, holders }`、`SearchOptions::view(...)`、`MemoryHub::list_knowledge_in_view`。例如 `.scopes(["world","save:slot-1"]).facts().holder("alice")` 只让这些分区的客观事实与 Alice 的信念进入候选；`SearchHit` 带回 `scope / holder`。默认未设 view 的检索 / 列表仍全局可见。`KnowledgeView` 是宿主选择的过滤视角，不是认证 / ACL。
-- **冲突域与更新规则**：去重、相似文本闸门与自动 ID 改为围绕规范化后的 `(category, scope, holder)`；不同作用域 / 持有者不互相冲突，同视角仍保持旧闸门。`KnowledgeUpdate` 可 `.scope(...)`、`.holder(...)`、`.clear_holder()`；元数据移动与显式 `doc_id + confirm` 覆盖都会按最终目标视角检查同文唯一性，冲突时返回 `InvalidInput` 且不改内存。显式覆盖的目标视角取自本次请求，确认重试保留旧视角时需重传。
+- **冲突域与更新规则**：去重、相似文本闸门与自动 ID 改为围绕 `(category, scope, holder)`（分类精确，作用域 / 持有者规范化后比较）；不同作用域 / 持有者不互相冲突，同视角仍保持旧闸门。`KnowledgeUpdate` 可 `.scope(...)`、`.holder(...)`、`.clear_holder()`；元数据移动与显式 `doc_id + confirm` 覆盖都会按最终目标视角检查同文唯一性，冲突时返回 `InvalidInput` 且不改内存。显式覆盖的目标视角取自本次请求，确认重试保留旧视角时需重传。
 - **CLI 与示例**：`remember` 新增 `--scope / --holder`，`recall` 与 `knowledge list` 新增可重复 `--scope / --holder` 及 `--facts`，`knowledge update` 新增 `--scope / --holder / --clear-holder`；新增 `examples/game_beliefs.rs` 与 4 项 `tests/knowledge_scopes.rs`、1 项 CLI 视角测试。
 
 ### 格式 / API 变化

@@ -796,8 +796,8 @@ impl KnowledgeStore {
     ///      若显式指定了一个新的 `doc_id`，则按调用方意图新建一条独立文档；
     /// 3. 无冲突 → 新建。
     ///
-    /// “同视角”指 `(category, scope, holder)` 三者规范化后都相同：世界事实与某角色相信同一句
-    /// 命题是两条独立知识，不同角色各自相信同一命题也不会互相去重或冲突。作用域比较忽略
+    /// “同视角”指分类精确相同，且 `scope` / `holder` 规范化后相同：世界事实与某角色相信同一句
+    /// 命题是两条独立知识，不同角色各自相信同一命题也不会互相去重或冲突。作用域与持有者比较忽略
     /// NFKC / 大小写 / 额外空白；`holder = None`（事实）与 `Some(..)`（信念）永不混为一条。
     pub fn remember(&mut self, req: RememberRequest) -> Result<RememberResult> {
         self.validate_request(&req)?;

@@ -303,8 +303,8 @@ agfm -w save_001_memory doctor
 - `scope` 是分区标签，默认 `world`，例如存档 `save:slot-1`；`holder` 是认知归属，缺省 / `null`
   表示客观事实，`Some("alice")` 表示“Alice 相信这条命题”。`KnowledgeDoc::is_belief()` 等价于
   `holder.is_some()`。`verified` 仍只表示宿主是否确认了这张卡片，不代表角色信念符合世界真相。
-- 同样一句“钥匙在东塔”可以同时是世界事实和 Alice 的误信：**规范化后的 `(category, scope, holder)`
-  相同才是同一冲突域**。跨作用域或跨持有者不精确去重、不触发相似冲突；同一持有者改写自己的信念
+- 同样一句“钥匙在东塔”可以同时是世界事实和 Alice 的误信：**分类精确相同，且 scope / holder
+  规范化后相同才是同一冲突域**。跨作用域或跨持有者不精确去重、不触发相似冲突；同一持有者改写自己的信念
   仍走原来的确认闸门。旧卡片没有这两个字段，加载后自动为 `scope="world", holder=None`，仍参与旧视角去重。
 - 用 `KnowledgeView` 选择候选并集：`KnowledgeView::new().scopes(["world", "save:slot-1"]).facts().holder("alice")`
   表示“这些作用域内的客观事实，加上 Alice 的信念”。`scopes([])` / `holders([])` 分别是不限制作用域 /
