@@ -1,11 +1,12 @@
 //! `MemoryHub`：整个记忆引擎的统一入口。
 //!
-//! 它协调八个子系统：
+//! 它协调九个子系统：
 //! - [`StagingLog`] 临时流水
 //! - [`ArchivalStore`] 分类归档
 //! - [`SnapshotStore`] 精确状态快照
 //! - [`KnowledgeStore`] 知识库 + 本地检索
 //! - [`crate::episode::EpisodeStore`] 游戏事件记忆（Episode）
+//! - [`crate::checkpoint::MemoryCheckpointStore`] 全量记忆检查点与时间线分支
 //! - [`DecisionStore`] 决策审查
 //! - [`BehaviorStore`] 行为三态
 //! - [`ContextWindow`] 有上界的上下文窗口
@@ -23,6 +24,10 @@ use serde_json::{json, Value};
 
 use crate::archival::{ArchivalStats, ArchivalStore};
 use crate::behavior::{Behavior, BehaviorStore};
+use crate::checkpoint::{
+    self, MemoryBranch, MemoryCheckpoint, MemoryCheckpointStore, MemoryRestoreOptions,
+    MemoryRestoreReport,
+};
 use crate::config::Config;
 use crate::context::{ContextInfo, ContextWindow};
 use crate::decision::{DecisionRequest, DecisionReview, DecisionStore};
@@ -43,8 +48,8 @@ use crate::util;
 
 /// 当前磁盘格式版本；出现在 `<workspace>/meta.json`。
 ///
-/// 版本 2 新增 `episodes/` 事件层，旧版本二进制不识别它；打开版本 1 的 workspace
-/// 成功后会把 `meta.json` 升级到版本 2，从而阻止旧二进制继续写入同一个 workspace。
+/// 未发布的版本 2 新增 `episodes/`、知识视角字段与 `checkpoints/`；旧版本二进制不识别它们。
+/// 打开版本 1 的 workspace 成功后会把 `meta.json` 升级到版本 2，从而阻止旧二进制继续写入同一个 workspace。
 pub const SCHEMA_VERSION: u64 = 2;
 /// 磁盘格式的标识名。
 pub const FORMAT_NAME: &str = "ai-game-for-memory";
@@ -53,7 +58,7 @@ const CLEAR_TX_DIR: &str = ".agfm-clear-tx";
 const CLEAR_TX_FORMAT: &str = "agfm-clear-transaction";
 const CLEAR_TX_VERSION: u32 = 1;
 /// clear_all 纳入同一事务的路径（相对 workspace）。meta.json 与文件锁不在其中。
-const CLEAR_TARGETS: [&str; 9] = [
+const CLEAR_TARGETS: [&str; 10] = [
     "staging",
     "archival",
     "snapshots",
@@ -63,6 +68,7 @@ const CLEAR_TARGETS: [&str; 9] = [
     "workflow/reviews",
     "workflow/transitions.log",
     "context_state.json",
+    "checkpoints",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +213,8 @@ pub struct CleanupReport {
     pub context_info: ContextInfo,
     /// 当前快照数量。
     pub snapshots: usize,
+    /// 当前全量记忆检查点数量。
+    pub memory_checkpoints: usize,
 }
 
 /// `MemoryHub::stats` 的总体统计。
@@ -234,6 +242,12 @@ pub struct HubStats {
     pub context: ContextInfo,
     /// 当前正在写的临时流水文件（未写入过则为 `None`）。
     pub active_staging_file: Option<String>,
+    /// 全量记忆检查点数量。
+    pub memory_checkpoints: usize,
+    /// 记忆时间线分支数量。
+    pub memory_branches: usize,
+    /// 当前活动记忆分支。
+    pub memory_branch: String,
 }
 
 /// 分层记忆引擎的统一入口。
@@ -246,9 +260,45 @@ pub struct MemoryHub {
     snapshots: SnapshotStore,
     knowledge: KnowledgeStore,
     episodes: EpisodeStore,
+    checkpoints: MemoryCheckpointStore,
     decisions: DecisionStore,
     behaviors: BehaviorStore,
     context: ContextWindow,
+}
+
+struct LoadedStores {
+    staging: StagingLog,
+    archival: ArchivalStore,
+    snapshots: SnapshotStore,
+    knowledge: KnowledgeStore,
+    episodes: EpisodeStore,
+    decisions: DecisionStore,
+    behaviors: BehaviorStore,
+    context: ContextWindow,
+}
+
+impl LoadedStores {
+    fn load(config: &Config, workspace: &Path) -> Result<Self> {
+        Ok(Self {
+            staging: StagingLog::new(workspace, config.staging_roll_hours)?,
+            archival: ArchivalStore::new(workspace)?,
+            snapshots: SnapshotStore::new(workspace)?,
+            knowledge: KnowledgeStore::new(
+                workspace,
+                config.rag_top_k,
+                config.conflict_threshold,
+                config.hybrid_vector_weight,
+            )?,
+            episodes: EpisodeStore::new(workspace)?,
+            decisions: DecisionStore::new(workspace, config.review_high_risk_only)?,
+            behaviors: BehaviorStore::new(workspace)?,
+            context: ContextWindow::open(
+                workspace,
+                config.context_max_tokens,
+                config.context_eviction_ratio,
+            )?,
+        })
+    }
 }
 
 impl MemoryHub {
@@ -306,26 +356,12 @@ impl MemoryHub {
             )?;
         }
 
-        // 必须在加载各 Store 之前完成中断的 clear_all：未提交的恢复旧数据，已提交的保持空。
+        // 必须在加载各 Store 之前完成中断的恢复 / clear_all 事务。
+        checkpoint::recover_restore_transactions(&workspace)?;
         recover_clear_transactions(&workspace)?;
 
-        let staging = StagingLog::new(&workspace, config.staging_roll_hours)?;
-        let archival = ArchivalStore::new(&workspace)?;
-        let snapshots = SnapshotStore::new(&workspace)?;
-        let knowledge = KnowledgeStore::new(
-            &workspace,
-            config.rag_top_k,
-            config.conflict_threshold,
-            config.hybrid_vector_weight,
-        )?;
-        let episodes = EpisodeStore::new(&workspace)?;
-        let decisions = DecisionStore::new(&workspace, config.review_high_risk_only)?;
-        let behaviors = BehaviorStore::new(&workspace)?;
-        let context = ContextWindow::open(
-            &workspace,
-            config.context_max_tokens,
-            config.context_eviction_ratio,
-        )?;
+        let loaded = LoadedStores::load(&config, &workspace)?;
+        let checkpoints = MemoryCheckpointStore::new(&workspace)?;
         if let Some(mut meta) = meta_to_upgrade {
             // 所有 Store 成功加载后才升级标记；写入失败则本次打开失败且旧标记保持不变。
             meta["schema_version"] = json!(SCHEMA_VERSION);
@@ -336,14 +372,15 @@ impl MemoryHub {
             config,
             workspace,
             _lock: lock,
-            staging,
-            archival,
-            snapshots,
-            knowledge,
-            episodes,
-            decisions,
-            behaviors,
-            context,
+            staging: loaded.staging,
+            archival: loaded.archival,
+            snapshots: loaded.snapshots,
+            knowledge: loaded.knowledge,
+            episodes: loaded.episodes,
+            checkpoints,
+            decisions: loaded.decisions,
+            behaviors: loaded.behaviors,
+            context: loaded.context,
         })
     }
 
@@ -529,6 +566,142 @@ impl MemoryHub {
     /// 按精确 snapshot_id 删除快照。
     pub fn delete_snapshot(&mut self, snapshot_id: &str) -> Result<bool> {
         self.snapshots.delete(snapshot_id)
+    }
+
+    // ------------------------------------------------------------------
+    // 全量记忆检查点与时间线分支
+    // ------------------------------------------------------------------
+
+    /// 保存全部业务记忆层的检查点，而不是只保存上下文或某个业务对象。
+    ///
+    /// 包含 staging、archival、普通 snapshots、knowledge、episodes、行为 / 决策工作流和
+    /// `context_state.json`；不包含检查点本身、元数据、锁和事务目录。检查点不可变，名称可重复。
+    pub fn create_memory_checkpoint(
+        &mut self,
+        name: &str,
+        message: Option<&str>,
+    ) -> Result<MemoryCheckpoint> {
+        self.staging.close();
+        self.checkpoints.create(&self.workspace, name, message)
+    }
+
+    /// 列出全部有效检查点（按创建序号升序）。
+    pub fn list_memory_checkpoints(&self) -> Vec<MemoryCheckpoint> {
+        self.checkpoints.list()
+    }
+
+    /// 按精确检查点 ID 或精确名称查找；同名取序号最新的检查点。
+    pub fn get_memory_checkpoint(&self, id_or_name: &str) -> Option<MemoryCheckpoint> {
+        self.checkpoints.get(id_or_name)
+    }
+
+    /// 列出时间线分支及其头指针。
+    pub fn list_memory_branches(&self) -> Vec<MemoryBranch> {
+        self.checkpoints.branches()
+    }
+
+    /// 当前活动的记忆时间线分支名。
+    pub fn current_memory_branch(&self) -> &str {
+        self.checkpoints.active_branch()
+    }
+
+    /// 删除精确检查点 ID；仍被分支头或其它检查点父链引用时拒绝删除。
+    pub fn delete_memory_checkpoint(&mut self, checkpoint_id: &str) -> Result<bool> {
+        self.checkpoints.delete(checkpoint_id)
+    }
+
+    /// 从检查点恢复全部业务记忆层，并重建内存索引。
+    ///
+    /// 默认先自动保存当前状态（`save_current=true`），再校验检查点每个文件的大小与 SHA-256，
+    /// 把旧业务路径移入备份、安装新状态、构建全部新 Store，最后写提交标记。任一步失败都会
+    /// 恢复旧文件、旧分支注册表和原内存视图。`branch=None` 回到目标所属分支 / 检查点；
+    /// `branch=Some(new_name)` 从目标状态创建并切到新分支，原分支的检查点保持不动。
+    pub fn restore_memory_checkpoint(
+        &mut self,
+        checkpoint_id_or_name: &str,
+        options: MemoryRestoreOptions,
+    ) -> Result<MemoryRestoreReport> {
+        let target = self.checkpoints.get(checkpoint_id_or_name).ok_or_else(|| {
+            MemoryError::NotFound(format!("记忆检查点不存在: {checkpoint_id_or_name}"))
+        })?;
+        // 先验证目标分支计划，避免无效分支名触发不必要的自动保护检查点。
+        self.checkpoints
+            .plan_restore(&target, options.branch.as_deref())?;
+        let previous_branch = self.checkpoints.active_branch().to_string();
+        self.staging.close();
+        let safety_checkpoint = if options.save_current {
+            Some(self.checkpoints.create(
+                &self.workspace,
+                &format!("before-restore-{}", target.name),
+                Some("自动保护：恢复全量记忆检查点之前的当前状态"),
+            )?)
+        } else {
+            None
+        };
+        let planned = self
+            .checkpoints
+            .plan_restore(&target, options.branch.as_deref())?;
+        let manifest = self
+            .checkpoints
+            .manifest(&target.checkpoint_id)
+            .cloned()
+            .ok_or_else(|| {
+                MemoryError::Corrupt(format!("检查点 {} 的 manifest 丢失", target.checkpoint_id))
+            })?;
+        let mut transaction = checkpoint::prepare_restore_transaction(
+            &self.workspace,
+            &target.checkpoint_id,
+            &manifest,
+        )?;
+        transaction.install_restored_state(&self.workspace)?;
+        let loaded = match LoadedStores::load(&self.config, &self.workspace) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                return Err(match transaction.rollback_restored_state(&self.workspace) {
+                    Ok(()) => err,
+                    Err(rollback_err) => MemoryError::Io(std::io::Error::other(format!(
+                        "恢复后构建 Store 失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
+                    ))),
+                });
+            }
+        };
+        if let Err(err) = self.checkpoints.write_planned_registry(&planned) {
+            // 新 Store 的 staging 可能持有恢复后文件的打开句柄；Windows 回滚前必须先释放。
+            drop(loaded);
+            return Err(match transaction.rollback_restored_state(&self.workspace) {
+                Ok(()) => err,
+                Err(rollback_err) => MemoryError::Io(std::io::Error::other(format!(
+                    "写入恢复后的分支注册表失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
+                ))),
+            });
+        }
+        if let Err(err) = transaction.mark_committed() {
+            drop(loaded);
+            return Err(match transaction.rollback_restored_state(&self.workspace) {
+                Ok(()) => err,
+                Err(rollback_err) => MemoryError::Io(std::io::Error::other(format!(
+                    "写恢复事务提交标记失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
+                ))),
+            });
+        }
+        self.checkpoints.replace_registry(planned);
+        self.staging = loaded.staging;
+        self.archival = loaded.archival;
+        self.snapshots = loaded.snapshots;
+        self.knowledge = loaded.knowledge;
+        self.episodes = loaded.episodes;
+        self.decisions = loaded.decisions;
+        self.behaviors = loaded.behaviors;
+        self.context = loaded.context;
+        transaction.cleanup_after_commit();
+        Ok(MemoryRestoreReport {
+            checkpoint_id: target.checkpoint_id,
+            previous_branch,
+            branch: self.checkpoints.active_branch().to_string(),
+            safety_checkpoint,
+            files_restored: manifest.files.len(),
+            bytes_restored: manifest.checkpoint.total_bytes,
+        })
     }
 
     // ------------------------------------------------------------------
@@ -855,6 +1028,7 @@ impl MemoryHub {
         let episodes = self.episodes.len();
         let context_info = self.context_info();
         let snapshots = self.list_snapshots()?.len();
+        let memory_checkpoints = self.checkpoints.len();
         Ok(CleanupReport {
             archival,
             expired_staging_removed,
@@ -863,10 +1037,11 @@ impl MemoryHub {
             episodes,
             context_info,
             snapshots,
+            memory_checkpoints,
         })
     }
 
-    /// 清空所有业务数据（流水、归档、快照、知识、决策、行为、上下文）。
+    /// 清空所有业务数据（流水、归档、快照、知识、事件、检查点与分支、决策、行为、上下文）。
     ///
     /// 所有数据路径先被原子 rename 到同一个事务备份目录，全部成功后才写入提交标记；
     /// 任一步失败会移回原处，内存状态不变。提交成功后重置各 Store 并清理逻辑上已删除的备份。
@@ -959,6 +1134,7 @@ impl MemoryHub {
         self.archival.reset_after_clear();
         self.knowledge.reset_after_clear();
         self.episodes.reset_after_clear();
+        self.checkpoints.reset_after_clear();
         self.behaviors.reset_after_clear();
         self.context.reset_after_clear();
         for dir in [
@@ -967,6 +1143,7 @@ impl MemoryHub {
             "snapshots",
             "knowledge",
             "episodes",
+            "checkpoints",
             "workflow/behaviors",
             "workflow/reviews",
         ] {
@@ -1008,6 +1185,9 @@ impl MemoryHub {
             behaviors,
             context: self.context_info(),
             active_staging_file,
+            memory_checkpoints: self.checkpoints.len(),
+            memory_branches: self.checkpoints.branches().len(),
+            memory_branch: self.checkpoints.active_branch().to_string(),
         })
     }
 

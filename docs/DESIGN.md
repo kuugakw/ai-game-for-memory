@@ -44,12 +44,13 @@
   record / search_episode ► EpisodeStore（events JSON + BM25 索引）   │
   review_decision ────────► DecisionStore（reviews/<id>.json）       │
   behavior_* ─────────────► BehaviorStore（behaviors/ + transitions） │
-  snapshot_* ─────────────► SnapshotStore（全量 JSON + 可选上下文）   │
+  snapshot_* ─────────────► SnapshotStore（调用方 state + 上下文）   │
+  memory_checkpoint_* ────► MemoryCheckpointStore（全量业务副本）    │
                           └───────────────────────────────────────────┘
 ```
 
 `MemoryHub` 打开 workspace 时按固定顺序做：校验配置 → 创建目录 → 取独占文件锁 → 检查 / 写入
-`meta.json`（`schema_version`）→ 初始化八个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
+`meta.json`（`schema_version`）→ 初始化九个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
 （快照包含上下文、清上下文前打快照、归档消耗 staging 等）。
 
 源码模块：
@@ -60,6 +61,7 @@
 | `src/staging.rs` | 第一层：流水记录、滚动文件、崩溃尾巴修复、扫描 |
 | `src/archival.rs` | 第二层：路由、幂等、START_MARKER、计数 |
 | `src/snapshot.rs` | 第三层：快照 CRUD、名称 / 前缀解析、安全 ID |
+| `src/checkpoint.rs` | 全量记忆检查点、完整性 manifest、时间线分支、恢复事务与崩溃恢复 |
 | `src/knowledge.rs` | 知识卡片、治理闸门、内存索引、BM25 / 向量 / RRF 检索 |
 | `src/episode.rs` | 游戏事件记忆：作用域 / 游戏时间过滤、BM25 检索、持久化与损坏保护 |
 | `src/decision.rs` | 决策请求 / 审查记录 / 结构闸门 / 审计统计 |
@@ -247,8 +249,8 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **巩固为知识**：`remember_from_episode` 复用原知识闸门，只保证附上 `Evidence(kind="episode",
   reference=episode_id, at=recorded_at)`；不把事件自动升级为已确认事实。`unchanged` 时通过元数据
   更新补证据，保留已有证据，重复同一事件幂等。冲突被拦截时不写知识也不留下新证据。
-- **边界**：没有按重要度自动保留 / 衰减 / 巩固调度，没有游戏内有效期、as_of 历史视图，也没有把
-  Episode 纳入 MemoryHub 快照回滚。它们是后续生命周期与 checkpoint 主题，不在这个增量里假装完成。
+- **边界**：没有按重要度自动保留 / 衰减 / 巩固调度，没有游戏内有效期、as_of 历史视图；旧 `Snapshot`
+  不含 Episode，但 3.11 的全量 Memory checkpoint 会连同 Episode 一起保存 / 恢复。
 
 ### 3.10 知识作用域与角色信念：同一命题可以既是真相又是误信
 
@@ -273,12 +275,45 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   不确定度、信念随时间变化 / 自动修正、ACL 或 scoped 写入权限。检索的冲突启发式仍是词面 Jaccard，
   “世界真相 vs 误信”的最终裁决与叙事效果由宿主负责。
 
-### 3.11 错误与体检
+### 3.11 全量记忆检查点与时间线分支：整份记忆的存档，不是 Git
+
+- **为什么另建一层**：`SnapshotStore` 只保存调用方 JSON state 与可选上下文，恢复时不会还原知识、事件、
+  归档、行为与决策。真正读档需要覆盖全部业务文件；为避免破坏已发布的普通快照 API / 目录，新层用
+  `checkpoints/`、`create_memory_checkpoint / restore_memory_checkpoint` 等独立名称，旧快照语义不变。
+- **完整边界**：`MEMORY_DATA_TARGETS` 包括 staging、archival、snapshots、knowledge、episodes、
+  workflow/behaviors、workflow/reviews、workflow/transitions.log、context_state.json。排除 checkpoints
+  自己、meta、锁、clear / restore 事务目录。每个检查点是一个不可变完整副本，不做增量去重或压缩。
+- **manifest 与诊断**：`manifest.json` 写 `format/version/checkpoint/files`，每个文件记录相对路径、大小、
+  SHA-256。复制只允许固定业务路径之下的普通相对路径，拒绝符号链接逃逸；正式目录由隐藏临时目录 rename
+  产生。`doctor` 的 `memory_checkpoints` 层核对 manifest 与每个副本摘要；损坏恢复在移动 live 前报 `Corrupt`。
+- **分支**：注册表 `registry.json` 保存 `active_branch`、`next_sequence`、各分支头与分叉起点。
+  默认 main。检查点记创建时分支、该分支上一头为 `parent_checkpoint_id`、全局 `sequence`；创建更新该
+  分支头。恢复 `branch=None` 把目标所属分支头设回目标；`branch=Some(new)` 只接受尚未存在的名字，
+  以目标为分叉起点创建新头。其它分支的检查点保持不动；恢复已有分支用该分支上的检查点目标即可。
+  没有合并 / rebase / cherry-pick；删除拒绝仍是分支头或其它检查点父节点的 ID。
+- **自动保护**：默认 `save_current=true` 先在原分支创建 `before-restore-<name>` 检查点，再恢复目标。
+  自动保护检查点保留为目标分支上的一个非头节点；原分支头一般被保护点推进，若恢复同分支旧点则头回退到目标。
+  可用 `save_current(false)` 关闭，但库不再为当前状态提供这次回退副本。
+- **恢复事务**：`prepare` 把注册表旧字节备份、记录每个目标原有 / 不存在，按 manifest 校验并复制到
+  `.agfm-restore-tx/<id>/incoming`；`install` 先把 live 业务路径 rename 到 `backup/`，再把 incoming
+  rename 到 live；`LoadedStores::load` 在局部变量中构建全部新 Store（不先破坏旧内存），写计划好的
+  注册表，写事务 `committed`，最后才替换 `MemoryHub` 字段并清备份。普通失败在 drop 新 Store 后回滚
+  文件及注册表；旧 Store 仍可用，staging 虽曾 close 但会按需重开。
+- **中断恢复**：打开 workspace 在建 Store 前扫描恢复事务。`preparing` 用 manifest 的 `had_original`
+  删除可能已安装的新文件并移回备份，恢复旧注册表；`committed` 只清备份并保留已安装的新状态。
+  旧版 clear 事务仍独立恢复；两种事务都属于单写者串行操作，不会正常并发。
+- **清空 / 统计**：`clear_all` 把 `checkpoints/` 也纳入原 rename 事务，提交后内存注册表回到空 main。
+  `HubStats` 增加检查点数 / 分支数 / 活动分支，`CleanupReport` 增加检查点数；CLI `checkpoint`
+  提供 create / list / restore / branches / delete。
+- **边界**：单 workspace 内使用，不是迁移包或备份压缩格式；副本与源数据同样明文，包含完整副本空间成本；
+  恢复会替换活动状态，没有选择性层回滚、跨分支合并或真实并发写入。
+
+### 3.12 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（新增 `episodes/`）；版本 1 仍可打开，所有 Store
+  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（未发布增量：新增 episodes、知识视角与 checkpoints）；版本 1 仍可打开，所有 Store
   成功加载后把标记原子升级为 2，此后不支持版本 2 的旧二进制会拒绝打开，避免它忽略事件层或用旧的
   `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
@@ -307,6 +342,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
     删除与 `clear_all` 提交后索引 / 内存不留已删事件的命中。
 11. 知识视角规范化后为 `(category, scope, holder)`；同一视角内规范化同文只能有一条，显式 ID 覆盖和
     元数据移动视角都不能制造重复；不同视角的相同命题互不覆盖。
+12. 检查点一经原子 rename 发布就不可变，manifest 的 SHA-256 与数据对应；恢复前必须完整校验并准备
+    incoming，`committed` 之前中断必须回滚 live 和分支注册表，之后中断必须保留新状态；分支头 / 父链
+    引用的检查点不能删除；`clear_all` 提交后不能留下旧检查点或旧分支头。
 
 ## 5. 借鉴自 DSH 插件 vs 刻意不搬
 
@@ -325,10 +363,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 6. 测试策略
 
-- 单元测试贴着实现（39）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem` / `dedup_id` /
+- 单元测试贴着实现（41）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem` / `dedup_id` /
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
-  截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复。
-- 集成测试只走公共 API（88）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+  截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
+  检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
+- 集成测试只走公共 API（95）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照排序 / 损坏候选处理；
@@ -337,6 +376,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `tests/episodes.rs` 覆盖 Episode 回查 / 持久化 / 损坏保护 / 清空事务 / 知识证据巩固；
   `tests/knowledge_scopes.rs` 覆盖旧卡片缺省、跨视角同文与相似文本隔离、各持有者独立信念、
   `KnowledgeView` 联合候选、视角元数据更新 / 非法目标域原子回滚，以及显式覆盖的同文唯一性回归。
+  `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
+  损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
+  CLI 测试覆盖 checkpoint create/list/restore/branches。
 - CLI 端到端：通过 `CARGO_BIN_EXE_agfm` 真正起子进程，检查 JSON 输出 / 人类输出 / 退出码；
 - 文档测试保证 `src/lib.rs` 的 crate 级最小例子可编译运行；README 里的较长代码块目前由人工检查，
   没有接进 `cargo test`。
@@ -350,6 +392,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 3. **生命周期**：模型写入的低价值知识永久保留？需要 TTL / 重要度 / 归档（参考插件但简化）。
 4. **更强的冲突判定**：按槽位 / 属性检测（“HP 上限 = 100 → 200”）而不仅靠 Jaccard；需要领域结构。
 5. **性能**：索引全量内存、全量扫描查 df；到万级 / 十万级文档时的倒排 / 缓存策略；
-6. **游戏存档与生命周期**：真正的 Memory checkpoint / branch、游戏时间有效期与 as_of、重要度驱动的
-   强化 / 衰减 / 自动巩固；Episode 现在只提供字段、过滤和人工调用巩固。
+6. **时间语义、生命周期与检查点演进**：游戏时间有效期 / as_of、重要度驱动的强化 / 衰减 / 自动巩固；
+   Episode 现在只提供字段、过滤和人工调用巩固。全量 checkpoint / branch 已落地，但没有增量 / 去重、
+   加密、合并或选择性回滚。
 7. **平台**：主要面向 Windows；已在 Windows（MSVC，Rust 1.85.1）与 WSL Linux 上验证 fmt / clippy / 全量测试 / demo，CI 只跑 `windows-latest`；macOS 未验证。

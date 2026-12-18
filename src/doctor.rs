@@ -507,6 +507,18 @@ fn diagnose_workspace_unlocked(workspace: impl AsRef<Path>) -> DoctorReport {
             );
         }
     }
+    let (checkpoint_checked, checkpoint_issues) = crate::checkpoint::diagnose(root);
+    checked += checkpoint_checked;
+    for (path, message) in checkpoint_issues {
+        push_issue(
+            &mut issues,
+            root,
+            "memory_checkpoints",
+            &path,
+            None,
+            message,
+        );
+    }
 
     DoctorReport {
         healthy: issues.is_empty(),

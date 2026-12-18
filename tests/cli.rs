@@ -681,3 +681,95 @@ fn cli_scope_holder_flags_form_fact_and_belief_views() {
     assert_eq!(hits[0]["doc_id"], "bob-key");
     assert_eq!(hits[0]["scope"], "alice-memory");
 }
+
+#[test]
+fn cli_memory_checkpoints_restore_full_state_and_fork_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().to_string_lossy().into_owned();
+    let w = w.as_str();
+    for (id, text) in [
+        ("before", "alpha fact at checkpoint"),
+        ("after", "beta fact after checkpoint"),
+    ] {
+        let out = agfm(&[
+            "-w",
+            w,
+            "--json",
+            "remember",
+            text,
+            "--category",
+            "lore",
+            "--doc-id",
+            id,
+        ]);
+        if id == "before" {
+            assert!(out.status.success(), "stderr={}", stderr_text(&out));
+            let out = agfm(&[
+                "-w",
+                w,
+                "--json",
+                "checkpoint",
+                "create",
+                "base",
+                "--message",
+                "完整记忆基线",
+            ]);
+            assert!(out.status.success(), "stderr={}", stderr_text(&out));
+            let created = stdout_json(&out);
+            assert_eq!(created["name"], "base");
+            assert_eq!(created["branch"], "main");
+            assert_eq!(created["sequence"], 1);
+            assert!(created["file_count"].as_u64().unwrap() >= 1);
+        } else {
+            assert!(out.status.success(), "stderr={}", stderr_text(&out));
+        }
+    }
+
+    let out = agfm(&["-w", w, "--json", "checkpoint", "list"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let checkpoints = stdout_json(&out);
+    assert_eq!(checkpoints.as_array().unwrap().len(), 1);
+    assert_eq!(checkpoints[0]["name"], "base");
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "checkpoint",
+        "restore",
+        "base",
+        "--branch",
+        "what-if",
+        "--no-save",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let report = stdout_json(&out);
+    assert_eq!(report["previous_branch"], "main");
+    assert_eq!(report["branch"], "what-if");
+    assert!(report["safety_checkpoint"].is_null());
+    assert_eq!(report["checkpoint_id"], checkpoints[0]["checkpoint_id"]);
+
+    let out = agfm(&["-w", w, "--json", "recall", "alpha"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let hits = stdout_json(&out);
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["doc_id"], "before");
+    let out = agfm(&["-w", w, "--json", "recall", "beta"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert!(stdout_json(&out).as_array().unwrap().is_empty());
+
+    let out = agfm(&["-w", w, "--json", "checkpoint", "branches"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let branches = stdout_json(&out);
+    assert_eq!(branches["active_branch"], "what-if");
+    let records = branches["branches"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .any(|branch| branch["name"] == "main" && branch["active"] == false));
+    assert!(records.iter().any(|branch| {
+        branch["name"] == "what-if"
+            && branch["active"] == true
+            && branch["forked_from_checkpoint_id"] == checkpoints[0]["checkpoint_id"]
+    }));
+}

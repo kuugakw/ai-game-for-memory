@@ -5,6 +5,7 @@
 //! - 入口是 [`MemoryHub`]；
 //! - 游戏线新增 [`EpisodeStore`]：带游戏时间、作用域、参与者、地点、重要度的事件记忆；
 //! - 知识卡片支持 `scope` 与 `holder`，可用 [`KnowledgeView`] 区分客观事实和角色信念；
+//! - 全量 Memory checkpoint 可恢复全部业务层，并支持保留旧检查点的命名时间线分支；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
 //! ```
@@ -27,6 +28,7 @@
 
 pub mod archival;
 pub mod behavior;
+pub mod checkpoint;
 pub mod config;
 pub mod context;
 pub mod decision;
@@ -44,6 +46,10 @@ pub mod util;
 
 pub use archival::{ArchivalStats, ArchivalStore};
 pub use behavior::{Behavior, BehaviorStore, BehaviorTransition};
+pub use checkpoint::{
+    MemoryBranch, MemoryCheckpoint, MemoryCheckpointStore, MemoryRestoreOptions,
+    MemoryRestoreReport,
+};
 pub use config::Config;
 pub use context::{ContextEntry, ContextInfo, ContextState, ContextWindow};
 pub use decision::{DecisionAudit, DecisionGate, DecisionRequest, DecisionReview, DecisionStore};
