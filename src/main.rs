@@ -8,9 +8,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use ai_game_for_memory::{
-    ArchiveCategory, BehaviorStatus, CoarseType, DecisionRequest, KnowledgeUpdate, MemoryError,
-    MemoryHub, Provenance, RememberRequest, RememberStatus, RiskLevel, SearchMode, SearchOptions,
-    StageOptions, VerifyStatus,
+    ArchiveCategory, BehaviorStatus, CoarseType, DecisionRequest, KnowledgeUpdate, KnowledgeView,
+    MemoryError, MemoryHub, Provenance, RememberRequest, RememberStatus, RiskLevel, SearchMode,
+    SearchOptions, StageOptions, VerifyStatus,
 };
 
 #[derive(Parser, Debug)]
@@ -83,6 +83,12 @@ enum Command {
         /// 分类
         #[arg(long, default_value = "general")]
         category: String,
+        /// 作用域分区（默认 world）
+        #[arg(long, default_value = "world")]
+        scope: String,
+        /// 信念持有者；不传表示客观事实
+        #[arg(long)]
+        holder: Option<String>,
         /// 显式 doc_id
         #[arg(long)]
         doc_id: Option<String>,
@@ -115,6 +121,15 @@ enum Command {
         /// 只在指定分类内检索
         #[arg(long)]
         category: Option<String>,
+        /// 只在指定作用域内检索，可重复（多个作用域是并集）
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// 包含客观事实（与 --holder 连用可构建“事实 + 该角色信念”的视角）
+        #[arg(long)]
+        facts: bool,
+        /// 包含指定角色的信念，可重复
+        #[arg(long = "holder", value_name = "HOLDER")]
+        holders: Vec<String>,
         /// 检索模式
         #[arg(long, default_value = "hybrid")]
         mode: SearchMode,
@@ -200,6 +215,15 @@ enum KnowledgeCommand {
     List {
         #[arg(long)]
         category: Option<String>,
+        /// 只在指定作用域内列出，可重复
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// 包含客观事实
+        #[arg(long)]
+        facts: bool,
+        /// 包含指定角色的信念，可重复
+        #[arg(long = "holder", value_name = "HOLDER")]
+        holders: Vec<String>,
     },
     /// 查看一条知识
     Get { doc_id: String },
@@ -211,6 +235,15 @@ enum KnowledgeCommand {
         /// 新分类
         #[arg(long)]
         category: Option<String>,
+        /// 新作用域
+        #[arg(long)]
+        scope: Option<String>,
+        /// 把条目改为指定角色持有的信念
+        #[arg(long)]
+        holder: Option<String>,
+        /// 清除持有者，把条目变为客观事实
+        #[arg(long, conflicts_with = "holder")]
+        clear_holder: bool,
         /// 新来源标识
         #[arg(long)]
         source: Option<String>,
@@ -563,6 +596,8 @@ fn run(cli: Cli) -> CliResult {
         Command::Remember {
             text,
             category,
+            scope,
+            holder,
             doc_id,
             source,
             provenance,
@@ -573,7 +608,11 @@ fn run(cli: Cli) -> CliResult {
         } => {
             let mut request = RememberRequest::new(text, category)
                 .verified(verified)
+                .scope(scope)
                 .confirm(confirm);
+            if let Some(holder) = holder {
+                request = request.holder(holder);
+            }
             if let Some(doc_id) = doc_id {
                 request = request.doc_id(doc_id);
             }
@@ -652,6 +691,9 @@ fn run(cli: Cli) -> CliResult {
             query,
             top_k,
             category,
+            scopes,
+            facts,
+            holders,
             mode,
         } => {
             let mut options = SearchOptions::default().mode(mode);
@@ -660,6 +702,20 @@ fn run(cli: Cli) -> CliResult {
             }
             if let Some(category) = category {
                 options = options.category(category);
+            }
+            let has_view = !scopes.is_empty() || facts || !holders.is_empty();
+            if has_view {
+                let mut view = KnowledgeView::new();
+                if !scopes.is_empty() {
+                    view = view.scopes(scopes);
+                }
+                if facts {
+                    view = view.facts();
+                }
+                for holder in holders {
+                    view = view.holder(holder);
+                }
+                options = options.view(view);
             }
             let hits = hub.search(&query, &options)?;
             if as_json {
@@ -683,8 +739,28 @@ fn run(cli: Cli) -> CliResult {
             Ok(0)
         }
         Command::Knowledge { command } => match command {
-            KnowledgeCommand::List { category } => {
-                let docs = hub.list_knowledge(category.as_deref());
+            KnowledgeCommand::List {
+                category,
+                scopes,
+                facts,
+                holders,
+            } => {
+                let has_view = !scopes.is_empty() || facts || !holders.is_empty();
+                let docs = if has_view {
+                    let mut view = KnowledgeView::new();
+                    if !scopes.is_empty() {
+                        view = view.scopes(scopes);
+                    }
+                    if facts {
+                        view = view.facts();
+                    }
+                    for holder in holders {
+                        view = view.holder(holder);
+                    }
+                    hub.list_knowledge_in_view(category.as_deref(), &view)?
+                } else {
+                    hub.list_knowledge(category.as_deref())
+                };
                 if as_json {
                     return emit_json(&docs);
                 }
@@ -730,6 +806,9 @@ fn run(cli: Cli) -> CliResult {
             KnowledgeCommand::Update {
                 doc_id,
                 category,
+                scope,
+                holder,
+                clear_holder,
                 source,
                 provenance,
                 verified,
@@ -741,6 +820,14 @@ fn run(cli: Cli) -> CliResult {
                 let mut update = KnowledgeUpdate::new();
                 if let Some(category) = category {
                     update = update.category(category);
+                }
+                if let Some(scope) = scope {
+                    update = update.scope(scope);
+                }
+                if clear_holder {
+                    update = update.clear_holder();
+                } else if let Some(holder) = holder {
+                    update = update.holder(holder);
                 }
                 if let Some(source) = source {
                     update = update.source(source);

@@ -4,6 +4,7 @@
 //! - 纯 Rust、纯文件（JSON / JSONL）、无网络、无向量数据库依赖；
 //! - 入口是 [`MemoryHub`]；
 //! - 游戏线新增 [`EpisodeStore`]：带游戏时间、作用域、参与者、地点、重要度的事件记忆；
+//! - 知识卡片支持 `scope` 与 `holder`，可用 [`KnowledgeView`] 区分客观事实和角色信念；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
 //! ```
@@ -55,7 +56,8 @@ pub use error::{MemoryError, Result};
 pub use hub::{CleanupReport, HubStats, MemoryHub, FORMAT_NAME, SCHEMA_VERSION};
 pub use knowledge::{
     ConflictReason, Evidence, KnowledgeChange, KnowledgeDoc, KnowledgeStore, KnowledgeUpdate,
-    RememberRequest, RememberResult, RememberStatus, SearchHit, SearchOptions,
+    KnowledgeView, RememberRequest, RememberResult, RememberStatus, SearchHit, SearchOptions,
+    DEFAULT_KNOWLEDGE_SCOPE,
 };
 pub use model::{
     ArchiveCategory, BehaviorStatus, CoarseType, Provenance, ReviewOutcome, RiskLevel, SearchMode,

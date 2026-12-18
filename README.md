@@ -15,7 +15,7 @@
 
 > 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 >
-> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
+> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
 
 ---
 
@@ -31,7 +31,7 @@ MemoryHub（Rust 库 / agfm CLI）
    ├── 临时流水 staging   每一刻发生了什么（追加写 JSONL，按小时滚动）
    ├── 分类归档 archival  按粗分类整理后的档案（幂等、可重放）
    ├── 快照 snapshots     任意状态的精确存档 / 精确恢复
-   ├── 知识库 knowledge   世界事实、NPC 设定、错误修复……可检索、可审查、可更新
+   ├── 知识库 knowledge   世界事实、NPC 设定、角色信念……带 scope / holder，可检索、可审查、可更新
    ├── 事件 memory episodes 谁在何时何地做了什么：游戏时间、参与者、地点与重要度，可检索、可巩固为知识
    ├── 决策审查 decisions 高风险动作的正反合 + 可逆性 / 恢复路径闸门
    ├── 行为三态 behaviors 可复用、可完成、可退场的做事方法
@@ -53,7 +53,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 123 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 128 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -73,8 +73,8 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 自动注入与上下文续接包。
 
 适用范围不同：插件管理**一个项目里多个对话**的长期协作记忆；本 crate 是可嵌入的记忆层。
-游戏事件（Episode）已有 `scope` 分区标签与游戏时间；知识卡片仍没有内建命名空间 / ACL，
-需要硬隔离时由宿主为角色或存档开不同 workspace，并在宿主层做范围与权限控制。
+知识卡片已有 `scope` 分区与 `holder` 认知归属，Episode 也有 `scope` 标签与游戏时间；
+它们都不是 ACL：库没有调用者身份。需要硬隔离时由宿主为角色或存档开不同 workspace，并负责只选择该角色可见的视角。
 
 ---
 
@@ -285,6 +285,7 @@ agfm -w save_001_memory doctor
   "doc_id": "k_921036f3a1b2",
   "text": "酒馆老板叫老约翰",
   "category": "world_facts",
+  "scope": "world",
   "source": "dialogue",
   "provenance": "model",
   "verified": false,
@@ -297,6 +298,34 @@ agfm -w save_001_memory doctor
 }
 ```
 
+**作用域与角色信念**
+
+- `scope` 是分区标签，默认 `world`，例如存档 `save:slot-1`；`holder` 是认知归属，缺省 / `null`
+  表示客观事实，`Some("alice")` 表示“Alice 相信这条命题”。`KnowledgeDoc::is_belief()` 等价于
+  `holder.is_some()`。`verified` 仍只表示宿主是否确认了这张卡片，不代表角色信念符合世界真相。
+- 同样一句“钥匙在东塔”可以同时是世界事实和 Alice 的误信：**规范化后的 `(category, scope, holder)`
+  相同才是同一冲突域**。跨作用域或跨持有者不精确去重、不触发相似冲突；同一持有者改写自己的信念
+  仍走原来的确认闸门。旧卡片没有这两个字段，加载后自动为 `scope="world", holder=None`，仍参与旧视角去重。
+- 用 `KnowledgeView` 选择候选并集：`KnowledgeView::new().scopes(["world", "save:slot-1"]).facts().holder("alice")`
+  表示“这些作用域内的客观事实，加上 Alice 的信念”。`scopes([])` / `holders([])` 分别是不限制作用域 /
+  不限制持有者；`.facts()` 表示 `holder=None`，`.holder(name)` 表示 `Some(name)`。作用域和持有者按
+  NFKC + 小写 + 压缩空白比较。
+
+```rust
+use ai_game_for_memory::{KnowledgeView, SearchOptions};
+
+let view = KnowledgeView::new()
+    .scopes(["world", "save:slot-1"])
+    .facts()
+    .holder("alice");
+let hits = hub.search("钥匙 东塔", &SearchOptions::default().view(view.clone()))?;
+let readable = hub.list_knowledge_in_view(Some("lore"), &view)?;
+```
+
+- **这是读取视角，不是权限系统**：默认 `SearchOptions::default()` 与 `list_knowledge()` 仍返回全部卡片，
+  保持旧 API 行为；`get_knowledge(doc_id)` 也按 ID 全局可见。NPC 只能看到什么由宿主选择 `KnowledgeView`
+  并决定是否调用全局入口，库内没有认证。只是第一阶的“谁相信什么”，没有嵌套信念 / 可能世界语义。
+
 **来源与确认**
 
 - `RememberRequest::new(...)` 的默认值：`provenance = model`、`verified = false`、`source = unknown`；
@@ -308,37 +337,40 @@ agfm -w save_001_memory doctor
 
 正文没变但元数据要改时，用独立入口 `hub.update_knowledge_metadata(doc_id, KnowledgeUpdate::new()...)`：
 
-- 可更新 `category / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；
-- `clear_confidence()`、`tags([])`、`evidence(vec![])`、`clear_vector()` 用于显式清空可选值；
+- 可更新 `category / scope / holder / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；
+- `clear_holder()` 把角色信念变为客观事实；`clear_confidence()`、`tags([])`、`evidence(vec![])`、`clear_vector()` 用于显式清空其它可选值；
 - 没有实际变化时原样返回且不增加 `revision`；有变化时原子写回、`revision + 1`、追加一条
   `changes.reason = "metadata_updated"`，并重建分类 / 标签 / 向量索引；
-- 校验全部在写盘前完成：空分类、越界置信度、空 / 非有限 / 错维外部向量、无此 `doc_id` 都返回错误且不改内存；
-  把条目移入已有规范化同文条目的分类也会被拒绝；
+- 校验全部在写盘前完成：空分类 / 作用域 / 持有者、越界置信度、空 / 非有限 / 错维外部向量、无此 `doc_id` 都返回错误且不改内存；
+  把条目移入已有规范化同文条目的**目标视角**（分类 / 作用域 / 持有者三者一起判断）也会被拒绝；
 - 正文、`doc_id`、`created_at` 不变；改正文仍走 `remember` 的冲突确认 / 覆盖路径。
 
-**冲突与更新闸门**（默认 `conflict_threshold = 0.6`，按同分类 token 集合的 Jaccard 相似度）
+**冲突与更新闸门**（默认 `conflict_threshold = 0.6`，按同一视角 token 集合的 Jaccard 相似度）
 
 | 情况 | 未 `confirm` | `confirm = true` |
 |---|---|---|
 | 显式 `doc_id` 已存在，文本不同 | `needs_confirmation`（`existing_doc_id`），不改盘 | 覆盖该条：`revision+1`，旧正文写入 `changes`，`previous_text` 保留 |
 | 显式 `doc_id` 已存在，规范化后文本相同 | `unchanged` | 同左 |
-| 新 `doc_id` / 无 `doc_id`，同分类存在相似度 ≥ 阈值且文本不完全相同的条目 | `needs_confirmation`（`similar_text`），不改盘 | 无显式新 `doc_id`：更新那条相似条目；**显式给了新的 `doc_id`：按调用方意图新建独立条目** |
-| 同分类文本规范化后完全相同 | `unchanged` | 同左 |
-| 不同分类文本相同 | 不冲突，正常新建 | 正常新建 |
+| 新 `doc_id` / 无 `doc_id`，同视角存在相似度 ≥ 阈值且文本不完全相同的条目 | `needs_confirmation`（`similar_text`），不改盘 | 无显式新 `doc_id`：更新那条相似条目；**显式给了新的 `doc_id`：按调用方意图新建独立条目** |
+| 同视角文本规范化后完全相同 | `unchanged` | 同左 |
+| 不同分类 / 作用域 / 持有者文本相同 | 不冲突，正常新建 | 正常新建 |
 
 规范化比较使用 NFKC + 小写 + 压缩空白；相似度只管“像到需要问一下”，被拦下的写入不会留任何痕迹。
-`conflict_threshold = 0` 只关闭“相似但不相同”的拦截，同分类规范化完全相同仍然去重。
+`conflict_threshold = 0` 只关闭“相似但不相同”的拦截，同视角规范化完全相同仍然去重。
 `Unchanged` 只按正文判断：它不会应用本次请求里的 `verified / provenance / source / tags / evidence` 等元数据修改。
 已有条目要升级确认状态可用 `confirm_knowledge`（只改验证状态与确认来源），或通过上面的
 `update_knowledge_metadata` 显式更新任意受支持的元数据。
 `confirm` 的语义是“批准覆盖冲突报告里返回的那条已有知识”，不是跳过所有校验：空文本、空分类、越界
 `confidence`、空 / 非有限 `vector` 依然返回错误。`RememberResult` 的 `doc` 字段在四种状态下都会返回
 对应文档（新建的、更新后的、或冲突 / 未变更时磁盘上已有的）。
+显式 `doc_id` 覆盖时，目标 `scope / holder` 取自**本次请求**（未设置即 `world` / 事实）；要保留原视角，
+确认重试时必须重新传 `.scope(...)` / `.holder(...)`。若目标视角已有同文条目，即使 `confirm=true`
+也返回 `InvalidInput`，不会制造重复。`unchanged` 仍只比较正文并保留已有卡片及其视角。
 
 **其它**
 
 - `remove_knowledge(doc_id)` 删除知识并同步移除内存索引，不会留下“幽灵命中”；
-- `list_knowledge(Some(category))`、`knowledge_stats()` 查看内容；
+- `list_knowledge(Some(category))`、`knowledge_stats()` 查看全局内容；按视角读取用 `list_knowledge_in_view`；
 - 文件名用 `hashed_stem`（ASCII 脱敏 + 8 位哈希）**总是带哈希**，因此 `Foo` 与 `foo` 在大小写不敏感文件系统上也不会互相覆盖。
 
 ### 5. 游戏事件记忆 Episode（游戏线新增）
@@ -395,7 +427,7 @@ hub.remember_from_episode(
   返回 `EpisodeHit { episode, score, snippet }`，`score` 不可跨查询比较。
 - **作用域边界**：`scope` 是分区标签，**不是权限系统**。它让同一 workspace 能区分存档或角色视角，
   但库不会认证调用者；宿主必须只为 NPC 查询其可见作用域，不能把别的 scope 结果交给它。
-  知识卡片目前没有 scope；跨作用域世界事实共享 / 权限模型仍是后续工作。
+  知识卡片也可用 `scope / holder` 组成读取视角，但仍只是调用方声明的过滤条件，不是 ACL。
 - **查看、删除与持久化**：`get_episode`、`list_episodes(Some(scope))`（游戏时间升序）、
   `episode_count`、`episode_stats`。`remove_episode(id)` 先删文件再清索引，返回是否删除了已加载或
   磁盘上存在的精确 ID（因此也能清理取证后的损坏文件）。启动时从 JSON 重建索引；损坏单文件被跳过，
@@ -422,7 +454,7 @@ hub.remember_from_episode(
 - **BM25**：IDF 使用整个语料（分类过滤只限制候选，不改变 IDF）；文档长度 = 所有索引 token 数（含标签 / 分类）；
 - **哈希向量**：128 维，token 的 CRC32 取模落到某一维，词频累加后 L2 归一化；本质是词袋哈希向量，**不是语义 embedding**。同一段文本在任何进程 / 平台都得到同一向量；
 - **防碰撞误命中**：哈希向量通道只给“与查询至少共享一个 token”的文档打非零分；没有共同词的查询在所有模式都返回空；
-- **可信度加权**：各通道原始得分排名后，最终 `score` 再乘 trust 权重；命中返回 `score / bm25_score / vector_score / bm25_rank / vector_rank / trust_weight / verified / provenance / category / snippet / text`；
+- **可信度加权**：各通道原始得分排名后，最终 `score` 再乘 trust 权重；命中返回 `score / bm25_score / vector_score / bm25_rank / vector_rank / trust_weight / verified / provenance / category / scope / holder（若有）/ snippet / text`。`SearchOptions::view(KnowledgeView)` 只限制参与候选的作用域与事实 / 信念持有者，不改变索引内容与语料级 IDF；
 - **摘要片段**：`snippet` 是围绕最佳命中 token 的约 160 字符窗口（超长加 `…`），全文仍在 `text`；
 - **外部 embedding**：`RememberRequest::vector(vec![...])` 存的向量只与 `SearchOptions::query_vector(...)` 的查询在向量通道比较；没有 `query_vector` 时这些文档不参与向量通道。一个知识库只接受一种外部向量维度：写入维度不一致的第二个向量会返回 `InvalidInput`；查询向量也必须是同维度的非空有限数字列表（不比较部分维度）。同一空间内仍请使用同一模型；
 - 结果只保留分数 > 0 的文档，按 `score` 降序（同分按 `doc_id`）；空 / 纯标点查询返回空；`top_k` 默认取 `rag_top_k`，显式传 0 返回 `InvalidInput`；
@@ -602,12 +634,13 @@ cargo test
 cargo run --example demo
 ```
 
-测试共 **118** 项：39 个单元测试 + 78 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **128** 项：39 个单元测试 + 88 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / Episode / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
 - 快照命名冲突、名称与前缀查找、路径穿越防护、空上下文恢复、上下界淘汰与截断；
-- 知识新建 / 重复 / 相似冲突 / 显式 ID 覆盖 / 历史记录 / 确认升级 / 元数据更新（设置、清空、无变化、非法输入、索引重建与持久化）/ 删除 / 可信度降权 / 外部向量 / 摘要；
+- 知识新建 / 重复 / 相似冲突 / 显式 ID 覆盖 / 历史记录 / 确认升级 / 元数据更新（设置、清空、无变化、非法输入、索引重建与持久化）/ 删除 / 可信度降权 / 外部向量 / 摘要；世界事实与各 NPC 信念分域、旧卡片缺省、视角联合过滤、移动视角 / 覆盖时的目标域同文唯一性；
+- Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
@@ -627,11 +660,13 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 4. 决策审查是流程而不是安全边界；风险标签与可逆性声明由调用方负责；
 5. 没有多写者 / 分布式 / 加密 / 事务 WAL / 大规模（百万级文档）性能验证；
 6. token 是启发式估算，不是任何模型的真实 tokenizer。
+7. `scope / holder` 与 `KnowledgeView` 是宿主声明的标签 / 候选过滤器，不是身份、权限或安全边界；也没有嵌套信念、不确定度与信念随时间演化。Episode 的 `scope` 同理。
 
 **后续可做（按价值排序）**
 
 - [x] 游戏事件 Episode：作用域分区标签、游戏时间、参与者 / 地点 / 重要度与本地回查（当前仅 Rust API）；
-- [ ] 知识卡片的显式命名空间 / 所有权 / 信念与跨作用域权限模型（Episode 的 `scope` 不是 ACL）；
+- [x] 知识卡片的 `scope / holder` 与 `KnowledgeView`：区分世界事实与各角色相信的命题，联合读取多个允许的作用域；
+- [ ] 真正的身份认证 / ACL、所有权与嵌套信念 / 不确定度模型（当前 `scope / holder` 是宿主声明的标签，不是权限系统）；
 - [ ] 真正的 Memory checkpoint / branch（读档回滚知识、事件、归档、行为与决策，而非只恢复上下文）；
 - [ ] 知识有效期 / as_of 历史视图，以及重要度驱动的上下文保留、强化、衰减与自动巩固；
 - [ ] 知识关系图（概念 + 有类型关系 + 多跳联想）——插件已验证有价值，但要面向游戏场景简化；

@@ -533,3 +533,151 @@ fn cli_knowledge_update_sets_and_clears_metadata() {
     assert!(out.status.success());
     assert_eq!(stdout_json(&out)["revision"], 3);
 }
+
+#[test]
+fn cli_scope_holder_flags_form_fact_and_belief_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().to_string_lossy().into_owned();
+    let w = w.as_str();
+    let text = "The key is hidden in the east tower.";
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "remember",
+        text,
+        "--category",
+        "lore",
+        "--doc-id",
+        "world-key",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let world = stdout_json(&out);
+    assert_eq!(world["doc"]["scope"], "world");
+    assert!(world["doc"].get("holder").is_none());
+
+    for (id, holder) in [("alice-key", "Alice"), ("bob-key", "Bob")] {
+        let out = agfm(&[
+            "-w",
+            w,
+            "--json",
+            "remember",
+            text,
+            "--category",
+            "lore",
+            "--scope",
+            "save:slot-1",
+            "--holder",
+            holder,
+            "--doc-id",
+            id,
+        ]);
+        assert!(out.status.success(), "stderr={}", stderr_text(&out));
+        let created = stdout_json(&out);
+        assert_eq!(created["status"], "created");
+        assert_eq!(created["doc"]["scope"], "save:slot-1");
+        assert_eq!(created["doc"]["holder"], holder);
+    }
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "recall",
+        "key east tower",
+        "--scope",
+        "world",
+        "--facts",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let hits = stdout_json(&out);
+    let ids: Vec<&str> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["doc_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["world-key"]);
+    assert_eq!(hits[0]["scope"], "world");
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "recall",
+        "key east tower",
+        "--scope",
+        "world",
+        "--scope",
+        "save:slot-1",
+        "--facts",
+        "--holder",
+        "alice",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let hits = stdout_json(&out);
+    let mut ids: Vec<&str> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["doc_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["alice-key", "world-key"]);
+    assert!(hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["holder"] == "Alice"));
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "list",
+        "--scope",
+        "save:slot-1",
+        "--holder",
+        "Bob",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let docs = stdout_json(&out);
+    assert_eq!(docs.as_array().unwrap().len(), 1);
+    assert_eq!(docs[0]["doc_id"], "bob-key");
+    assert_eq!(docs[0]["holder"], "Bob");
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "update",
+        "bob-key",
+        "--clear-holder",
+        "--scope",
+        "alice-memory",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let doc = stdout_json(&out);
+    assert!(doc.get("holder").is_none());
+    assert_eq!(doc["scope"], "alice-memory");
+    assert_eq!(doc["revision"], 2);
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "recall",
+        "key east tower",
+        "--scope",
+        "alice-memory",
+        "--facts",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let hits = stdout_json(&out);
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["doc_id"], "bob-key");
+    assert_eq!(hits[0]["scope"], "alice-memory");
+}

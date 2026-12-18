@@ -24,6 +24,8 @@ const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 /// 检索结果摘要片段的字符上限。
 pub const SNIPPET_MAX_CHARS: usize = 160;
+/// 未显式指定作用域时使用的通用作用域名。
+pub const DEFAULT_KNOWLEDGE_SCOPE: &str = "world";
 
 /// 一条知识的外部证据引用。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +72,14 @@ pub struct KnowledgeDoc {
     pub text: String,
     /// 分类（宿主自定义，如 `world_facts`、`dialogue`、`errors_fixes`）。
     pub category: String,
+    /// 作用域分区（如 `world`、`save:slot-1`）；旧文档缺省为 `world`。
+    #[serde(default = "default_knowledge_scope")]
+    pub scope: String,
+    /// 信念持有者；`None` 表示客观事实，`Some("alice")` 表示 Alice 相信这条命题。
+    ///
+    /// 这是认知归属而不是读取权限；权限仍由宿主控制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
     /// 来源标识；缺失时归为 `unknown`。
     #[serde(default = "default_source")]
     pub source: String,
@@ -107,7 +117,16 @@ fn default_source() -> String {
     "unknown".to_string()
 }
 
+fn default_knowledge_scope() -> String {
+    DEFAULT_KNOWLEDGE_SCOPE.to_string()
+}
+
 impl KnowledgeDoc {
+    /// 这条知识是否是某个持有者的信念（而不是客观事实）。
+    pub fn is_belief(&self) -> bool {
+        self.holder.is_some()
+    }
+
     /// 检索时使用的可信度权重（1.0 为最高）。
     ///
     /// 已确认 = 1.0；未确认时 `user > authored > model`。
@@ -142,6 +161,10 @@ pub struct RememberRequest {
     pub text: String,
     /// 分类（不能为空）。
     pub category: String,
+    /// 作用域分区；默认 `world`。
+    pub scope: String,
+    /// 信念持有者；默认 `None`（客观事实）。
+    pub holder: Option<String>,
     /// 来源标识；空字符串会被归一为 `unknown`。
     pub source: String,
     /// 来源可信层级。
@@ -167,6 +190,8 @@ impl RememberRequest {
             doc_id: None,
             text: text.into(),
             category: category.into(),
+            scope: DEFAULT_KNOWLEDGE_SCOPE.to_string(),
+            holder: None,
             source: "unknown".to_string(),
             provenance: Provenance::Model,
             verified: false,
@@ -181,6 +206,18 @@ impl RememberRequest {
     /// 指定显式 `doc_id`。
     pub fn doc_id(mut self, doc_id: impl Into<String>) -> Self {
         self.doc_id = Some(doc_id.into());
+        self
+    }
+
+    /// 设置作用域分区。
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = scope.into();
+        self
+    }
+
+    /// 将这条知识设为某位角色持有的信念；不调用时是客观事实。
+    pub fn holder(mut self, holder: impl Into<String>) -> Self {
+        self.holder = Some(holder.into());
         self
     }
 
@@ -242,10 +279,16 @@ impl RememberRequest {
 /// 可选值需要区分“保持不变”和“清空”：
 /// - `confidence: None` 保持原值；`Some(None)` 清空；使用 [`Self::clear_confidence`]。
 /// - `vector: None` 保持原值；`Some(None)` 清空；使用 [`Self::clear_vector`]。
+/// - `holder: None` 保持原值；`Some(Some("alice"))` 设为 Alice 的信念；`Some(None)` 清空为
+///   客观事实，使用 [`Self::holder`] / [`Self::clear_holder`]。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KnowledgeUpdate {
     /// 新分类；必须非空，且不能把同文条目移入已有同文条目的分类。
     pub category: Option<String>,
+    /// 新作用域；必须非空，且不能因此与同视角已有同文条目重复。
+    pub scope: Option<String>,
+    /// 信念持有者更新；`Some(None)` 清空（变为客观事实）。
+    pub holder: Option<Option<String>>,
     /// 新来源标识；空字符串会归一为 `unknown`。
     pub source: Option<String>,
     /// 新来源可信层级。
@@ -271,6 +314,24 @@ impl KnowledgeUpdate {
     /// 更新分类。
     pub fn category(mut self, category: impl Into<String>) -> Self {
         self.category = Some(category.into());
+        self
+    }
+
+    /// 更新作用域分区。
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    /// 把条目改为某位角色持有的信念。
+    pub fn holder(mut self, holder: impl Into<String>) -> Self {
+        self.holder = Some(Some(holder.into()));
+        self
+    }
+
+    /// 清除持有者，把条目变为客观事实。
+    pub fn clear_holder(mut self) -> Self {
+        self.holder = Some(None);
         self
     }
 
@@ -401,6 +462,95 @@ impl RememberResult {
     }
 }
 
+/// 知识读取视角：允许的作用域集合与持有者集合的并集。
+///
+/// 这是**查询范围选择**，不是访问控制。库没有调用者身份；宿主必须为 NPC 只选择其可见
+/// 的作用域和持有者。`scopes` 为空表示不过滤作用域，`holders` 为空表示事实与所有持有者
+/// 的信念都参与。`Some(None)` 作为持有者过滤项表示“客观事实”（`holder == None`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnowledgeView {
+    /// 允许的作用域；空集合不限制。比较使用 NFKC、小写与压缩空白后的形式。
+    pub scopes: Vec<String>,
+    /// 允许的持有者；`None` 项表示客观事实，`Some("alice")` 表示 Alice 的信念。
+    pub holders: Vec<Option<String>>,
+}
+
+impl KnowledgeView {
+    /// 不限制作用域和持有者（与未设置视角相同）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加一个允许的作用域。
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scopes.push(scope.into());
+        self
+    }
+
+    /// 追加多个允许的作用域。
+    pub fn scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes.extend(scopes.into_iter().map(Into::into));
+        self
+    }
+
+    /// 允许客观事实（`holder == None`）。重复调用只保留一个资格项。
+    pub fn facts(mut self) -> Self {
+        if !self.holders.contains(&None) {
+            self.holders.push(None);
+        }
+        self
+    }
+
+    /// 允许某位角色持有的信念。与 `.facts()` 连用可表示“事实 + 该角色的信念”。
+    pub fn holder(mut self, holder: impl Into<String>) -> Self {
+        self.holders.push(Some(holder.into()));
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.scopes.iter().any(|scope| scope.trim().is_empty()) {
+            return Err(MemoryError::InvalidInput(
+                "视角的 scope 必须为非空字符串".into(),
+            ));
+        }
+        if self.holders.iter().any(|holder| {
+            holder
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+        }) {
+            return Err(MemoryError::InvalidInput(
+                "视角的 holder 必须为非空字符串".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 一条文档是否属于此视角的候选集。
+    pub fn matches(&self, doc: &KnowledgeDoc) -> bool {
+        let scope_allowed = self.scopes.is_empty()
+            || self
+                .scopes
+                .iter()
+                .any(|scope| same_identifier(scope, &doc.scope));
+        if !scope_allowed {
+            return false;
+        }
+        self.holders.is_empty()
+            || self
+                .holders
+                .iter()
+                .any(|wanted| match (wanted, &doc.holder) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => same_identifier(left, right),
+                    _ => false,
+                })
+    }
+}
+
 /// 知识检索选项。
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -412,6 +562,8 @@ pub struct SearchOptions {
     pub mode: SearchMode,
     /// 外部查询向量；只有带外部向量的文档会参与向量通道。
     pub query_vector: Option<Vec<f32>>,
+    /// 可选读取视角；`None` 不限制作用域 / 持有者，保持旧调用的全局检索行为。
+    pub view: Option<KnowledgeView>,
 }
 
 impl Default for SearchOptions {
@@ -421,6 +573,7 @@ impl Default for SearchOptions {
             category: None,
             mode: SearchMode::Hybrid,
             query_vector: None,
+            view: None,
         }
     }
 }
@@ -449,6 +602,12 @@ impl SearchOptions {
         self.query_vector = Some(vector);
         self
     }
+
+    /// 限定读取视角（作用域与事实 / 信念持有者）；这是过滤而不是权限。
+    pub fn view(mut self, view: KnowledgeView) -> Self {
+        self.view = Some(view);
+        self
+    }
 }
 
 /// 一条检索命中。
@@ -470,6 +629,11 @@ pub struct SearchHit {
     pub vector_rank: Option<usize>,
     /// 分类。
     pub category: String,
+    /// 作用域分区。
+    pub scope: String,
+    /// 信念持有者；`None` 表示客观事实。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
     /// 围绕命中词的摘要片段。
     pub snippet: String,
     /// 完整正文。
@@ -590,6 +754,18 @@ impl KnowledgeStore {
                 "category 必须为非空字符串".into(),
             ));
         }
+        if req.scope.trim().is_empty() {
+            return Err(MemoryError::InvalidInput("scope 必须为非空字符串".into()));
+        }
+        if req
+            .holder
+            .as_deref()
+            .is_some_and(|holder| holder.trim().is_empty())
+        {
+            return Err(MemoryError::InvalidInput(
+                "holder 必须为非空字符串；客观事实不要设置 holder".into(),
+            ));
+        }
         if let Some(id) = &req.doc_id {
             if id.trim().is_empty() {
                 return Err(MemoryError::InvalidInput("doc_id 必须为非空字符串".into()));
@@ -613,12 +789,16 @@ impl KnowledgeStore {
     /// 规则：
     /// 1. 显式 `doc_id` 指向已有条目且文本不同：未 `confirm` 返回 `needs_confirmation`
     ///    （`existing_doc_id`）；`confirm = true` 覆盖该条目，`revision + 1` 并记录旧正文；
-    /// 2. `doc_id` 是新的、但同分类存在 Jaccard 相似度 ≥ `conflict_threshold` 的条目：
+    /// 2. `doc_id` 是新的、但同视角存在 Jaccard 相似度 ≥ `conflict_threshold` 的条目：
     ///    - 文本规范化后完全相同 → `unchanged`；
     ///    - 未 `confirm` → 返回 `needs_confirmation`（`similar_text`）；
     ///    - `confirm = true`：没有显式新 `doc_id` 时，把高度相似的已有条目视为更新目标覆盖之；
     ///      若显式指定了一个新的 `doc_id`，则按调用方意图新建一条独立文档；
     /// 3. 无冲突 → 新建。
+    ///
+    /// “同视角”指 `(category, scope, holder)` 三者规范化后都相同：世界事实与某角色相信同一句
+    /// 命题是两条独立知识，不同角色各自相信同一命题也不会互相去重或冲突。作用域比较忽略
+    /// NFKC / 大小写 / 额外空白；`holder = None`（事实）与 `Some(..)`（信念）永不混为一条。
     pub fn remember(&mut self, req: RememberRequest) -> Result<RememberResult> {
         self.validate_request(&req)?;
         if let Some(vector) = &req.vector {
@@ -627,6 +807,8 @@ impl KnowledgeStore {
         let now = util::now_timestamp();
         let text = req.text.trim().to_string();
         let category = req.category.trim().to_string();
+        let scope = req.scope.trim().to_string();
+        let holder = req.holder.as_deref().map(str::trim).map(str::to_string);
         let source = normalize_source(&req.source);
 
         // 1) 显式 doc_id 已存在
@@ -650,11 +832,24 @@ impl KnowledgeStore {
                         conflict_reason: Some(ConflictReason::ExistingDocId),
                     });
                 }
+                let canonical = text::canonical_text(&text);
+                if let Some(other) = self.docs.values().find(|doc| {
+                    doc.doc_id != existing.doc_id
+                        && same_perspective(doc, &category, &scope, holder.as_deref())
+                        && text::canonical_text(&doc.text) == canonical
+                }) {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "目标视角已有同文条目 {}，不能把 {} 覆盖后移入同一视角",
+                        other.doc_id, existing.doc_id
+                    )));
+                }
                 let updated = updated_doc(
                     &existing,
                     &req,
                     &text,
                     &category,
+                    &scope,
+                    holder.as_deref(),
                     &source,
                     &now,
                     "overwrite_confirmed",
@@ -669,14 +864,13 @@ impl KnowledgeStore {
             }
         }
 
-        // 同分类的规范化完全相同条目与阈值无关：即使 conflict_threshold=0
+        // 同视角的规范化完全相同条目与阈值无关：即使 conflict_threshold=0
         // 关闭了“相似文本”拦截，重复写入同一句事实仍应幂等。
         let canonical = text::canonical_text(&text);
-        if let Some(existing) = self
-            .docs
-            .values()
-            .find(|doc| doc.category == category && text::canonical_text(&doc.text) == canonical)
-        {
+        if let Some(existing) = self.docs.values().find(|doc| {
+            same_perspective(doc, &category, &scope, holder.as_deref())
+                && text::canonical_text(&doc.text) == canonical
+        }) {
             return Ok(RememberResult {
                 status: RememberStatus::Unchanged,
                 doc: Some(existing.clone()),
@@ -685,12 +879,12 @@ impl KnowledgeStore {
             });
         }
 
-        // 2) 同分类相似文本检测
+        // 2) 同视角相似文本检测
         if self.conflict_threshold > 0.0 {
             let new_set = text::token_set(&text);
             let mut best: Option<(String, f64)> = None;
             for doc in self.docs.values() {
-                if doc.category != category {
+                if !same_perspective(doc, &category, &scope, holder.as_deref()) {
                     continue;
                 }
                 let similarity = text::jaccard(&new_set, &text::token_set(&doc.text));
@@ -723,6 +917,8 @@ impl KnowledgeStore {
                         &req,
                         &text,
                         &category,
+                        &scope,
+                        holder.as_deref(),
                         &source,
                         &now,
                         "similar_text_confirmed",
@@ -741,12 +937,14 @@ impl KnowledgeStore {
         // 3) 新建
         let doc_id = match &req.doc_id {
             Some(id) => id.clone(),
-            None => self.generate_doc_id(&category, &text),
+            None => self.generate_doc_id(&category, &scope, holder.as_deref(), &text),
         };
         let doc = KnowledgeDoc {
             doc_id,
             text,
             category,
+            scope,
+            holder,
             source,
             provenance: req.provenance,
             verified: req.verified,
@@ -768,8 +966,24 @@ impl KnowledgeStore {
         })
     }
 
-    fn generate_doc_id(&self, category: &str, text: &str) -> String {
-        let seed = format!("{category}\n{}", text::canonical_text(text));
+    fn generate_doc_id(
+        &self,
+        category: &str,
+        scope: &str,
+        holder: Option<&str>,
+        text: &str,
+    ) -> String {
+        let canonical = text::canonical_text(text);
+        // 保持旧 world/事实文档的确定性 ID 不变；带视角的条目把视角纳入种子，避免共用
+        // 默认 ID 生成路径时与旧命题混淆。
+        let seed = if scope == DEFAULT_KNOWLEDGE_SCOPE && holder.is_none() {
+            format!("{category}\n{canonical}")
+        } else {
+            let holder_key = holder
+                .map(|holder| format!("holder:{holder}"))
+                .unwrap_or_else(|| "fact".to_string());
+            format!("{scope}\n{holder_key}\n{category}\n{canonical}")
+        };
         let digest = util::sha256_hex(seed);
         let base = format!("k_{}", &digest[..12]);
         let mut candidate = base.clone();
@@ -852,6 +1066,7 @@ impl KnowledgeStore {
             .ok_or_else(|| MemoryError::NotFound(format!("知识条目不存在: {doc_id}")))?;
         let mut doc = existing.clone();
         let mut changed = false;
+        let mut perspective_changed = false;
 
         if let Some(category) = update.category {
             let category = category.trim();
@@ -861,19 +1076,56 @@ impl KnowledgeStore {
                 ));
             }
             if category != existing.category {
-                let canonical = text::canonical_text(&existing.text);
-                if let Some(other) = self.docs.values().find(|other| {
-                    other.doc_id != existing.doc_id
-                        && other.category == category
-                        && text::canonical_text(&other.text) == canonical
-                }) {
-                    return Err(MemoryError::InvalidInput(format!(
-                        "分类 {category} 已有同文条目 {}，不能把 {} 移入该分类",
-                        other.doc_id, existing.doc_id
-                    )));
-                }
                 doc.category = category.to_string();
                 changed = true;
+                perspective_changed = true;
+            }
+        }
+        if let Some(scope) = update.scope {
+            let scope = scope.trim();
+            if scope.is_empty() {
+                return Err(MemoryError::InvalidInput("scope 必须为非空字符串".into()));
+            }
+            if scope != doc.scope {
+                doc.scope = scope.to_string();
+                changed = true;
+                perspective_changed = true;
+            }
+        }
+        if let Some(holder) = update.holder {
+            let holder = match holder {
+                Some(holder) => {
+                    let holder = holder.trim();
+                    if holder.is_empty() {
+                        return Err(MemoryError::InvalidInput(
+                            "holder 必须为非空字符串；要清空请使用 clear_holder".into(),
+                        ));
+                    }
+                    Some(holder.to_string())
+                }
+                None => None,
+            };
+            if holder != doc.holder {
+                doc.holder = holder;
+                changed = true;
+                perspective_changed = true;
+            }
+        }
+        if perspective_changed {
+            let canonical = text::canonical_text(&existing.text);
+            if let Some(other) = self.docs.values().find(|other| {
+                other.doc_id != existing.doc_id
+                    && same_perspective(other, &doc.category, &doc.scope, doc.holder.as_deref())
+                    && text::canonical_text(&other.text) == canonical
+            }) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "目标视角（category={} / scope={} / holder={}）已有同文条目 {}，不能把 {} 移入同一视角",
+                    doc.category,
+                    doc.scope,
+                    doc.holder.as_deref().unwrap_or("fact"),
+                    other.doc_id,
+                    existing.doc_id
+                )));
             }
         }
         if let Some(source) = update.source {
@@ -977,6 +1229,21 @@ impl KnowledgeStore {
             .collect()
     }
 
+    /// 列出某读取视角内的知识（可按分类过滤）；作用域与持有者联合过滤。
+    pub fn list_in_view(
+        &self,
+        category: Option<&str>,
+        view: &KnowledgeView,
+    ) -> Result<Vec<KnowledgeDoc>> {
+        view.validate()?;
+        Ok(self
+            .docs
+            .values()
+            .filter(|doc| category.is_none_or(|wanted| doc.category == wanted) && view.matches(doc))
+            .cloned()
+            .collect())
+    }
+
     /// 各分类的文档数量。
     pub fn category_stats(&self) -> BTreeMap<String, usize> {
         let mut stats = BTreeMap::new();
@@ -1036,6 +1303,9 @@ impl KnowledgeStore {
         if top_k == 0 {
             return Err(MemoryError::InvalidInput("top_k 必须大于 0".into()));
         }
+        if let Some(view) = &options.view {
+            view.validate()?;
+        }
         if let Some(vector) = options.query_vector.as_deref() {
             validate_vector(vector, "query_vector")?;
         }
@@ -1054,6 +1324,7 @@ impl KnowledgeStore {
                     .category
                     .as_deref()
                     .is_none_or(|wanted| doc.category == wanted)
+                    && options.view.as_ref().is_none_or(|view| view.matches(doc))
             })
             .map(|(id, _)| id)
             .collect();
@@ -1281,6 +1552,8 @@ impl KnowledgeStore {
             bm25_rank,
             vector_rank,
             category: doc.category.clone(),
+            scope: doc.scope.clone(),
+            holder: doc.holder.clone(),
             snippet: text::snippet(&doc.text, query_tokens, SNIPPET_MAX_CHARS),
             text: doc.text.clone(),
             verified: doc.verified,
@@ -1327,12 +1600,28 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
+fn same_identifier(left: &str, right: &str) -> bool {
+    text::canonical_text(left) == text::canonical_text(right)
+}
+
+fn same_perspective(doc: &KnowledgeDoc, category: &str, scope: &str, holder: Option<&str>) -> bool {
+    doc.category == category
+        && same_identifier(&doc.scope, scope)
+        && match (doc.holder.as_deref(), holder) {
+            (None, None) => true,
+            (Some(left), Some(right)) => same_identifier(left, right),
+            _ => false,
+        }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn updated_doc(
     existing: &KnowledgeDoc,
     req: &RememberRequest,
     text: &str,
     category: &str,
+    scope: &str,
+    holder: Option<&str>,
     source: &str,
     now: &str,
     reason: &str,
@@ -1340,6 +1629,8 @@ fn updated_doc(
     let mut doc = existing.clone();
     doc.text = text.to_string();
     doc.category = category.to_string();
+    doc.scope = scope.to_string();
+    doc.holder = holder.map(str::to_string);
     doc.source = source.to_string();
     doc.provenance = req.provenance;
     doc.verified = req.verified;
@@ -1386,6 +1677,8 @@ mod tests {
             doc_id: id.to_string(),
             text: text.to_string(),
             category: "c".to_string(),
+            scope: DEFAULT_KNOWLEDGE_SCOPE.to_string(),
+            holder: None,
             source: "unknown".to_string(),
             provenance,
             verified,

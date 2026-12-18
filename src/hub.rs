@@ -30,8 +30,8 @@ use crate::doctor::DoctorReport;
 use crate::episode::{Episode, EpisodeHit, EpisodeRequest, EpisodeSearchOptions, EpisodeStore};
 use crate::error::{MemoryError, Result};
 use crate::knowledge::{
-    KnowledgeDoc, KnowledgeStore, KnowledgeUpdate, RememberRequest, RememberResult, RememberStatus,
-    SearchHit, SearchOptions,
+    KnowledgeDoc, KnowledgeStore, KnowledgeUpdate, KnowledgeView, RememberRequest, RememberResult,
+    RememberStatus, SearchHit, SearchOptions,
 };
 use crate::lock::WorkspaceLock;
 use crate::model::{
@@ -571,6 +571,17 @@ impl MemoryHub {
     /// 列出知识（可按分类过滤）。
     pub fn list_knowledge(&self, category: Option<&str>) -> Vec<KnowledgeDoc> {
         self.knowledge.list(category)
+    }
+
+    /// 列出某读取视角内可见的知识（作用域与事实 / 信念持有者联合过滤）。
+    ///
+    /// `view` 是调用方声明的查询范围，不是访问控制；库没有调用者身份。
+    pub fn list_knowledge_in_view(
+        &self,
+        category: Option<&str>,
+        view: &KnowledgeView,
+    ) -> Result<Vec<KnowledgeDoc>> {
+        self.knowledge.list_in_view(category, view)
     }
 
     /// 确认一条知识（`verified = true`、`provenance = user`、`source = user-confirmed`）。

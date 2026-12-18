@@ -239,7 +239,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `episodes/` 的同一事务，提交后清空内存视图。
 - **作用域不是 ACL**：`scope` 是调用方可选的分区标签（默认 `world`），过滤是规范化后的精确相等；
   它允许一个 workspace 分存多个存档 / NPC 视角，但库没有身份认证，不能阻止调用方查询别的 scope。
-  把结果交给哪个 NPC 由宿主负责。知识卡片尚无 scope；跨 scope 世界事实如何共享仍未定。
+  把结果交给哪个 NPC 由宿主负责。知识卡片也有 `scope / holder` 视角（见 3.10），但同样只是过滤。
 - **检索**：`search_episodes` 先按 scope、全部 participants、location、kind、闭区间 game_time、
   最低重要度过滤候选，再在 `summary + kind + participants + location + tags` 上做 BM25
   （`k1=1.2, b=0.75`；N / df 用过滤后的候选语料）。非空查询无共同 token 返回空；空查询按游戏时间倒序
@@ -250,7 +250,30 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **边界**：没有按重要度自动保留 / 衰减 / 巩固调度，没有游戏内有效期、as_of 历史视图，也没有把
   Episode 纳入 MemoryHub 快照回滚。它们是后续生命周期与 checkpoint 主题，不在这个增量里假装完成。
 
-### 3.10 错误与体检
+### 3.10 知识作用域与角色信念：同一命题可以既是真相又是误信
+
+- **两个正交维度**：`KnowledgeDoc.scope` 是作用域 / 存档分区（默认 `world`），`holder` 是认知归属
+  （`None` = 客观事实，`Some("alice")` = Alice 相信的命题），`is_belief()` 只是后者是否为 `Some`。
+  旧 JSON 缺字段时 serde 默认 `world` / `None`，因此 `ai-game-for-memory 0.1.2` 的卡片无需迁移。
+  `verified` 只表示宿主确认过这张卡；确认过“Alice 相信 X”不等于 X 客观为真。
+- **冲突域是 `(category, scope, holder)`**：规范化后三者全同才精确去重或做 Jaccard 相似闸门；
+  同样正文可以同时作为世界事实、Alice 的信念、Bob 的信念存在。默认 world/事实沿用旧确定性 ID 种子；
+  带视角的新条目把 scope / holder 纳入自动 ID，避免误共用。0 阈值仍做同视角精确去重。
+  生成 ID 在非默认视角间只是几乎不碰撞，真正唯一性由域内 canonical 去重保证。
+- **`KnowledgeView` 只是过滤器**：`scopes` 是允许作用域并集，`holders` 是允许的持有者并集，
+  `None` 项表示客观事实。空集合是通配；`facts()` / `holder(name)` 是构造糖。`SearchOptions::view(view)`
+  在候选过滤阶段筛选，向量维度校验 / BM25 语料级 IDF 仍按原规则；`list_knowledge_in_view` 使用同一谓词。
+  不设置 view 的旧检索、`list_knowledge` 与按 ID 读取仍全局可见；库无身份认证，NPC 可见性由宿主选 view。
+- **更新与覆盖的原子校验**：`KnowledgeUpdate` 可设置 `scope`、设置 / 清除 `holder`；分类 / 作用域 /
+  持有者按最终目标状态一起检查，若目标域内已有另一条规范化同文知识，返回 `InvalidInput` 且不改内存。
+  显式 `doc_id + confirm` 覆盖同样检查目标域冲突，堵住以前可绕过“域内同文唯一”的路径；目标视角取自
+  本次 `RememberRequest`，未指定是 `world` / 事实，保留原视角必须在确认重试时重传。`unchanged`
+  仍只判断规范化正文，不应用请求元数据或移动视角。
+- **边界**：这是第一阶“谁相信什么”，不是多主体认知逻辑；没有嵌套信念（用 holder 字符串约定模拟不算）、
+  不确定度、信念随时间变化 / 自动修正、ACL 或 scoped 写入权限。检索的冲突启发式仍是词面 Jaccard，
+  “世界真相 vs 误信”的最终裁决与叙事效果由宿主负责。
+
+### 3.11 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
@@ -282,19 +305,21 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `MemoryError::InvalidInput` / `Config`，不静默降级。
 10. Episode 每个 `episode_id` 只对应一条记录：写入成功才入索引，显式 ID 与损坏路径都不覆盖；
     删除与 `clear_all` 提交后索引 / 内存不留已删事件的命中。
+11. 知识视角规范化后为 `(category, scope, holder)`；同一视角内规范化同文只能有一条，显式 ID 覆盖和
+    元数据移动视角都不能制造重复；不同视角的相同命题互不覆盖。
 
 ## 5. 借鉴自 DSH 插件 vs 刻意不搬
 
 | 主题 | 插件里的形态 | Rust 版的处理 |
 |---|---|---|
 | 模型自述默认未确认 | provenance / verified / 面板确认 | 完整保留，成为知识卡片字段与 trust 权重 |
-| 冲突 / 更新闸门 | 相似度 + 数值 / URL / 开关变化检测、conflicts 审计 | 简化为同分类 Jaccard + 显式 doc_id 覆盖确认；不做数值 / URL 差异检测（游戏事实多为文本）；被拦下的写入不写审计队列（返回给调用方） |
+| 冲突 / 更新闸门 | 相似度 + 数值 / URL / 开关变化检测、conflicts 审计 | 简化为同 `(category, scope, holder)` Jaccard + 显式 doc_id 覆盖确认；不做数值 / URL 差异检测（游戏事实多为文本）；被拦下的写入不写审计队列（返回给调用方） |
 | 决策审查 | 长度比例 → 结构化 reversible / recoverable_via | 直接采用结构闸门；未加“用户明确授权”等绕过口子 |
 | RRF 融合 | BM25 + 向量 + 时间序通道 | 只保留 BM25 + 向量两通道；时间序 / 追问补词等对话特性不做 |
 | 长文档切块、渐进披露、缓存 | 为万级知识库优化 | v0.1 全量内存索引 + 摘要片段；无 LRU / chunk 评分 |
 | 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 未做：对游戏记忆生命周期需要更简单的策略，先把 trust 与治理做对 |
 | 知识关系图 | 概念 + 8 种关系 + 多跳 | 未做，列为后续 |
-| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识仍用独立 workspace 做硬隔离；Episode 有调用方负责的 scope 分区标签，但不是权限系统；统一共享视图 / ACL 未做 |
+| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权与嵌套信念未做 |
 | 面板 / MCP / HTTP / SQLite / 本地模型 / 同步 / 修复 | DSH 平台能力 | 全部不做 |
 | 细节经验 | 大小写文件名冲突、索引去重、标签 / 分类入索引、内容归一化、删除不留幽灵命中、路径脱敏、原子写、锁、体检、“模型自述”测试 | 全部吸收并写入测试 |
 
@@ -303,20 +328,24 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - 单元测试贴着实现（39）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem` / `dedup_id` /
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复。
-- 集成测试只走公共 API（78）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（88）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照排序 / 损坏候选处理；
   还包括清空失败时自动快照回滚、同批重复 dedup 只归档一次、决策 ID 的 64 位格式检查、元数据更新 API 的
-  设置 / 清空 / 无变化 / 非法输入、CLI `knowledge update`、活跃写者下独立 doctor 的 busy 状态。
+  设置 / 清空 / 无变化 / 非法输入、CLI `knowledge update`、活跃写者下独立 doctor 的 busy 状态；
+  `tests/episodes.rs` 覆盖 Episode 回查 / 持久化 / 损坏保护 / 清空事务 / 知识证据巩固；
+  `tests/knowledge_scopes.rs` 覆盖旧卡片缺省、跨视角同文与相似文本隔离、各持有者独立信念、
+  `KnowledgeView` 联合候选、视角元数据更新 / 非法目标域原子回滚，以及显式覆盖的同文唯一性回归。
 - CLI 端到端：通过 `CARGO_BIN_EXE_agfm` 真正起子进程，检查 JSON 输出 / 人类输出 / 退出码；
 - 文档测试保证 `src/lib.rs` 的 crate 级最小例子可编译运行；README 里的较长代码块目前由人工检查，
   没有接进 `cargo test`。
 
 ## 7. 后续工作（开放问题）
 
-1. **作用域与信念**：Episode 已有 scope 标签，但知识卡还没有 namespaces / holder / belief；多 NPC /
-   多存档安全共享世界事实并隔离私有记忆，仍需确定权限模型与跨 scope 检索 / 合并视图。
+1. **身份、授权与更深认知模型**：知识已有 scope / holder 与 KnowledgeView，Episode 有 scope 标签，
+   但都是调用方负责的过滤。真正的调用者身份 / ACL、作用域所有权、跨存档合并策略、嵌套信念与
+   不确定度 / 时间演化尚未实现；当前不把标签当安全边界。
 2. **关系图**：面向游戏的轻量概念 / 关系，是否需要以及最小 API；不能照搬插件的 400 行关系发现。
 3. **生命周期**：模型写入的低价值知识永久保留？需要 TTL / 重要度 / 归档（参考插件但简化）。
 4. **更强的冲突判定**：按槽位 / 属性检测（“HP 上限 = 100 → 200”）而不仅靠 Jaccard；需要领域结构。

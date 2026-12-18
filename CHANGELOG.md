@@ -1,6 +1,6 @@
 # 更新记录
 
-## Unreleased — 游戏事件记忆（Episode）
+## Unreleased — 游戏事件记忆与作用域信念
 
 ### 新增
 
@@ -9,16 +9,20 @@
 - **事件 → 知识证据**：`remember_from_episode` 复用原冲突 / 确认闸门，把 `Evidence { kind: "episode", reference: episode_id, at: recorded_at }` 写入证据链；正文已存在而 `remember` 返回 `unchanged` 时通过元数据更新补证据，多个事件可累积，重复同一事件幂等。
 - **持久化与诊断**：`episodes/<hashed_stem>.json` 原子写入，成功后才更新内存 BM25 索引；启动重建索引，损坏单文件跳过并让 `doctor()` 在 `episodes` 层报告；显式 ID 已存在或对应损坏文件时拒绝覆盖；`remove_episode` 仍可按精确 ID 清理取证后的损坏文件。`clear_all` 把 `episodes/` 纳入同一 rename 事务，`stats` 增加 `episodes / episodes_by_scope`，`full_cleanup` 报告事件总数。
 - **示例与文档**：新增 `examples/game_episode.rs`，README / DESIGN 记录 API、语义与边界；新增 5 项 `tests/episodes.rs` 集成测试。
+- **知识卡片 `scope / holder`**：`KnowledgeDoc`、`RememberRequest` 新增 `scope`（默认 `world`）与 `holder: Option<String>`（`None` 是客观事实，`Some(name)` 是指定角色相信的命题），`KnowledgeDoc::is_belief()`。旧版知识 JSON 缺字段时自动按 `world` / 事实加载，不做文件迁移。同一句正文可同时是世界真相与某 NPC 的误信，不互相覆盖或去重。
+- **按视角联合读取**：新增 `KnowledgeView { scopes, holders }`、`SearchOptions::view(...)`、`MemoryHub::list_knowledge_in_view`。例如 `.scopes(["world","save:slot-1"]).facts().holder("alice")` 只让这些分区的客观事实与 Alice 的信念进入候选；`SearchHit` 带回 `scope / holder`。默认未设 view 的检索 / 列表仍全局可见。`KnowledgeView` 是宿主选择的过滤视角，不是认证 / ACL。
+- **冲突域与更新规则**：去重、相似文本闸门与自动 ID 改为围绕规范化后的 `(category, scope, holder)`；不同作用域 / 持有者不互相冲突，同视角仍保持旧闸门。`KnowledgeUpdate` 可 `.scope(...)`、`.holder(...)`、`.clear_holder()`；元数据移动与显式 `doc_id + confirm` 覆盖都会按最终目标视角检查同文唯一性，冲突时返回 `InvalidInput` 且不改内存。显式覆盖的目标视角取自本次请求，确认重试保留旧视角时需重传。
+- **CLI 与示例**：`remember` 新增 `--scope / --holder`，`recall` 与 `knowledge list` 新增可重复 `--scope / --holder` 及 `--facts`，`knowledge update` 新增 `--scope / --holder / --clear-holder`；新增 `examples/game_beliefs.rs` 与 4 项 `tests/knowledge_scopes.rs`、1 项 CLI 视角测试。
 
 ### 格式 / API 变化
 
 - `SCHEMA_VERSION` 升级为 `2`。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动升级 `meta.json`，之后不认识 Episode 的旧二进制会被 `UnsupportedFormat` 拒绝。这是未发布变更，正式发版时需按新增字段与格式升级选择合适版本号。
-- `HubStats` 新增 `episodes`、`episodes_by_scope`，`CleanupReport` 新增 `episodes`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode 类型与常量。
-- `scope` 是调用方负责的分区标签，不是权限 / ACL；知识卡片作用域、信念模型、游戏时间有效期、生命周期自动化和完整 Memory checkpoint / branch 仍未实现。
+- `HubStats` 新增 `episodes`、`episodes_by_scope`，`CleanupReport` 新增 `episodes`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode 类型与常量、`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit 的公开字段相应增加。
+- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；没有身份认证、嵌套信念、不确定度或信念时间演化。游戏时间有效期、生命周期自动化、真正的 Memory checkpoint / branch 仍未实现。
 
 ### 验证（开发分支）
 
-- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **123 项测试（39 单元 + 83 集成 + 1 文档）** 通过；WSL 上 `cargo run --example game_episode` 通过。此时未发版。
+- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **128 项测试（39 单元 + 88 集成 + 1 文档）** 通过；`cargo run --example game_episode` 与 `cargo run --example game_beliefs` 通过。此时未发版。
 
 ## 0.1.2 — 2026-12-18 · 元数据更新、清理事务与诊断协调
 
