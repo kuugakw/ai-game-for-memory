@@ -15,7 +15,7 @@
 //! 打开 workspace 时会获取操作系统级独占文件锁；同一个 workspace 只允许一个
 //! `MemoryHub` 实例（同进程 / 跨进程都会得到 [`MemoryError::Locked`]）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -30,6 +30,9 @@ use crate::checkpoint::{
     MemoryRestoreReport,
 };
 use crate::config::Config;
+use crate::consolidation::{
+    ConsolidationItem, ConsolidationOutcome, ConsolidationPolicy, ConsolidationReport,
+};
 use crate::context::{ContextInfo, ContextWindow};
 use crate::decision::{DecisionRequest, DecisionReview, DecisionStore};
 use crate::doctor::DoctorReport;
@@ -52,6 +55,7 @@ use crate::model::{
 };
 use crate::snapshot::{Snapshot, SnapshotContext, SnapshotMeta, SnapshotStore};
 use crate::staging::{StageOptions, StagingLog, StagingRecord, StagingScan};
+use crate::text;
 use crate::util;
 
 /// 当前磁盘格式版本；出现在 `<workspace>/meta.json`。
@@ -1069,6 +1073,115 @@ impl MemoryHub {
             }
         }
         Ok(result)
+    }
+
+    /// 按显式策略批量把重要 Episode 巩固为知识；正文就是 Episode 摘要，不生成新事实。
+    ///
+    /// 成功写入时沿用 `remember` 的验证 / 冲突规则并通过证据链关联 Episode；相同正文会复用
+    /// 既有知识并补上证据，已有任意 Episode 证据的条目跳过，所以重复调用 / 重启后不会重复创建。
+    /// 相似冲突只报告 `needs_confirmation`，不会传 `confirm=true`。成功关联即持久化在知识证据中，
+    /// 不引入额外账本；单次可能部分成功，I/O 失败后重试会跳过已经关联的条目。
+    pub fn consolidate_episodes(
+        &mut self,
+        policy: &ConsolidationPolicy,
+    ) -> Result<ConsolidationReport> {
+        policy.validate()?;
+        let episodes = self.episodes.list(None);
+        let allowed_kinds: HashSet<String> = policy
+            .episode_kinds
+            .iter()
+            .map(|kind| text::canonical_text(kind))
+            .collect();
+        let linked: HashSet<String> = self
+            .knowledge
+            .list(None)
+            .into_iter()
+            .flat_map(|doc| {
+                doc.evidence
+                    .into_iter()
+                    .filter(|evidence| evidence.kind == "episode")
+                    .map(|evidence| evidence.reference)
+            })
+            .collect();
+        let mut report = ConsolidationReport {
+            scanned_episodes: episodes.len(),
+            skipped_archived: 0,
+            skipped_by_policy: 0,
+            already_linked: 0,
+            deferred_by_limit: 0,
+            created: 0,
+            linked_existing: 0,
+            updated: 0,
+            needs_confirmation: 0,
+            items: Vec::new(),
+        };
+        for episode in episodes {
+            if !policy.include_archived && episode.status != LifecycleStatus::Active {
+                report.skipped_archived += 1;
+                continue;
+            }
+            let kind_matches = allowed_kinds.is_empty()
+                || allowed_kinds.contains(&text::canonical_text(&episode.kind));
+            let in_range = policy
+                .from_game_time
+                .is_none_or(|from| episode.game_time >= from)
+                && policy.to_game_time.is_none_or(|to| episode.game_time <= to);
+            if episode.importance < policy.min_importance || !kind_matches || !in_range {
+                report.skipped_by_policy += 1;
+                continue;
+            }
+            if linked.contains(&episode.episode_id) {
+                report.already_linked += 1;
+                continue;
+            }
+            if report.items.len() >= policy.max_items {
+                report.deferred_by_limit += 1;
+                continue;
+            }
+            let scope = policy
+                .scope
+                .as_deref()
+                .unwrap_or(&episode.scope)
+                .trim()
+                .to_string();
+            let mut request = RememberRequest::new(episode.summary.clone(), policy.category.trim())
+                .scope(scope)
+                .importance(episode.importance)
+                .pinned(episode.pinned)
+                .source(format!("episode:{}", episode.episode_id));
+            for tag in episode.tags.clone() {
+                request = request.tag(tag);
+            }
+            let result = self.remember_from_episode(&episode.episode_id, request)?;
+            if result.status != RememberStatus::NeedsConfirmation {
+                let linked_now = result.doc.as_ref().is_some_and(|doc| {
+                    doc.evidence.iter().any(|evidence| {
+                        evidence.kind == "episode" && evidence.reference == episode.episode_id
+                    })
+                });
+                if !linked_now {
+                    return Err(MemoryError::Corrupt(format!(
+                        "Episode {} 巩固结果缺少 episode 证据引用",
+                        episode.episode_id
+                    )));
+                }
+            }
+            let item = ConsolidationItem::from_remember(
+                episode.episode_id,
+                result.status,
+                result.doc.map(|doc| doc.doc_id),
+                result.similarity,
+                result.conflict_reason,
+            );
+            match item.outcome {
+                ConsolidationOutcome::Created => report.created += 1,
+                ConsolidationOutcome::LinkedExisting => report.linked_existing += 1,
+                ConsolidationOutcome::Updated => report.updated += 1,
+                ConsolidationOutcome::NeedsConfirmation => report.needs_confirmation += 1,
+            }
+            report.items.push(item);
+        }
+        Ok(report)
     }
 
     // ------------------------------------------------------------------

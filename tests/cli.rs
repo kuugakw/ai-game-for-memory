@@ -1,5 +1,6 @@
 use std::process::{Command, Output};
 
+use ai_game_for_memory::{EpisodeRequest, MemoryHub};
 use serde_json::Value;
 
 fn agfm(args: &[&str]) -> Output {
@@ -1188,4 +1189,104 @@ fn cli_graph_concepts_relations_and_multi_hop_association() {
     assert!(out.status.success());
     let out = agfm(&["-w", w, "--json", "graph", "relations"]);
     assert!(stdout_json(&out).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_consolidate_is_idempotent_and_signals_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut hub = MemoryHub::open(dir.path()).unwrap();
+        hub.record_episode(
+            EpisodeRequest::new(10, "Alice promised to return the silver key at sunset")
+                .episode_id("ep_hi")
+                .kind("promise")
+                .importance(5),
+        )
+        .unwrap();
+        hub.record_episode(
+            EpisodeRequest::new(11, "Bob mentioned that the weather was warm")
+                .episode_id("ep_low")
+                .kind("promise")
+                .importance(3),
+        )
+        .unwrap();
+        hub.close().unwrap();
+    }
+    let w = dir.path().to_string_lossy().into_owned();
+    let w = w.as_str();
+    let args = [
+        "-w",
+        w,
+        "--json",
+        "consolidate",
+        "episode_summary",
+        "--min-importance",
+        "4",
+        "--episode-kind",
+        "promise",
+        "--from-game-time",
+        "0",
+        "--to-game-time",
+        "100",
+    ];
+    let out = agfm(&args);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let report = stdout_json(&out);
+    assert_eq!(report["scanned_episodes"], 2);
+    assert_eq!(report["skipped_by_policy"], 1);
+    assert_eq!(report["created"], 1);
+    assert_eq!(report["needs_confirmation"], 0);
+    assert_eq!(report["items"][0]["episode_id"], "ep_hi");
+    assert_eq!(report["items"][0]["outcome"], "created");
+    let doc_id = report["items"][0]["doc_id"].as_str().unwrap().to_string();
+
+    let out = agfm(&["-w", w, "--json", "knowledge", "get", &doc_id]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let doc = stdout_json(&out);
+    assert_eq!(doc["category"], "episode_summary");
+    assert_eq!(doc["scope"], "world");
+    assert_eq!(doc["importance"], 5);
+    assert_eq!(doc["source"], "episode:ep_hi");
+    assert_eq!(doc["evidence"][0]["kind"], "episode");
+    assert_eq!(doc["evidence"][0]["reference"], "ep_hi");
+    let out = agfm(&["-w", w, "--json", "recall", "silver key sunset"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_json(&out)[0]["doc_id"], doc_id);
+
+    let out = agfm(&args);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let repeat = stdout_json(&out);
+    assert_eq!(repeat["already_linked"], 1);
+    assert_eq!(repeat["created"], 0);
+    assert!(repeat["items"].as_array().unwrap().is_empty());
+
+    {
+        let mut hub = MemoryHub::open(dir.path()).unwrap();
+        hub.record_episode(
+            EpisodeRequest::new(
+                12,
+                "Alice promised to return the silver key at sunset today",
+            )
+            .episode_id("ep_conflict")
+            .kind("promise")
+            .importance(5),
+        )
+        .unwrap();
+        hub.close().unwrap();
+    }
+    let out = agfm(&args);
+    assert_eq!(out.status.code(), Some(3), "stderr={}", stderr_text(&out));
+    let conflict = stdout_json(&out);
+    assert_eq!(conflict["needs_confirmation"], 1);
+    assert_eq!(conflict["created"], 0);
+    assert_eq!(conflict["items"][0]["episode_id"], "ep_conflict");
+    assert_eq!(conflict["items"][0]["outcome"], "needs_confirmation");
+    assert!(conflict["items"][0]["conflict_reason"].is_string());
+    let out = agfm(&["-w", w, "--json", "knowledge", "get", &doc_id]);
+    let unchanged = stdout_json(&out);
+    assert_eq!(
+        unchanged["text"],
+        "Alice promised to return the silver key at sunset"
+    );
+    assert_eq!(unchanged["evidence"].as_array().unwrap().len(), 1);
 }

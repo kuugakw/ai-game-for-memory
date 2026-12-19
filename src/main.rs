@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 
 use ai_game_for_memory::{
     ArchiveCategory, AssociationOptions, BehaviorStatus, CoarseType, ConceptRequest,
-    DecisionRequest, KnowledgeUpdate, KnowledgeView, LifecyclePolicy, MemoryError, MemoryHub,
-    MemoryRestoreOptions, Provenance, RelationRequest, RememberRequest, RememberStatus, RiskLevel,
-    SearchMode, SearchOptions, StageOptions, VerifyStatus,
+    ConsolidationPolicy, DecisionRequest, KnowledgeUpdate, KnowledgeView, LifecyclePolicy,
+    MemoryError, MemoryHub, MemoryRestoreOptions, Provenance, RelationRequest, RememberRequest,
+    RememberStatus, RiskLevel, SearchMode, SearchOptions, StageOptions, VerifyStatus,
 };
 
 #[derive(Parser, Debug)]
@@ -98,6 +98,32 @@ enum Command {
         /// 不归档已过有效期的知识（默认会归档）
         #[arg(long)]
         keep_expired: bool,
+    },
+    /// 按显式策略把重要 Episode 批量巩固为知识（不自动确认冲突）
+    Consolidate {
+        /// 写入知识的分类
+        category: String,
+        /// 最低 Episode 重要度 1~5（默认 4）
+        #[arg(long, default_value_t = 4)]
+        min_importance: u8,
+        /// 固定知识作用域；不设则沿用每条 Episode 的 scope
+        #[arg(long)]
+        scope: Option<String>,
+        /// 只巩固这些 Episode kind，可重复；空表示全部
+        #[arg(long = "episode-kind", value_name = "KIND")]
+        episode_kinds: Vec<String>,
+        /// 游戏时间下界（含）
+        #[arg(long)]
+        from_game_time: Option<i64>,
+        /// 游戏时间上界（含）
+        #[arg(long)]
+        to_game_time: Option<i64>,
+        /// 本次最多尝试多少条尚未关联的 Episode（默认 20）
+        #[arg(long, default_value_t = 20)]
+        max_items: usize,
+        /// 也巩固已软归档的 Episode
+        #[arg(long)]
+        include_archived: bool,
     },
     /// 概念关系图：概念节点、有类型关系与多跳知识联想
     Graph {
@@ -936,6 +962,60 @@ fn run(cli: Cli) -> CliResult {
                 );
             }
             Ok(0)
+        }
+        Command::Consolidate {
+            category,
+            min_importance,
+            scope,
+            episode_kinds,
+            from_game_time,
+            to_game_time,
+            max_items,
+            include_archived,
+        } => {
+            let mut policy = ConsolidationPolicy::new(category)
+                .min_importance(min_importance)
+                .max_items(max_items)
+                .include_archived(include_archived);
+            if let Some(scope) = scope {
+                policy = policy.scope(scope);
+            }
+            if !episode_kinds.is_empty() {
+                policy = policy.episode_kinds(episode_kinds);
+            }
+            policy.from_game_time = from_game_time;
+            policy.to_game_time = to_game_time;
+            let report = hub.consolidate_episodes(&policy)?;
+            let code = if report.needs_confirmation > 0 {
+                EXIT_NEEDS_ACTION
+            } else {
+                0
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(code);
+            }
+            println!(
+                "巩固扫描 {} 条 Episode：新建 {}，关联既有 {}，更新 {}，需确认 {}，已关联 {}，策略跳过 {}，归档跳过 {}，限额延后 {}",
+                report.scanned_episodes,
+                report.created,
+                report.linked_existing,
+                report.updated,
+                report.needs_confirmation,
+                report.already_linked,
+                report.skipped_by_policy,
+                report.skipped_archived,
+                report.deferred_by_limit
+            );
+            for item in report.items {
+                println!(
+                    "Episode {}：{} → {}",
+                    item.episode_id,
+                    item.outcome.as_str(),
+                    item.doc_id.as_deref().unwrap_or("（无知识写入）")
+                );
+            }
+            Ok(code)
         }
         Command::Graph { command } => match command {
             GraphCommand::Concept { command } => match command {

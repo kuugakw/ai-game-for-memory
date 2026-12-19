@@ -55,6 +55,8 @@
 （快照包含上下文、清上下文前打快照、归档消耗 staging 等）。
 生命周期不是单独存储层：共享策略 / 状态类型在 `lifecycle.rs`，上下文优先级由 ContextWindow 使用，
 知识 / Episode 字段在各自 JSON 中，`MemoryHub` 编排显式清理；它天然随全量 checkpoint 一起保存 / 恢复。
+批量巩固同样不是新存储层：`Hub::consolidate_episodes` 读 Episode、按策略构造普通 RememberRequest，
+经既有 remember_from_episode 写入知识证据；幂等状态就是成功关联的 Episode 证据，不需要额外账本。
 
 源码模块：
 
@@ -69,6 +71,7 @@
 | `src/episode.rs` | 游戏事件记忆：作用域 / 游戏时间过滤、BM25 检索、持久化与损坏保护 |
 | `src/graph.rs` | 概念节点 / 有类型权重关系、稳定 ID、多跳联想与路径解释 |
 | `src/lifecycle.rs` | 重要度 / 强化 / 衰减 / 软归档的共享策略、状态与报告类型 |
+| `src/consolidation.rs` | Episode→知识批量巩固的策略、结果枚举与报告类型 |
 | `src/decision.rs` | 决策请求 / 审查记录 / 结构闸门 / 审计统计 |
 | `src/behavior.rs` | 行为三态与切换日志 |
 | `src/context.rs` | 上下文窗口、截断、淘汰、持久化、旧格式读取 |
@@ -403,7 +406,39 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   多跳路径枚举 / 概率推理、跨 workspace 合并，也不直接返回 Episode。只给显式图和显式 knowledge 引用做
   有界、可解释的关联候选发现。
 
-### 3.14 错误与体检
+### 3.14 批量巩固：原文、显式策略、证据幂等与不绕过确认
+
+- **定位**：`consolidate_episodes(&ConsolidationPolicy)` 是宿主显式触发的一批 `remember_from_episode`，
+  不做 LLM / 模板摘要、事实推断或自动关系抽取；知识正文逐字使用 Episode 原摘要。默认产出仍是
+  `verified=false / provenance=model`，不会因为“重要”自动升格为已确认事实。成功关联不删除 Episode。
+- **策略**：`min_importance`（1..=5，默认4）、非空 `category`、可选固定 `scope`（None 沿用 episode.scope）、
+  可选 `episode_kinds`（规范比较，空即全部）、闭区间 `from/to_game_time`、`max_items>0`（默认20）、
+  `include_archived`（默认false）。`validate` 在任何写入前执行；范围反向、空分类 / kind / scope、非法重要度、
+  0 配额都返回 `InvalidInput`。
+- **扫描顺序与过滤**：`episodes.list(None)` 已是游戏时间 / 记录时间 / ID 升序；先排除 Archived（除非 opt-in），
+  再排除不满足重要度 / kind / 时间的。满足策略后，若已有任意知识的证据 `kind=="episode"` 且
+  `reference==episode_id`，计 `already_linked` 并完全跳过，不占本次尝试额度。其余最多尝试 `max_items`
+  条，超出计 `deferred_by_limit`；因此每次成功关联后下次会继续后面的候选，冲突或分批不会饿死批次。
+- **RememberRequest 映射**：文字 = `episode.summary`，category = policy.category，scope = policy.scope
+  或 episode.scope，importance / pinned 沿用 Episode，tags 复制，`source = "episode:<id>"`。
+  经 `remember_from_episode` 自动补 `{kind:"episode", reference:id, at:episode.recorded_at}`。
+  默认 `confirm=false`；结果 Created / Updated / Unchanged / NeedsConfirmation 分别映射为
+  `ConsolidationOutcome::{Created, Updated, LinkedExisting, NeedsConfirmation}`。
+- **幂等 / 去重**：同文新 Episode 会走 Existing doc 的 Unchanged 分支，`remember_from_episode` 把新证据补到
+  同一知识（LinkedExisting），不会重复创建；若冲突，无写入、无证据。成功路径方法还核对返回文档确有该
+  evidence，否则返回 `Corrupt`。持久证据是唯一“已巩固”状态：重启后 `already_linked` 相同，重试不会再次
+  创建。一次调用可能部分成功，某条 I/O 失败后已写的保持完整，重试跳过它们继续剩余项。
+- **冲突闸门**：自动巩固从不设置 `confirm=true`。相似 / 数值冲突只返回 needs_confirmation + similarity /
+  conflict_reason + 既有冲突 doc_id（若可得）；不改正文、不附证据、不创建新知识。宿主显式调用
+  `remember_from_episode(..., confirm(true))` 或人工合并后，证据令下次自动运行视为 already_linked。
+  未处理冲突每次运行都会再次出现并占一次尝试额度（报告可观测）。
+- **报告与 CLI**：报告计 scanned / skipped_archived / skipped_by_policy / already_linked / deferred_by_limit /
+  created / linked_existing / updated / needs_confirmation，并只列实际尝试的 items。`updated` 为既有语义预留，
+  正常自动路径不确认覆盖。CLI `consolidate <category>` 输出同结构 JSON，needs_confirmation>0 时退出码3。
+- **边界**：没有后台调度 / 模型摘要 / 事实推断 / 自动确认 / 自动建概念边 / Episode 硬删除；没有跨知识
+  批量事务。修改 category / scope 不会重新巩固已有证据的 Episode；策略决定未来候选的基础知识字段。
+
+### 3.15 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
@@ -472,7 +507,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（109）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（113）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -493,6 +528,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   知识 concepts 字段与元数据替换、持久化 / clear_all、别名与显式种子多跳分数 / 路径 / 双向遍历、
   relation-kind / min_score / max_hops / top_k、as_of / view / include_archived 过滤、损坏图 doctor 层；
   CLI 测试覆盖 graph concept / relate / unrelate / associate 与知识概念引用 flags。
+  `tests/episode_consolidation.rs` 覆盖重要度 / kind / 时间范围策略、非法策略原子拒绝、原摘要 / 作用域 /
+  重要度 / tags / source / 证据映射、同文复用并累积证据、max_items 分批进度、重启后幂等、相似冲突只报告
+  needs_confirmation、宿主显式 confirm 后才更新、Archived opt-in；CLI 覆盖 consolidate JSON 报告与退出码3。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。
@@ -507,11 +545,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    不确定度 / 自动时间演化尚未实现；当前不把标签当安全边界。
 2. **关系图进阶**：显式概念 / 类型权重边 / 多跳关联已落地；尚未做自动实体关系抽取、规则化的关系类型推理、
    图嵌入 / 向量图检索、负权重 / 抑制和更大规模图索引；不照搬插件的 400 行自动关系发现。
-3. **自动生命周期**：如何自动推断重要度、后台调度、自动摘要 / 巩固？当前提供显式 primitives 与策略，
-   不替宿主决定哪些记忆值得保留。
+3. **自动生命周期 / 全自动巩固**：已有显式批量原文巩固、重要度策略和证据幂等；尚未做后台定时调度、
+   自动推断重要度、LLM 摘要 / 新事实推断与全自动冲突裁决，仍不替宿主决定哪些记忆值得保留。
 4. **更强的冲突判定**：按槽位 / 属性检测（“HP 上限 = 100 → 200”）而不仅靠 Jaccard；需要领域结构。
 5. **性能**：索引全量内存、全量扫描查 df；到万级 / 十万级文档时的倒排 / 缓存策略；
-6. **生命周期与检查点演进**：知识 / Episode 已有显式强化、衰减与软归档，但还没有自动巩固、自动过期调度、
-   动态检索加权，清理也不是跨 Store 单一事务。全量 checkpoint / branch 已落地，但没有增量 / 去重、
+6. **生命周期与检查点演进**：知识 / Episode 已有显式强化、衰减与软归档，也有显式批量原文巩固；但还没有
+   后台自动过期调度 / 自动确认 / 动态检索加权，巩固和清理也不是跨 Store 单一事务。全量 checkpoint / branch 已落地，但没有增量 / 去重、
    加密、合并或选择性回滚。
 7. **平台**：主要面向 Windows；已在 Windows（MSVC，Rust 1.85.1）与 WSL Linux 上验证 fmt / clippy / 全量测试 / demo，CI 只跑 `windows-latest`；macOS 未验证。

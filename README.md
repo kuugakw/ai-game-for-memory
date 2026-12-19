@@ -15,7 +15,7 @@
 
 > 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 >
-> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、重要度生命周期与软归档、概念关系图与多跳联想、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
+> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、重要度生命周期与软归档、概念关系图与多跳联想、显式批量 Episode→知识巩固、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
 
 ---
 
@@ -33,7 +33,7 @@ MemoryHub（Rust 库 / agfm CLI）
    ├── 快照 snapshots     宿主 state + 可选上下文；不覆盖知识 / 归档等其它层
    ├── 知识库 knowledge   世界事实、NPC 设定、角色信念……带 scope / holder，可检索、可审查、可更新
    ├── 概念关系图 relations 概念节点 + 有类型 / 权重的边；知识引用概念，可做有界多跳联想
-   ├── 事件 memory episodes 谁在何时何地做了什么：游戏时间、参与者、地点与重要度，可检索、可巩固为知识
+   ├── 事件 memory episodes 谁在何时何地做了什么：游戏时间、参与者、地点与重要度，可检索、可批量巩固为知识
    ├── 全量记忆检查点 checkpoints 全部业务层的一致存档；可回退或从旧存档开独立分支
    ├── 决策审查 decisions 高风险动作的正反合 + 可逆性 / 恢复路径闸门
    ├── 行为三态 behaviors 可复用、可完成、可退场的做事方法
@@ -55,7 +55,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 151 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 155 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -603,6 +603,17 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **CLI 与示例**：`agfm graph concept add <id> <name> [--alias ...] [--description ...]`、`concept remove <id>`、`concepts`、`relations`、`relate <from> <to> <kind> [--weight W] [--note ...]`、`unrelate <relation_id>`、`associate <query> [--max-hops N] [--top-k N] [--hop-decay X] [--min-score X] [--relation-kind K]... [--seed ID]... [--as-of T] [--include-archived] [--scope S]... [--facts] [--holder H]...`。`remember / knowledge update` 新增可重复 `--concept`，update 有 `--clear-concepts`。新增 `examples/game_graph.rs`。
 - **边界**：这是显式写入的轻量图，不做 LLM / 规则自动抽概念或自动建边，不做向量图上检索、关系类型推理（例如不自动从 `holds` 推出“有权使用”）、负权重 / 抑制边或跨工作区同步。联想返回知识而不直接返回 Episode；多跳是图路径发现，不是生成式推理。
 
+### 13. 显式批量 Episode → 知识巩固（游戏线新增）
+
+- **不是模型摘要**：`hub.consolidate_episodes(&policy)` 只筛已有 Episode，并把**原摘要**作为知识正文，不做 LLM 生成、不补事实、不自动删除 Episode。每条请求沿用 `remember_from_episode` 的治理：默认 `verified=false / provenance=model`、原 `importance` 与 `pinned`、复制 tags，知识 `source = "episode:<episode_id>"`，并写入 `{kind:"episode", reference:episode_id, at:recorded_at}` 证据。默认不把重要剧情直接当已确认事实。
+- **策略**：`ConsolidationPolicy::new(category)` 必须给知识分类；默认 `min_importance=4`、所有 Episode kind、所有游戏时间、`max_items=20`、`include_archived=false`。可 `.min_importance(1..=5)`、`.episode_kind(...)` / `.episode_kinds(...)`、`.game_time_range(from, to)`（闭区间）、`.scope("...")`（固定知识作用域；不设则沿用每条 Episode 自己的 scope）、`.max_items(N>0)`、`.include_archived(true)`。无效策略（空 category / kind / scope、越界重要度、反向区间、max_items=0）返回 `InvalidInput` 且不写任何条目。
+- **筛选与批量进度**：扫描 `episodes.list(None)`（游戏时间 / 记录时间 / ID 升序）。先跳过非 Active（除非 include_archived），再按重要度 / kind / 时间过滤；满足策略但已有**任意知识**以 `kind="episode"` 证据引用该 ID 的计入 `already_linked` 并跳过、不占尝试额度；其余候选最多实际尝试 `max_items` 条，超出计 `deferred_by_limit`。已关联不耗额度，所以一批冲突或多次运行不会饿死后续条目。
+- **结果与证据幂等**：`ConsolidationOutcome` 为 `created / linked_existing / updated / needs_confirmation`。同文 Episode 第二次得到 `unchanged` 时，既有 `remember_from_episode` 会把新 Episode 证据补到同一知识（`linked_existing`），不重复创建；成功关联后持久证据本身就是“已巩固”标记，重启 / 重试无需额外账本即可跳过（`already_linked`）。`max_items` 只限制本次尝试；重复调用直到 `deferred_by_limit=0`。I/O 失败可能已成功一部分，下次重试继续剩余项。
+- **冲突闸门绝不绕过**：相似 / 数值变化冲突只返回 `needs_confirmation`，报告带冲突 `similarity / conflict_reason` 和既有知识 `doc_id`（若可得），**不会**传 `confirm=true`、不会覆盖正文、不会添加 Episode 证据、也不会创建新知识。宿主看过报告后，显式 `remember_from_episode(..., request.confirm(true))` 或手工合并；下一次自动巩固只看到 `already_linked`。重复运行未处理的冲突会再次报告，直到宿主决定。
+- **报告**：`ConsolidationReport { scanned_episodes, skipped_archived, skipped_by_policy, already_linked, deferred_by_limit, created, linked_existing, updated, needs_confirmation, items }`；`items` 仅列本次实际尝试，含 `episode_id / outcome / doc_id / similarity / conflict_reason`（可选字段省略）。`updated` 留给既有 remember 语义，正常自动巩固为 0。
+- **CLI 与示例**：`agfm consolidate <category> [--min-importance N] [--episode-kind KIND]... [--scope S] [--from-game-time T] [--to-game-time T] [--max-items N] [--include-archived]`；`--json` 输出报告，若 `needs_confirmation > 0` 返回退出码 `3`（与 remember 的待确认一致），否则 0。新增 `examples/game_consolidate.rs`。
+- **边界**：显式调用批量巩固，不跑后台线程 / 自动定时；不生成摘要、不自动抽概念或图边、不自动确认冲突、不删除 Episode，也不是跨多条 knowledge 的单一事务。成功关联只以已有证据为准；修改策略 classification / scope 不会让已经关联的 Episode 重新生成第二条知识。
+
 ---
 
 ## 配置
@@ -732,9 +743,10 @@ cargo run --example game_checkpoint
 cargo run --example game_timeline
 cargo run --example game_lifecycle
 cargo run --example game_graph
+cargo run --example game_consolidate
 ```
 
-测试共 **151** 项：41 个单元测试 + 109 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **155** 项：41 个单元测试 + 113 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -745,6 +757,7 @@ cargo run --example game_graph
 - 生命周期：低重要度上下文先于高重要度被淘汰（同重要度仍最旧优先）、`StageOptions::context_importance` 原子校验；知识与 Episode 的衰减级数 / 有效重要度、pinned 跳过、过期归档、软归档后默认检索隐藏而 include_archived 可见、强化升级 / 刷新锚点 / 重新激活、时间回退拒绝、重启持久化与手动 archive / activate；
 - 知识图谱：概念 upsert / 别名去重 / 关系稳定 ID 更新 / 未知端点与非法权重校验 / 持久化 / 删除概念级联删边、知识概念引用与元数据替换；别名种子、双向多跳路径分数 / 跳数 / 路径解释、max_hops / relation-kind / min_score / top_k、显式种子反向遍历、as_of / view / include_archived 过滤；损坏图 doctor 报告；CLI concept / relate / associate；
 - Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
+- 批量 Episode 巩固：重要度 / kind / 时间范围策略、非法策略不写入、原文与作用域 / 重要度 / tags / 来源 / 证据映射、同文复用既有知识并累积证据、已关联跳过 / max_items 分批进度 / 重启幂等、相似冲突只报告 needs_confirmation 不覆写、宿主 confirm 后才更新、Archived opt-in、CLI consolidate 的退出码 3 与 JSON 报告；
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
@@ -768,8 +781,9 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 7. `scope / holder` 与 `KnowledgeView` 是宿主声明的标签 / 候选过滤器，不是身份、权限或安全边界；也没有嵌套信念或不确定度，也不会自动修正信念。Episode 的 `scope` 同理。
 8. 全量内存检查点是完整副本，没有增量 / 去重 / 压缩；分支只有独立检查点链，没有合并、rebase、选择性回滚或跨 workspace 迁移；检查点数据与业务数据一样明文保存。
 9. 知识有效期是宿主显式提供的游戏内整数闭区间，只影响查询候选；不自动让旧文档过期、不做时间调度或时间旅行式写入，默认检索仍能看到历史 / 未来文档。`as_of` 只作用于知识检索 / 列表，不改变 Episode、上下文或 checkpoint 路径。
-10. 生命周期由宿主显式策略 / 游戏时间触发，不跑后台定时任务、不自动删除、不自动摘要或自动把 Episode 巩固为知识；重要度不参与现有 BM25 打分（命中带字段，宿主可再排序）。一次清理逐文档原子写盘，不是跨 Store 的单一事务，I/O 失败时可能已归档一部分（重试幂等）。
+10. 生命周期由宿主显式策略 / 游戏时间触发，不跑后台定时任务、不自动删除、不自动摘要；重要度不参与现有 BM25 打分（命中带字段，宿主可再排序）。一次清理逐文档原子写盘，不是跨 Store 的单一事务，I/O 失败时可能已归档一部分（重试幂等）。
 11. 概念图只包含宿主显式写入的概念与关系，不自动抽概念 / 建边，不做关系类型推理、向量图检索、负权重 / 抑制边或跨工作区同步；`associate` 返回概念路径与知识，不直接返回 Episode，也不是生成式推理。概念图全局可见，知识视角只过滤最终知识。
+12. 批量巩固是显式调用、原文复制，不做 LLM 摘要 / 新事实推断 / 自动确认，也不后台定时运行；它不自动抽概念或建边，不删除 Episode，I/O 失败时可能已巩固一部分（重试幂等）。`max_items` 是新尝试额度，未处理的冲突重复出现并可能占额度；成功关联仅以知识证据为准，改策略不会为已关联 Episode 另建知识。
 
 **后续可做（按价值排序）**
 
@@ -779,7 +793,8 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [x] 全量 Memory checkpoint / branch：保存 / 恢复全部业务记忆层，自动保护旧状态，可从旧检查点开独立时间线；
 - [x] 知识游戏内有效期与 `as_of` 历史检索 / 视角列表：闭区间、旧数据无界兼容、不同时间槽并存与冲突隔离；
 - [x] 重要度驱动的上下文保留优先级、知识 / Episode 强化、显式衰减与过期软归档；
-- [ ] 后台调度 / 自动摘要 / 自动巩固、自动抽取重要度以及动态检索加权；
+- [x] 显式批量 Episode→知识巩固：原文、重要度 / 类型 / 时间策略、证据幂等、冲突不自动确认、分批与 CLI；
+- [ ] 后台定时调度 / LLM 摘要与全自动巩固、自动抽取重要度以及动态检索加权；
 - [x] 知识关系图：显式概念节点、有类型 / 权重关系、知识概念引用、有界多跳可解释联想与视角 / 有效期 / 生命周期过滤；
 - [ ] 自动实体 / 关系抽取、关系类型推理、图嵌入或更大规模图索引；
 - [ ] 更结构化的决策理由（不是长度，而是引用证据 / 关联快照），以及可恢复操作自动校验前置快照存在；

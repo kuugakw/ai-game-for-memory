@@ -1,6 +1,6 @@
 # 更新记录
 
-## Unreleased — 游戏记忆：Episode、信念、时间、生命周期、知识图谱与全量检查点
+## Unreleased — 游戏记忆：Episode、信念、时间、生命周期、知识图谱、批量巩固与全量检查点
 
 ### 新增
 
@@ -27,16 +27,18 @@
 - **概念关系图**：新增 `Concept` / `ConceptRequest` / `Relation` / `RelationRequest` / `GraphStore` 与 `MemoryHub::upsert_concept / get_concept / list_concepts / remove_concept / relate_concepts / unrelate / list_relations`。概念含 ID、名称、别名、描述；关系含方向、宿主自定义 `kind`、`(0,1]` 权重与备注；同一 `(from,kind,to)` 有稳定 relation ID，再次写入只更新。未知端点 `NotFound`，自环 / 非法权重 / 空类型 `InvalidInput`，删除概念级联删关系。整图原子存于 `relations/graph.json`，坏图在打开时 `Corrupt`。
 - **知识引用概念 + 多跳联想**：`KnowledgeDoc` / `RememberRequest` / `KnowledgeUpdate` / `SearchHit` 新增 `concepts`，支持 `.concept(...) / .concepts(...) / .clear_concepts()`，未知引用不参与遍历；删除概念不改写知识字符串引用。新增 `AssociationOptions`、`ConceptHit`、`AssociatedKnowledge`、`AssociationResult` 与 `MemoryHub::associate`：文本匹配概念名 / 别名 / 描述或显式种子，双向沿允许关系最多 `max_hops` 跳，路径分数按边权 × 每跳 `hop_decay` 衰减、`min_score` 剪枝，只保留严格更优路径；返回概念最佳 `score / hops / path` 以及引用已到达概念的 Active / 有效期 / 视角过滤知识（最高概念分排序，`top_k`）。支持 `as_of` / `include_archived` / `KnowledgeView`。
 - **图谱整合、CLI 与示例**：`relations/` 纳入全量 Memory checkpoint / restore、`clear_all`、`stats`（`concepts / relations`）与 `full_cleanup`；`doctor` 新增 `relations` 层校验图格式、概念与关系。CLI 新增 `graph concept add / remove`、`graph concepts / relations`、`graph relate / unrelate`、`graph associate` 及筛选 flags；`remember` 与 `knowledge update` 新增可重复 `--concept`（update 有 `--clear-concepts`）。新增 `examples/game_graph.rs`、3 项 `tests/knowledge_graph.rs` 与 1 项 CLI 图谱测试。
+- **显式批量 Episode → 知识巩固**：新增 `ConsolidationPolicy`（最低重要度4 / 非空 category / 可选固定 scope / episode kinds / 闭区间游戏时间 / max_items / include_archived）、`ConsolidationOutcome`、`ConsolidationItem`、`ConsolidationReport` 与 `MemoryHub::consolidate_episodes`。按游戏时间顺序筛选 Active Episode，通过既有 `remember_from_episode` 把**原摘要**写成普通未确认知识，复制 importance / pinned / tags，source 为 `episode:<id>` 并附 episode 证据；不生成摘要、不自动确认冲突、不删除 Episode。
+- **证据幂等 / 冲突报告**：满足策略且已有任意知识证据引用该 Episode 的计入 `already_linked` 并跳过（不占 `max_items`），同文复用既有知识并累积证据（`linked_existing`），成功后只凭持久证据重启 / 重试也不会重复创建。相似 / 数值冲突只返回 `needs_confirmation` 与 similarity / conflict_reason，不写入、不附证据；宿主显式 confirm 后下次才变为已关联。报告含 skipped_archived / skipped_by_policy / deferred_by_limit 与各结果计数；`max_items` 分批可继续推进。CLI 新增 `consolidate <category>`，`needs_confirmation > 0` 返回退出码 3 并仍输出 JSON 报告；新增 `examples/game_consolidate.rs`、3 项 `tests/episode_consolidation.rs` 与 1 项 CLI 巩固测试。
 
 ### 格式 / API 变化
 
 - `SCHEMA_VERSION` 为 `2`。未发布版本 2 现包含 episodes、relations 概念图、知识视角 / 生命周期字段与 checkpoints；新 workspace 写版本 2，已有版本 1 workspace 自动升级标记，之后不认识这些层的旧二进制会被 `UnsupportedFormat` 拒绝。正式发版时需按新增字段、格式升级与这些行为变化选择合适版本号。
-- `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch / concepts / relations`，`CleanupReport` 新增 `episodes / memory_checkpoints / concepts / relations`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型、图谱类型，`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`、生命周期策略 / 报告 / 状态；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit / ContextEntry / ContextState / Episode / EpisodeRequest / EpisodeSearchOptions / StageOptions 的公开字段相应增加。`clear_all` 现在也删除概念图、检查点与分支并重置 `main`。
-- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；有效期是显式游戏内整数闭区间、`as_of` 是候选过滤。生命周期是宿主显式策略：没有后台调度、自动重要度推断、自动摘要 / 自动巩固或动态 BM25 重要度加权，清理逐文档原子写盘而非跨 Store 单一事务。图谱也是显式写入：没有自动抽概念 / 边、关系类型推理、负权重、向量图检索或跨 workspace 同步，`associate` 只返回概念路径与知识。没有身份认证、嵌套信念或不确定度。检查点也没有增量去重、压缩、加密、合并或选择性回滚。
+- `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch / concepts / relations`，`CleanupReport` 新增 `episodes / memory_checkpoints / concepts / relations`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型、图谱类型、巩固策略 / 结果 / 报告；`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`、生命周期策略 / 报告 / 状态；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit / ContextEntry / ContextState / Episode / EpisodeRequest / EpisodeSearchOptions / StageOptions 的公开字段相应增加。`clear_all` 现在也删除概念图、检查点与分支并重置 `main`。
+- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；有效期是显式游戏内整数闭区间、`as_of` 是候选过滤。生命周期是宿主显式策略：没有后台调度、自动重要度推断、自动摘要 / 全自动巩固或动态 BM25 重要度加权，清理逐文档原子写盘而非跨 Store 单一事务。批量巩固只复制 Episode 原文并显式调用，不做 LLM 摘要 / 新事实推断 / 自动确认 / 自动建图边，不删除 Episode；I/O 失败可能已成功一部分，重试靠证据幂等。图谱也是显式写入：没有自动抽概念 / 边、关系类型推理、负权重、向量图检索或跨 workspace 同步，`associate` 只返回概念路径与知识。没有身份认证、嵌套信念或不确定度。检查点也没有增量去重、压缩、加密、合并或选择性回滚。
 
 ### 验证（开发分支）
 
-- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **151 项测试（41 单元 + 109 集成 + 1 文档）** 通过；六个游戏示例通过。此时未发版。
+- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **155 项测试（41 单元 + 113 集成 + 1 文档）** 通过；七个游戏示例通过。此时未发版。
 
 ## 0.1.2 — 2026-12-18 · 元数据更新、清理事务与诊断协调
 

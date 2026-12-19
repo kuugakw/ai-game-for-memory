@@ -8,6 +8,7 @@
 //! - 知识卡片可带游戏内 `valid_from / valid_until`，检索用 `SearchOptions::as_of` 回查历史；
 //! - 上下文可设置保留优先级；知识与 Episode 支持显式强化、衰减计算与不破坏性软归档；
 //! - 概念关系图支持有类型 / 权重的关系与可解释多跳关联，并按知识视角 / 有效期 / 归档状态筛选结果；
+//! - 可按重要度 / 类型 / 时间策略显式批量巩固 Episode 摘要为知识，证据幂等且冲突不自动确认；
 //! - 全量 Memory checkpoint 可恢复全部业务层，并支持保留旧检查点的命名时间线分支；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
@@ -33,6 +34,7 @@ pub mod archival;
 pub mod behavior;
 pub mod checkpoint;
 pub mod config;
+pub mod consolidation;
 pub mod context;
 pub mod decision;
 pub mod doctor;
@@ -56,6 +58,9 @@ pub use checkpoint::{
     MemoryRestoreReport,
 };
 pub use config::Config;
+pub use consolidation::{
+    ConsolidationItem, ConsolidationOutcome, ConsolidationPolicy, ConsolidationReport,
+};
 pub use context::{ContextEntry, ContextInfo, ContextState, ContextWindow};
 pub use decision::{DecisionAudit, DecisionGate, DecisionRequest, DecisionReview, DecisionStore};
 pub use doctor::{diagnose_workspace, DoctorReport, HealthIssue};
