@@ -1,6 +1,6 @@
 # 更新记录
 
-## Unreleased — 游戏记忆：Episode、信念、时间、生命周期、知识图谱、批量巩固与全量检查点
+## 0.2.0 — 2026-12-19 · 游戏记忆：Episode、信念、时间、生命周期、知识图谱、批量巩固与全量检查点
 
 ### 新增
 
@@ -30,15 +30,16 @@
 - **显式批量 Episode → 知识巩固**：新增 `ConsolidationPolicy`（最低重要度4 / 非空 category / 可选固定 scope / episode kinds / 闭区间游戏时间 / max_items / include_archived）、`ConsolidationOutcome`、`ConsolidationItem`、`ConsolidationReport` 与 `MemoryHub::consolidate_episodes`。按游戏时间顺序筛选 Active Episode，通过既有 `remember_from_episode` 把**原摘要**写成普通未确认知识，复制 importance / pinned / tags，source 为 `episode:<id>` 并附 episode 证据；不生成摘要、不自动确认冲突、不删除 Episode。
 - **证据幂等 / 冲突报告**：满足策略且已有任意知识证据引用该 Episode 的计入 `already_linked` 并跳过（不占 `max_items`），同文复用既有知识并累积证据（`linked_existing`），成功后只凭持久证据重启 / 重试也不会重复创建。相似 / 数值冲突只返回 `needs_confirmation` 与 similarity / conflict_reason，不写入、不附证据；宿主显式 confirm 后下次才变为已关联。报告含 skipped_archived / skipped_by_policy / deferred_by_limit 与各结果计数；`max_items` 分批可继续推进。CLI 新增 `consolidate <category>`，`needs_confirmation > 0` 返回退出码 3 并仍输出 JSON 报告；新增 `examples/game_consolidate.rs`、3 项 `tests/episode_consolidation.rs` 与 1 项 CLI 巩固测试。
 
-### 格式 / API 变化
+### 兼容性 / 格式 / API 变化
 
-- `SCHEMA_VERSION` 为 `2`。未发布版本 2 现包含 episodes、relations 概念图、知识视角 / 生命周期字段与 checkpoints；新 workspace 写版本 2，已有版本 1 workspace 自动升级标记，之后不认识这些层的旧二进制会被 `UnsupportedFormat` 拒绝。正式发版时需按新增字段、格式升级与这些行为变化选择合适版本号。
+- 从 **0.1.2** 升级到 **0.2.0**：原有知识、上下文、快照、staging / archival、行为 / 决策数据缺新字段时自动取安全默认值（scope=`world` / holder=`None` / 有效期无界 / importance=3 / pinned=false / status=active / reinforcement_count=0 / concepts=[]），不做文件重写迁移；上下文旧条目 importance=3，全默认时淘汰顺序与原 FIFO 等价。旧 JSON 的默认检索结果不因新增字段改变。
+- `SCHEMA_VERSION` 升级为 `2`。版本 2 包含 episodes、relations 概念图、知识视角 / 生命周期字段与 checkpoints；新 workspace 写版本 2，已有版本 1 workspace 成功加载全部 Store 后自动升级标记，之后不认识这些层的旧二进制会被 `UnsupportedFormat` 拒绝打开。升级前建议备份 workspace；不支持旧二进制与升级后 workspace 混写。
 - `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch / concepts / relations`，`CleanupReport` 新增 `episodes / memory_checkpoints / concepts / relations`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型、图谱类型、巩固策略 / 结果 / 报告；`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`、生命周期策略 / 报告 / 状态；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit / ContextEntry / ContextState / Episode / EpisodeRequest / EpisodeSearchOptions / StageOptions 的公开字段相应增加。`clear_all` 现在也删除概念图、检查点与分支并重置 `main`。
 - `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；有效期是显式游戏内整数闭区间、`as_of` 是候选过滤。生命周期是宿主显式策略：没有后台调度、自动重要度推断、自动摘要 / 全自动巩固或动态 BM25 重要度加权，清理逐文档原子写盘而非跨 Store 单一事务。批量巩固只复制 Episode 原文并显式调用，不做 LLM 摘要 / 新事实推断 / 自动确认 / 自动建图边，不删除 Episode；I/O 失败可能已成功一部分，重试靠证据幂等。图谱也是显式写入：没有自动抽概念 / 边、关系类型推理、负权重、向量图检索或跨 workspace 同步，`associate` 只返回概念路径与知识。没有身份认证、嵌套信念或不确定度。检查点也没有增量去重、压缩、加密、合并或选择性回滚。
 
-### 验证（开发分支）
+### 验证
 
-- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **155 项测试（41 单元 + 113 集成 + 1 文档）** 通过；七个游戏示例通过。此时未发版。
+- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **155 项测试（41 单元 + 113 集成 + 1 文档）** 通过；七个游戏示例、rustdoc `-D warnings`、`cargo package --locked` 与发布包验证通过。
 
 ## 0.1.2 — 2026-12-18 · 元数据更新、清理事务与诊断协调
 

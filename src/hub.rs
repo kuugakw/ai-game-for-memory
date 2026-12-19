@@ -60,7 +60,7 @@ use crate::util;
 
 /// 当前磁盘格式版本；出现在 `<workspace>/meta.json`。
 ///
-/// 未发布的版本 2 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`；旧版本二进制不识别它们。
+/// 版本 2（v0.2.0 起）新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`；旧版本二进制不识别它们。
 /// 打开版本 1 的 workspace 成功后会把 `meta.json` 升级到版本 2，从而阻止旧二进制继续写入同一个 workspace。
 pub const SCHEMA_VERSION: u64 = 2;
 /// 磁盘格式的标识名。

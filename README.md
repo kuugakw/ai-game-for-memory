@@ -3,7 +3,7 @@
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.1.2-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2)
+[![Release](https://img.shields.io/badge/release-0.2.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.0)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、纯文件（JSON / JSONL）、零网络依赖、无数据库。
@@ -13,9 +13,7 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-> 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
->
-> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、重要度生命周期与软归档、概念关系图与多跳联想、显式批量 Episode→知识巩固、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
+> 最新发布版本 **0.2.0**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.2.0)）。本版加入 Episode 事件记忆、视角 / 信念、游戏内有效期、重要度生命周期、概念关系图、批量巩固与全量 Memory checkpoint / 分支（格式版本 2）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 
 ---
 
@@ -87,10 +85,10 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 ```toml
 # Cargo.toml
 [dependencies]
-ai-game-for-memory = "0.1.2"
+ai-game-for-memory = "0.2.0"
 
 # 或直接依赖 GitHub tag / 本地仓库：
-# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.1.2" }
+# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.2.0" }
 # ai-game-for-memory = { path = "../ai-game-for-memory" }
 ```
 
@@ -185,8 +183,8 @@ cargo run --example demo
 ### 作为命令行工具使用
 
 ```bash
-# 从 crates.io 安装 v0.1.2（仓库根目录也可用 cargo install --path .）
-cargo install ai-game-for-memory --version 0.1.2 --locked
+# 从 crates.io 安装 v0.2.0（仓库根目录也可用 cargo install --path .）
+cargo install ai-game-for-memory --version 0.2.0 --locked
 
 agfm -w save_001_memory stage action "进入酒馆" --source game_loop
 agfm -w save_001_memory archive
@@ -690,7 +688,7 @@ my_workspace/
 - `restore_memory_checkpoint()` 先校验目标副本，再在 `.agfm-restore-tx/` 中保留当前业务文件与分支注册表备份，安装目标副本并重建全部内存 Store 后才提交。普通失败恢复旧文件 / 旧注册表 / 旧内存；进程中断时下次打开会回滚未提交事务，已提交则只清理备份并保留新状态。
 - `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、relations、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
 
-**格式版本**：当前 `SCHEMA_VERSION = 2`（未发布增量：新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
+**格式版本**：当前 `SCHEMA_VERSION = 2`（v0.2.0 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
 
 **不保证**
 
@@ -804,7 +802,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [ ] 基准数据（延迟、召回、体积）与规模压测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](docs/DESIGN.md)；版本变化见 [`CHANGELOG.md`](CHANGELOG.md)；
-本版修复摘要见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
+本版摘要与升级注意见 [`docs/release-notes-v0.2.0.md`](docs/release-notes-v0.2.0.md)；历史版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
 
 ---
 

@@ -443,7 +443,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（未发布增量：新增 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints）；版本 1 仍可打开，所有 Store
+  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（v0.2.0 新增 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints）；版本 1 仍可打开，所有 Store
   成功加载后把标记原子升级为 2，此后不支持版本 2 的旧二进制会拒绝打开，避免它忽略事件层或用旧的
   `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
