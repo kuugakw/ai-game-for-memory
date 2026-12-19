@@ -136,7 +136,7 @@ fn is_zero_u32(value: &u32) -> bool {
 }
 
 /// 记录一条事件的请求。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeRequest {
     /// 可选显式 ID；不传时生成唯一的 `ep_<16hex>`。
     pub episode_id: Option<String>,
@@ -453,6 +453,52 @@ impl EpisodeStore {
                 return candidate;
             }
         }
+    }
+
+    /// 游戏回合缓冲前的完整只读预检，不写盘、不改内存。
+    pub(crate) fn validate_for_record(&self, request: &EpisodeRequest) -> Result<()> {
+        required_trimmed(&request.summary, "summary")?;
+        required_trimmed(&request.kind, "kind")?;
+        required_trimmed(&request.scope, "scope")?;
+        if !(MIN_EPISODE_IMPORTANCE..=MAX_EPISODE_IMPORTANCE).contains(&request.importance) {
+            return Err(MemoryError::InvalidInput(format!(
+                "importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
+            )));
+        }
+        normalized_list(request.participants.clone(), "participant")?;
+        normalized_list(request.tags.clone(), "tag")?;
+        normalized_optional(request.location.clone(), "location")?;
+        normalized_optional(request.source.clone(), "source")?;
+        if let Some(id) = request.episode_id.as_deref() {
+            let id = id.trim();
+            if id.is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "episode_id 必须为非空字符串".into(),
+                ));
+            }
+            if self.episodes.contains_key(id) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "episode_id `{id}` 已存在；事件只追加，不支持覆盖"
+                )));
+            }
+            if self.blocked_ids.contains(id) {
+                return Err(MemoryError::Corrupt(format!(
+                    "episode_id `{id}` 存在文件名不一致或重复的取证文件，拒绝写入；请先备份后手动修复"
+                )));
+            }
+            let path = self.episode_path(id);
+            match fs::metadata(&path) {
+                Ok(_) => {
+                    return Err(MemoryError::Corrupt(format!(
+                        "{} 已存在但未能加载；拒绝覆盖可能是唯一副本的损坏事件文件",
+                        path.display()
+                    )))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
     }
 
     /// 记录一条事件并原子写入单文件；写入失败不改内存。

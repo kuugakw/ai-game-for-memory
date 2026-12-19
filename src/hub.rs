@@ -750,6 +750,16 @@ impl MemoryHub {
         self.knowledge.remember(request)
     }
 
+    /// 游戏层缓冲写入前的只读预检，不改变任何状态。
+    pub(crate) fn preflight_remember(&self, request: &RememberRequest) -> Result<()> {
+        self.knowledge.validate_remember_for_game(request)
+    }
+
+    /// 游戏层缓冲 Episode 前的只读预检，不改变任何状态。
+    pub(crate) fn preflight_episode(&self, request: &EpisodeRequest) -> Result<()> {
+        self.episodes.validate_for_record(request)
+    }
+
     /// 检索知识。
     pub fn search(&self, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>> {
         self.knowledge.search(query, options)

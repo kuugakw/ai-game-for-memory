@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.3.0 — 2026-12-19 · 游戏接入层：角色可见性、回合 / 存档绑定、角色召回与上下文
+
+### 新增 `GameMemory`
+
+- **角色与作用域**：`GameMemory::open / with_config` 私有持有 `MemoryHub`。`register_actor` 要求规范唯一 actor ID，默认给公共 `world` + 私有 `actor:<id>`；`grant_scope / revoke_scope` 管理共享 scope，但保留的 `actor:*` 私有 scope 不能授予。`remember_private` 写私有知识；底层 `remember / record_episode` 也要求 scope 属于已注册角色可访问集合；holder 必须能访问该 scope，防止造出角色自己看不到的信念。角色 / scope / 场景管理操作有 pending 时拒绝。
+- **按角色 / 场景 / 意图召回**：`recall_for(actor, &RecallOptions)` 只检索角色可访问 scope 的 Episode，知识视角为“可访问 scope 中 holder=None 的已确认 / 未确认陈述 + 该角色自己的 holder 信念”；其他角色信念不混入。关系只返回以该角色为起点的出边；当前场景地点 / 亲历 / 在场给 Episode 加权，先合并全部原始命中再全局排序（防止 boost 条目被 per-scope 预截断）；`Dialogue / Planning / Reflection` 控制提示排序（Auto 固定等同 Dialogue，不自动推断），Planning 在 `max_commitments` 内优先 Open 承诺并按到期时间优先。
+- **可解释与模型上下文**：`RecallBundle` 带知识 / Episode / 承诺 / 关系四类候选和逐条 `RecallExplanation`。`render_prompt(max_estimated_tokens)` 输出带角色、场景、游戏时间与“有限所知不是全知”规则的提示块；未确认 holder=None 陈述标“未确认陈述（不等于客观事实）”，只有 `verified` 才标“已确认的客观事实”；角色信念始终标可能不可靠；Episode 区分“亲历”与“可访问事件记录”。按预算整体纳入 / 省略并返回 `included_ids / omitted_ids`。仍是启发式 token 估算。
+- **显式回合缓冲**：`begin_turn(game_time)` 后 `remember / record_episode / add_commitment / set_commitment_status / update_commitment / set_relationship / adjust_relationship / remove_relationship` 写入 `game/state.json` pending，重启后仍可继续；未提交时 Hub 看不到知识 / Episode / 承诺 / 关系变更。Episode `game_time` 不得晚于回合。`discard_turn` 在提交开始前安全丢弃。缓冲预检覆盖 Hub 字段规则、向量维度、哈希碰撞；`commit_turn` 在 `commit_started` 前再做 pending 顺序投影（同回合多条 confirm 覆盖造成同槽同文冲突等），通过后才开始应用。报告逐条 Created / Updated / Unchanged / NeedsConfirmation / EpisodeRecorded / EpisodeAlreadyPresent；开始后禁止丢弃，Hub 写入重试幂等，关系 / 承诺 / 时间最后原子写回。
+- **游戏存档绑定**：`save_game(save_id, label)` 为 MemoryHub 建完整 checkpoint，并在 `game/state.json` 保存槽内一起捕获角色（含 scope 授予）、场景、关系、承诺、回合 / 游戏时间快照；`load_game` 读档先自动保存可整体读回的 `__safety_*` 槽（不进普通 `list_saves`，`list_all_saves` 可见），写恢复意图、恢复 Hub checkpoint，最后原子恢复游戏快照。读档中途退出下次 open 自动续完；同步失败且 Hub 已确认回滚时清除意图，不永久锁死；仅“回滚也失败 / 事务待恢复”保留意图。读旧档会移除未保存时间线里的 NPC 记忆、承诺与关系状态。
+- **承诺 / 计划 / 义务 / 进行中事件**：`Commitment` 带 owner、counterparty、kind、scope、made/due 游戏时间与 Open/Fulfilled/Broken/Cancelled/Expired 状态；Open 承诺可用 `update_commitment` 重谈摘要 / 对方 / 到期时间并保留 ID；`maintain` 在已提交游戏时间显式运行生命周期、可选 Episode→知识巩固，并把到期 Open 承诺标 Expired。仍有未提交回合时拒绝运行。
+- **关系态度与纠错**：有向 `Relationship` 带 trust / affinity ∈ [-1,1]、fear ∈ [0,1]，支持设置、增量钳制与 `remove_relationship` 真正退场（同回合 remove 后 adjust 从中性起算）；只对态度持有者的召回可见。新增仅由可信宿主 / 人类 / GM 调用的 `host_confirm_knowledge(doc_id)`，不得暴露给 NPC 或模型工具；角色信念不靠确认证明为真。未提供高层的知识删除 / 元数据更新，仍需后续；不要用可变 Hub 绕过。
+- **示例与测试**：新增 `examples/game_memory.rs` 纵向切片（Alice / Bob 角色可见性、场景模型上下文、存档、坏结局时间线、读档回滚）；新增 `tests/game_memory.rs` 18 个集成场景和 2 个模块内崩溃恢复测试（部分提交重试、部分读档恢复续完）。
+
+### 兼容性与边界
+
+- **0.3.0 是 minor**：新增 `GameMemory` 模块与公开类型；为回合缓冲把 `RememberRequest / EpisodeRequest` 增加 `Serialize / Deserialize` derive，不删除公开字段或改变 `MemoryHub` 原有行为。`SCHEMA_VERSION` 仍为 2，`MemoryHub` 文件布局不变；新文件是工作区下 `game/state.json`，由 `GameMemory` 管理，不纳入底层 `MemoryHub` checkpoint / clear_all / doctor，直接混用两者会绕过游戏层约束。
+- **可见性是接入层边界**：`GameMemory` 不暴露可变 Hub 句柄，recall 强制 scope / holder 规则；但 workspace 是可读文件，宿主可绕过，不是进程级 ACL。角色 / scope 授予、场景设置是宿主管理操作，立即持久化，不属于回合缓冲；游戏内容的记忆 / 关系 / 承诺在回合缓冲。
+- **仍未做**：后台调度、LLM 摘要 / 传闻传播 / 嵌套信念 / 谎言推理、自动从对话抽实体 / 关系、真实模型 tokenizer、完整任务 / 库存 / 装备状态机、性能大规模基准、独立 HTTP / MCP / UI。承诺到期只标 Expired，不自动判定违约；关系不会自动由事件更新，仍由宿主调用。
+- **验证**：Windows MSVC 与 WSL Debian Rust 1.85.1：fmt、clippy `--locked --all-targets -D warnings`、`cargo test --locked` **186 项（43 单元 + 142 集成 + 1 文档）**；9 个示例（demo + 8 个 game_*）、rustdoc `-D warnings`、package 与发布包验证通过；CI Windows + Ubuntu 矩阵。
+
 ## 0.2.1 — 2026-12-19 · 发布后审计修复：恢复一致性、证据幂等与输入硬化
 
 ### 高危修复

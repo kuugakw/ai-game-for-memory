@@ -439,7 +439,64 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **边界**：没有后台调度 / 模型摘要 / 事实推断 / 自动确认 / 自动建概念边 / Episode 硬删除；没有跨知识
   批量事务。修改 category / scope 不会重新巩固已有证据的 Episode；策略决定未来候选的基础知识字段。
 
-### 3.15 错误与体检
+### 3.15 游戏接入层 `GameMemory`
+
+`MemoryHub` 是存储 / 检索内核，0.3 在其上增加私有持有 Hub 的 `GameMemory`，解决游戏循环里四个跨层问题：
+谁可见、当前该想起什么、一个回合何时提交、读游戏存档时记忆和角色状态是否一起回滚。
+
+- **角色与可见性**：持久 `ActorProfile { actor_id, display_name, accessible_scopes }`；actor ID 必须规范唯一
+  （小写 / NFKC / 单空格），注册时默认授予 `world` 与 `actor:<id>`，`grant_scope / revoke_scope` 管理
+  `group:party` 等但保留 `actor:*` 私有 scope 不可授予。`recall_for` 的 Episode 搜索逐个
+  使用角色可访问 scope；知识使用 `KnowledgeView.scopes(allowed).facts().holder(actor)`，只含可访问 scope 的
+  holder=None 已确认 / 未确认陈述与本角色信念；holder 必须能访问写入 scope。承诺 / 计划只在可访问 scope 内，
+  关系只取 `from == actor` 的出边。`GameMemory` 不暴露 `&mut MemoryHub`，但调用方传 actor_id、宿主仍能读
+  workspace 文件；这是 API 约束，不做身份认证，不是进程安全边界。
+- **场景 / 意图 / 可解释召回**：`Scene` 是记忆层当前场景（名称、地点、在场角色），`set_scene` 校验参与者已注册。
+  `recall_for` 对知识按当前 `game_time` + 有效期并以 holder 过滤；Episode 排除未来时刻，按 scope 取回全部原始命中
+  （不能用 max*3 预截断，否则会丢掉被 boost 的条目）后对
+  同地点 +15%、角色亲历 +10%、在场者相关 +5% 加权（查询非空乘 BM25，空查询按游戏时间 / 重要度浏览）。
+  `Planning` 在 `max_commitments` 内优先可访问 Open 承诺并按到期优先；其他意图用查询词过滤承诺；`Auto`
+  固定等同 Dialogue，不自动推断。`RecallExplanation` 逐条记录
+  scope / holder / 得分 / 加权 / 到期 / 关系显著度，`RecallBundle` 仍返回原始结构便于宿主再排序。
+- **模型上下文**：`render_prompt` 先输出角色、场景、时间、“有限所知不是全知、信念可能错误”的规则；
+  holder=None 且 `verified=false` 标“未确认陈述（不等于客观事实）”，verified=true 才标“已确认的客观事实”；
+  `holder 的信念` 始终标可能不可靠。Episode 按 participants 是否含 actor 区分“亲历”与“可访问事件记录”；
+  承诺 / 关系带作用域内来源、期限与态度。按意图决定
+  四类资料顺序；在 `estimate_tokens` 启发式预算下整条纳入或跳过，不截断正文，返回 included/omitted IDs。
+  这不是模型真实 tokenizer，也不防提示注入（记忆文本仍来自游戏内容）。
+- **显式回合**：`game/state.json` 持久当前快照 + `pending` + `saves` + `pending_load`。`begin_turn(game_time)`
+  要求时间不回退且无另一 pending；`record_episode` 拒绝晚于当前回合的 game_time；`remember` / `record_episode`
+  先预检 Hub 规则、补稳定 ID，然后只写 pending。缓冲预检还包括向量维度、同回合哈希碰撞 / 文件名占用。
+  `remember` 的隐式相似确认（confirm=true 且无 doc_id）不允许缓冲，必须显式给冲突 doc_id；同一回合不允许
+  重复知识 / Episode ID 或同一知识多条写入。`commit_turn` 在写 `commit_started=true` **之前**按 pending
+  顺序投影知识集合，检查只有前序新增 / 覆盖后才出现的同槽同文冲突（如两条 confirm 都改成同一段话）；失败时
+  尚未写 Hub，可安全 discard。`discard_turn` 仅在 `commit_started=false` 时安全；通过投影后才把
+  `commit_started=true` 写盘。`commit_turn` 顺序调用幂等 Hub Remember / Episode 写入，报告逐条 outcome；
+  `Remember` 自动 ID 重试得到 Unchanged、显式确认重试同文得到 Unchanged / 已写文本、Episode 得到
+  AlreadyPresent；关系 / 承诺 / 回合 / 时间最后随 pending 清除原子写到 `game/state.json`。Hub 写入中途 I/O
+  失败后 pending 保留且禁止丢弃，重试到收敛；这不是跨 Hub 与 game 文件的单一事务，而是可重放的幂等恢复。
+- **游戏存档**：`save_game` 先要求无 pending，再创建 MemoryHub 全量 checkpoint（名称 `game-save:<id>:...`），
+  把角色、scope 授予、场景、关系、承诺、turn / game_time 的 `GameSnapshot` 与 checkpoint ID 一起存到保存槽。
+  `load_game` 先把当前完整状态自动保存为可整体读回的 `__safety_*` 槽（普通 list_saves 不列，list_all_saves
+  可见；返回 safety_save_id / safety_checkpoint），写 `pending_load` 意图，再调用 Hub restore（save_current=false），
+  成功后原子替换当前游戏快照并清意图；中途退出时 `open` 重放同一 checkpoint 恢复并继续写快照。
+  若 restore 同步返回错误且不是“回滚也失败 / 事务保留”，说明 Hub 已回滚旧数据并清意图，避免工作区永久锁死；
+  只有结果不明的 Io 错误保留意图。确认 / 删除 / 元数据纠错不在本版高层范围，宿主要谨慎。
+  读旧档可丢掉未保存的记忆 / 承诺 / 关系，但 `saves` 表保留（其它槽仍可读取），`active_save_id` 记录最近读取。
+- **承诺 / 关系 / 整理**：`Commitment` 是 Open/Fulfilled/Broken/Cancelled/Expired 的显式状态，
+  owner / counterparty 需注册且可访问 scope，made/due 是游戏时间；`Relationship` 为 from→to 三维态度，
+  trust/affinity ∈ [-1,1]、fear ∈ [0,1]，adjust 后钳制，remove 真正删除且同回合之后 adjust 以中性起算；
+  Open 承诺可 `update_commitment` 改摘要 / 对方 / due 保留 ID。`maintain` 无 pending 时，在当前已提交时间调用
+  Hub apply_lifecycle、可选 consolidate，再把 due 已过的 Open 承诺标 Expired；无后台线程、不自动判违约、
+  不自动由事件改关系。角色 / scope / set_scene 是立即写盘的管理操作，不在回合缓冲里，有 pending 时拒绝修改。
+  `host_confirm_knowledge` 是独立可信宿主 / 人类 / GM 入口，写 provenance=user，绝不能作为 NPC / 模型工具；
+  角色信念不靠确认证明为真。
+- **整合边界**：`game/` 不属于 `MEMORY_DATA_TARGETS` / `clear_all` / doctor；GameMemory 通过保存槽自己
+  保存 / 恢复它，底层 Hub 的 checkpoint 不会捕获游戏层状态。不要直接混用两者写同一 workspace，否则会绕过
+  可见性、pending 与存档绑定；`doctor` 目前只诊断 Hub 数据。合法 game pending 在 open 时保留，需显式
+  commit/discard（若 commit_started 只能提交到成功）。
+
+### 3.16 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
@@ -508,7 +565,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（124）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（142）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -535,6 +592,12 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `tests/audit_regressions.rs` 覆盖 0.2.1 审计修复：恢复后图读写 / 重启、证据合并与巩固收敛、固定知识 /
   行为文件名碰撞拒绝、近似有效期移动冲突门禁、超大上下文 / false 返回、空查询与 BM25 参数校验、向量维度
   自覆盖、Episode 重复 / 错文件名与 doctor、事务目录诊断、只读锁诊断、概念 ID 模糊种子。
+  `tests/game_memory.rs` 覆盖 0.3 游戏接入层：角色 scope / 信念 / 关系可见性、共享 scope 授予与收回、
+  规范唯一 ID / 保留私有 scope / holder 访问一致性、未确认标签 / 可信宿主确认持久化、prompt 预算、
+  pending 回合重启继续 / discard 无副作用、游戏存档同时恢复 Hub 与游戏快照、自动保护槽可整体读回、
+  同步读档失败清意图、顺序 confirm 投影 / 待写入哈希碰撞 / 向量预检、场景 + 亲历全局重排、未来 Episode 拒绝、
+  关系删除后中性调整、承诺重谈、到期承诺 / 巩固整理、非法游戏写入与 NeedsConfirmation；`src/game/mod.rs` 两个模块内测试模拟
+  部分提交后重试与部分读档后重启续完。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。

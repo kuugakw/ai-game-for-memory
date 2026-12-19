@@ -223,7 +223,7 @@ impl KnowledgeDoc {
 /// 不会应用本请求里的 `verified / provenance / source / tags / evidence` 等元数据修改。
 /// 已有条目的元数据请用 [`KnowledgeStore::update_metadata`] / [`KnowledgeUpdate`] 更新；
 /// 只升级确认状态也可以用 `confirm_knowledge`。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RememberRequest {
     /// 可选的显式 `doc_id`；不传则按正文生成 `k_<hash>`。
     pub doc_id: Option<String>,
@@ -1052,6 +1052,54 @@ impl KnowledgeStore {
         }
         if let Some(vector) = &req.vector {
             validate_vector(vector, "vector")?;
+        }
+        Ok(())
+    }
+
+    /// 游戏回合缓冲前的完整只读预检：普通字段与外部向量空间。
+    pub(crate) fn validate_remember_for_game(&self, req: &RememberRequest) -> Result<()> {
+        self.validate_request(req)?;
+        if let Some(vector) = req.vector.as_deref() {
+            let target = req
+                .doc_id
+                .as_deref()
+                .filter(|doc_id| self.docs.contains_key(*doc_id));
+            self.validate_vector_dimension_except(vector, target)?;
+        }
+        if let Some(id) = req.doc_id.as_deref() {
+            let canonical = text::canonical_text(req.text.trim());
+            if let Some(existing) = self.docs.get(id) {
+                if req.confirm && text::canonical_text(&existing.text) != canonical {
+                    let category = req.category.trim();
+                    let scope = req.scope.trim();
+                    let holder = req.holder.as_deref().map(str::trim);
+                    if let Some(other) = self.docs.values().find(|other| {
+                        other.doc_id != existing.doc_id
+                            && same_perspective(other, category, scope, holder)
+                            && same_validity(other, req.valid_from, req.valid_until)
+                            && text::canonical_text(&other.text) == canonical
+                    }) {
+                        return Err(MemoryError::InvalidInput(format!(
+                            "目标视角已有同文条目 {}，不能把 {} 覆盖后移入同一视角",
+                            other.doc_id, existing.doc_id
+                        )));
+                    }
+                }
+            } else {
+                let path = self.doc_path(id);
+                let identity = util::path_identity(&path);
+                let occupied_by_other = self.docs.keys().any(|other_id| {
+                    other_id != id && util::path_identity(&self.doc_path(other_id)) == identity
+                });
+                let occupied_on_disk = fs::symlink_metadata(&path).is_ok();
+                if self.protected_paths.contains(&identity) || occupied_by_other || occupied_on_disk
+                {
+                    return Err(MemoryError::Corrupt(format!(
+                        "知识文件 {} 已被占用、受保护或与其它 doc_id 哈希碰撞，拒绝缓冲写入",
+                        path.display()
+                    )));
+                }
+            }
         }
         Ok(())
     }

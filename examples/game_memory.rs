@@ -1,0 +1,103 @@
+//! 游戏视角的纵向切片：角色可见性 → 场景召回 → 模型上下文 → 回合提交 → 存档 / 读档回滚。
+
+use ai_game_for_memory::{
+    AttitudeDelta, CommitmentKind, CommitmentRequest, EpisodeRequest, GameMemory, MemoryError,
+    RecallIntent, RecallOptions, RememberRequest, SceneRequest,
+};
+
+fn main() -> Result<(), MemoryError> {
+    let dir = tempfile::tempdir()?;
+    let mut game = GameMemory::open(dir.path())?;
+    game.register_actor("alice", "Alice · 信使")?;
+    game.register_actor("bob", "Bob · 酒馆老板")?;
+    game.set_scene(
+        SceneRequest::new("gilded_flagon", "金杯酒馆")
+            .location("码头区")
+            .participants(["alice", "bob"]),
+    )?;
+
+    // 一个回合内的写入先缓冲；保存点之后才能一起成为“已经发生”的游戏记忆。
+    game.begin_turn(10)?;
+    game.remember(
+        RememberRequest::new("冰霜护盾只能被火焰破除", "world_lore").doc_id("frost_truth"),
+    )?;
+    game.remember_private(
+        "alice",
+        RememberRequest::new("Alice 把银色地窖钥匙藏在东塔的钟后", "private_lore"),
+    )?;
+    game.record_episode(
+        EpisodeRequest::new(10, "Bob 委托 Alice 在天亮前找回银色地窖钥匙")
+            .episode_id("ep_key_offer")
+            .scope("world")
+            .participants(["alice", "bob"])
+            .location("码头区")
+            .importance(5),
+    )?;
+    game.add_commitment(
+        CommitmentRequest::new(
+            "alice",
+            CommitmentKind::Promise,
+            "天亮前把银色地窖钥匙带回给 Bob",
+        )
+        .id("cm_key_promise")
+        .counterparty("bob")
+        .due_at(12),
+    )?;
+    game.adjust_relationship("alice", "bob", AttitudeDelta::new(0.3, 0.2, 0.0))?;
+    game.commit_turn()?;
+
+    // Alice 是当事人，能看到承诺与自己的秘密；她的提示块不会混入别的角色看不到的设定。
+    let bundle = game.recall_for(
+        "alice",
+        &RecallOptions::new("银色钥匙 冰霜护盾")
+            .intent(RecallIntent::Planning)
+            .max_relationships(2),
+    )?;
+    let prompt = bundle.render_prompt(600);
+    println!("=== Alice 可用的模型上下文 ===");
+    println!("{}", prompt.text);
+    assert!(prompt.text.contains("Alice 把银色地窖钥匙藏在东塔的钟后"));
+    assert!(prompt.text.contains("天亮前把银色地窖钥匙带回给 Bob"));
+    assert!(prompt.text.contains("信任 +0.30"));
+
+    // 把完整记忆和角色 / 关系 / 承诺快照绑定到游戏存档。
+    let saved = game.save_game("before_dawn", Some("天亮前"))?;
+    println!(
+        "\n已存档 {}：turn={} time={} checkpoint={}",
+        saved.save_id, saved.turn, saved.game_time, saved.checkpoint_id
+    );
+
+    // 一条没有被存档的坏结局时间线。
+    game.begin_turn(20)?;
+    game.record_episode(
+        EpisodeRequest::new(20, "Alice 没能带回钥匙，Bob 失去了地窖").episode_id("ep_dark_end"),
+    )?;
+    game.remember(
+        RememberRequest::new("Alice 已经死亡，钥匙被强盗夺走", "outcome").doc_id("dark_end"),
+    )?;
+    game.commit_turn()?;
+    assert_eq!(
+        game.recall_for("alice", &RecallOptions::new("钥匙"))?
+            .episodes
+            .iter()
+            .filter(|hit| hit.episode.episode_id == "ep_dark_end")
+            .count(),
+        1
+    );
+
+    // 读档恢复底层记忆，也恢复 Alice 仍活着、承诺仍 Open、时间仍为 10 的游戏层快照。
+    let loaded = game.load_game("before_dawn")?;
+    assert_eq!(loaded.turn, 1);
+    assert_eq!(loaded.game_time, 10);
+    let after_load = game.recall_for("alice", &RecallOptions::new("钥匙"))?;
+    assert_eq!(after_load.episodes[0].episode.episode_id, "ep_key_offer");
+    assert_eq!(after_load.commitments[0].commitment_id, "cm_key_promise");
+    assert_eq!(game.info().turn, 1);
+    println!(
+        "\n读档 {} 成功：回到 turn={} time={}，坏结局时间线已被丢弃。",
+        loaded.save_id,
+        game.info().turn,
+        game.info().game_time
+    );
+    Ok(())
+}

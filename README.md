@@ -3,7 +3,7 @@
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.2.1-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.1)
+[![Release](https://img.shields.io/badge/release-0.3.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.3.0)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、纯文件（JSON / JSONL）、零网络依赖、无数据库。
@@ -13,7 +13,21 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-> 最新发布版本 **0.2.1**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.2.1)）。本版是 0.2.0 的审计修复补丁：恢复 / 证据 / 文件碰撞与一致性硬化；0.2.0 带来的 Episode 事件记忆、视角 / 信念、游戏内有效期、重要度生命周期、概念关系图、批量巩固与全量 Memory checkpoint / 分支（格式版本 2）均保留。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
+> 最新发布版本 **0.3.0**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.3.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.3.0)）。新增 **`GameMemory` 游戏接入层**：角色可见性、场景 / 意图召回、模型提示上下文、显式回合提交、游戏存档绑定角色 / 关系 / 承诺快照、游戏时间整理。底层 `MemoryHub`、Episode / 信念 / 有效期 / 生命周期 / 图谱 / checkpoint 全部保留，磁盘 schema 仍为 2。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
+
+### 游戏接入层 `GameMemory`（0.3.0）
+
+`MemoryHub` 仍是底层引擎；`GameMemory` 私有持有它，专门承载游戏循环：
+
+- **角色 / 可见性**：注册角色 ID 必须是规范形式（小写 / NFKC / 单空格），自动有公共 `world` 与私有 `actor:<id>` scope；`grant_scope` 可共享 `group:party` 等作用域，但保留的 `actor:*` 私有 scope 不能授予。`remember_private` 写私有知识；`recall_for(actor, …)` 只取角色可访问 scope 中 `holder=None` 的已确认 / 未确认陈述 + 该角色自己的信念，不混入其他角色信念。`actor_id` 由调用方传入，库不做身份认证。
+- **场景 / 意图召回**：当前场景地点给同地 Episode 加权、参与者亲历 / 在场关联加权；`RecallIntent::{Dialogue, Planning, Reflection}` 改变知识 / 经历 / 承诺 / 关系编排。`RecallBundle` 带逐条 `RecallExplanation`（scope、holder、得分、亲历 / 同地点、到期等）。
+- **模型上下文**：`RecallBundle::render_prompt(max_estimated_tokens)` 输出有预算的提示块，明确“有限所知不是全知”。`verified=false` 的 holder=None 内容标为“未确认陈述（不等于客观事实）”，已由可信宿主确认的才标“已确认的客观事实”；角色信念始终标“持有者信念（可能不可靠）”。Episode 区分“亲历”与“可访问事件记录”。被预算省略的候选列入 `omitted_ids`；仍是启发式 token 估算。
+- **显式回合**：`begin_turn(time)` → `remember / record_episode / add_commitment / set_commitment_status / update_commitment / set_relationship / adjust_relationship / remove_relationship` → `commit_turn`。Episode `game_time` 不能晚于当前回合。回合缓冲会落盘，重启后仍可继续；`discard_turn` 在未开始提交时丢弃。提交前做顺序投影预检（含同回合多条 confirm 的同槽冲突、哈希碰撞、向量维度）；开始提交后先幂等应用 Hub 写入，再原子写关系 / 承诺 / 时间，中途崩溃可重试收敛，开始提交后不能直接丢弃。角色 / scope / 场景是宿主管理操作，有 pending 回合时拒绝修改。
+- **纠错与信任边界**：`host_confirm_knowledge(doc_id)` 是**可信宿主 / 人类 / GM**入口，会写 `provenance=user`；不能暴露给 NPC 或模型工具。角色相信自己的信念只靠 `holder`，不需要也不得通过此入口“自我确认真实”。宿主确认只表示卡片经审查，角色信念仍按可能不可靠渲染。当前 `GameMemory` 未暴露知识删除 / 元数据更新；底层 `MemoryHub` 可用，但直接混用会绕过本层，删除纠错仍属后续。
+- **游戏存档**：`save_game(save_id, label)` 将全部 MemoryHub checkpoint 与角色、作用域、场景、关系、承诺、回合快照绑定；`load_game(save_id)` 一起回滚，并带中断恢复意图。读档前自动保存 `__safety_*` 槽，`safety_save_id` 可通过 `load_game` 整体恢复；`list_saves` 不列自动槽，`list_all_saves` 才列。同步读档失败且 Hub 已回滚时清除恢复意图，不锁死工作区。读档不会留下未保存时间线里的 NPC 记忆、承诺或关系。存档与恢复意图是 `game/state.json`，schema 仍 2；通过 `GameMemory` 使用即可，不要与直接 `MemoryHub` 写入混用。
+- **承诺 / 关系**：Promise / Plan / Obligation / Event 带 owner、counterparty、scope、made/due 游戏时间与 Open/Fulfilled/Broken/Cancelled/Expired；Open 承诺可用 `update_commitment` 改摘要 / 对方 / 到期时间（保留稳定 ID），已关闭的先改状态再重谈。关系是 `from → to` 的 trust / affinity / fear 三维有向态度，`remove_relationship` 可真正退场而非留中性占位。`maintain` 在已提交时间显式归档生命周期、可选巩固 Episode，并把过期 Open 承诺标 Expired（不后台调度）。
+
+完整纵向切片见 `examples/game_memory.rs`（可见性 → 场景提示 → 存档 → 坏结局 → 读档）。
 
 ---
 
@@ -53,7 +67,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 166 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 186 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -74,7 +88,7 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 
 适用范围不同：插件管理**一个项目里多个对话**的长期协作记忆；本 crate 是可嵌入的记忆层。
 知识卡片已有 `scope` 分区与 `holder` 认知归属，Episode 也有 `scope` 标签与游戏时间；
-它们都不是 ACL：库没有调用者身份。需要硬隔离时由宿主为角色或存档开不同 workspace，并负责只选择该角色可见的视角。
+底层 `MemoryHub` 的 `scope / holder` 仍只是宿主声明的标签，不是 ACL。0.3 的 `GameMemory` 在其上增加**接入层可见性**：调用方按 actor_id 召回时只返回该角色可访问 scope 中 holder=None 的已确认 / 未确认陈述 + 该角色自己的信念，关系只读取以该角色为起点的态度，并在存档中一起快照。调用方必须如实传当前 NPC 的 actor_id（没有身份认证）；这不是操作系统 / 进程级安全边界——宿主与磁盘读取者能访问整个 workspace，对抗恶意插件需要进程隔离或不同 workspace。
 
 ---
 
@@ -85,10 +99,10 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 ```toml
 # Cargo.toml
 [dependencies]
-ai-game-for-memory = "0.2.1"
+ai-game-for-memory = "0.3.0"
 
 # 或直接依赖 GitHub tag / 本地仓库：
-# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.2.1" }
+# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.3.0" }
 # ai-game-for-memory = { path = "../ai-game-for-memory" }
 ```
 
@@ -183,8 +197,8 @@ cargo run --example demo
 ### 作为命令行工具使用
 
 ```bash
-# 从 crates.io 安装 v0.2.1（仓库根目录也可用 cargo install --path .）
-cargo install ai-game-for-memory --version 0.2.1 --locked
+# 从 crates.io 安装 v0.3.0（仓库根目录也可用 cargo install --path .）
+cargo install ai-game-for-memory --version 0.3.0 --locked
 
 agfm -w save_001_memory stage action "进入酒馆" --source game_loop
 agfm -w save_001_memory archive
@@ -742,10 +756,11 @@ cargo run --locked --example game_timeline
 cargo run --locked --example game_lifecycle
 cargo run --locked --example game_graph
 cargo run --locked --example game_consolidate
+cargo run --locked --example game_memory
 cargo package --locked
 ```
 
-测试共 **166** 项：41 个单元测试 + 124 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **186** 项：43 个单元测试 + 142 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 游戏接入层 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -759,6 +774,7 @@ cargo package --locked
 - 批量 Episode 巩固：重要度 / kind / 时间范围策略、非法策略不写入、原文与作用域 / 重要度 / tags / 来源 / 证据映射、同文复用既有知识并累积证据、已关联跳过 / max_items 分批进度 / 重启幂等、相似冲突只报告 needs_confirmation 不覆写、宿主 confirm 后才更新、Archived opt-in、CLI consolidate 的退出码 3 与 JSON 报告；
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
 - 0.2.1 审计回归：恢复后立即读取概念图 / 关系 / 联想并再写图后重启核对；多 Episode 证据在相似冲突确认后仍合并并收敛；知识 / 行为固定哈希碰撞拒绝覆盖；近似事实移动有效期重叠被拒绝；超大恢复上下文截断、低优先级新条目 `false` 返回且无副作用；空查询 / BM25 的非法选项与错误向量维度；覆盖自身旧向量维度；重复 Episode / 错文件名知识 doctor 报告、只读锁诊断、中断事务报告、概念 ID 模糊种子；
+- 0.3.0 游戏接入层：角色私有 scope / 额外共享 scope 的授予与收回、actor ID 规范唯一、保留私有 scope 禁止授予、holder 与 scope 一致、未确认陈述 / 客观事实 / 角色信念标签、actor 字段不参与确认、可信宿主确认持久化、关系只读自己发出的态度与同回合 remove→adjust 中性基数、场景 / 亲历全局加权、Planning 承诺优先、prompt 预算省略、显式回合缓冲重启继续、discard 无副作用、同回合 confirm 顺序投影 / 标识碰撞 / 向量维度预检、提交中途崩溃幂等重试、存档同时恢复 Hub + 角色 / 场景 / 关系 / 承诺、自动保护槽可整体读回、同步读档失败清意图、部分读档恢复续完、到期承诺 / 重谈 / 显式巩固、未来 Episode 拒绝；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
@@ -774,7 +790,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 
 1. 检索是词面 BM25 + 词袋哈希向量；同义改写、跨语言语义召回做不到（可传外部 embedding 自己补语义通道）；
 2. 冲突检测是 token 集合 Jaccard，可能漏报、误报；阈值可配，0 关闭；被拦截的条目不会自动排队，需要调用方采纳 `needs_confirmation` 的返回；
-3. 可信度字段是宿主声明，库无法验证“用户真的确认过”；把它暴露给模型时，规则是：模型调用默认 `model` / 未确认，只有独立的人类确认入口才调用 `confirm_knowledge`；
+3. 可信度字段是宿主声明，库无法验证“用户真的确认过”；把它暴露给模型时，规则是：模型调用默认 `model` / 未确认，只有独立的人类确认入口才调用 `confirm_knowledge`；`GameMemory::host_confirm_knowledge` 同理，只是可信宿主 / GM 入口，不能作为 NPC 行为或模型工具调用；
 4. 决策审查是流程而不是安全边界；风险标签与可逆性声明由调用方负责；
 5. 没有多写者 / 分布式 / 加密 / 事务 WAL / 大规模（百万级文档）性能验证；
 6. token 是启发式估算，不是任何模型的真实 tokenizer。
@@ -804,7 +820,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [ ] 基准数据（延迟、召回、体积）与规模压测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](docs/DESIGN.md)；版本变化见 [`CHANGELOG.md`](CHANGELOG.md)；
-本版摘要与升级注意见 [`docs/release-notes-v0.2.1.md`](docs/release-notes-v0.2.1.md)；v0.2.0 见 [`docs/release-notes-v0.2.0.md`](docs/release-notes-v0.2.0.md)，更早版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
+本版摘要与升级注意见 [`docs/release-notes-v0.3.0.md`](docs/release-notes-v0.3.0.md)；v0.2.1 见 [`docs/release-notes-v0.2.1.md`](docs/release-notes-v0.2.1.md)，更早版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
 
 ---
 
