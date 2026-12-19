@@ -3,7 +3,7 @@
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.2.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.0)
+[![Release](https://img.shields.io/badge/release-0.2.1-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.1)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、纯文件（JSON / JSONL）、零网络依赖、无数据库。
@@ -13,7 +13,7 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-> 最新发布版本 **0.2.0**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.2.0)）。本版加入 Episode 事件记忆、视角 / 信念、游戏内有效期、重要度生命周期、概念关系图、批量巩固与全量 Memory checkpoint / 分支（格式版本 2）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
+> 最新发布版本 **0.2.1**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.2.1)）。本版是 0.2.0 的审计修复补丁：恢复 / 证据 / 文件碰撞与一致性硬化；0.2.0 带来的 Episode 事件记忆、视角 / 信念、游戏内有效期、重要度生命周期、概念关系图、批量巩固与全量 Memory checkpoint / 分支（格式版本 2）均保留。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 
 ---
 
@@ -53,7 +53,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 155 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 166 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -85,10 +85,10 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 ```toml
 # Cargo.toml
 [dependencies]
-ai-game-for-memory = "0.2.0"
+ai-game-for-memory = "0.2.1"
 
 # 或直接依赖 GitHub tag / 本地仓库：
-# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.2.0" }
+# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.2.1" }
 # ai-game-for-memory = { path = "../ai-game-for-memory" }
 ```
 
@@ -183,8 +183,8 @@ cargo run --example demo
 ### 作为命令行工具使用
 
 ```bash
-# 从 crates.io 安装 v0.2.0（仓库根目录也可用 cargo install --path .）
-cargo install ai-game-for-memory --version 0.2.0 --locked
+# 从 crates.io 安装 v0.2.1（仓库根目录也可用 cargo install --path .）
+cargo install ai-game-for-memory --version 0.2.1 --locked
 
 agfm -w save_001_memory stage action "进入酒馆" --source game_loop
 agfm -w save_001_memory archive
@@ -421,8 +421,7 @@ let at_five = hub.search("东门", &SearchOptions::default().as_of(5))?;
 `confirm` 的语义是“批准覆盖冲突报告里返回的那条已有知识”，不是跳过所有校验：空文本、空分类、越界
 `confidence`、空 / 非有限 `vector` 依然返回错误。`RememberResult` 的 `doc` 字段在四种状态下都会返回
 对应文档（新建的、更新后的、或冲突 / 未变更时磁盘上已有的）。
-显式 `doc_id` 覆盖时，目标 `scope / holder / valid_from / valid_until` 取自**本次请求**（未设置即 `world` / 事实 / 无界有效期）；要保留原视角与有效期，
-确认重试时必须重新传 `.scope(...)` / `.holder(...)` / `.valid_from(...)` / `.valid_until(...)`。若目标时间槽已有同文条目，即使 `confirm=true`
+显式 `doc_id` 或相似文本 `confirm` 覆盖时，正文之外的请求字段都按**本次请求**写回（未设置即默认值，包括 `scope / holder / valid_from / valid_until / importance / pinned / tags / concepts / source / provenance / verified / confidence / vector`）；要保留原元数据，确认重试时必须重新传对应 builder。`evidence` 是例外：**保留已有证据并去重合并本次证据**（需要清空走 `KnowledgeUpdate::evidence(vec![])`），确保改写不破坏 Episode 巩固幂等。若目标时间槽已有同文条目，即使 `confirm=true`
 也返回 `InvalidInput`，不会制造重复。`unchanged` 仍只比较正文并保留已有卡片及其视角。
 
 **其它**
@@ -430,7 +429,7 @@ let at_five = hub.search("东门", &SearchOptions::default().as_of(5))?;
 - `remove_knowledge(doc_id)` 删除知识并同步移除内存索引，不会留下“幽灵命中”；
 - `list_knowledge(Some(category))`、`knowledge_stats()` 查看全局内容；按视角读取用 `list_knowledge_in_view`；
 - 加载时无法解析、`doc_id` 与文件名不匹配或重复的文件不会被当作正常知识；这些路径受写保护，`remember / update / confirm` 不会覆盖它们。`doctor()` 报告损坏；只有显式 `clear_all()` 或人工备份后修复 / 清理才能解除，普通新知识仍可继续写入。
-- 文件名用 `hashed_stem`（ASCII 脱敏 + 8 位哈希）**总是带哈希**，因此 `Foo` 与 `foo` 在大小写不敏感文件系统上也不会互相覆盖。
+- 文件名用 `hashed_stem`（ASCII 脱敏 + 8 位哈希）**总是带哈希**，以兼容 v0.2.0 磁盘布局。8 位哈希仍存在碰撞可能；写入前会核对目标路径是否被另一个 `doc_id` 占用 / 受保护，碰撞返回 `Corrupt` 而不会静默覆盖。`BehaviorStore` 同样拒绝 ID/文件名绑定异常与碰撞；后续若升级哈希长度需提供旧文件兼容迁移。
 
 ### 6. 游戏事件记忆 Episode（游戏线新增）
 
@@ -490,14 +489,14 @@ hub.remember_from_episode(
 - **查看、删除与持久化**：`get_episode`、`list_episodes(Some(scope))`（游戏时间升序）、
   `episode_count`、`episode_stats`。`remove_episode(id)` 先删文件再清索引，返回是否删除了已加载或
   磁盘上存在的精确 ID（因此也能清理取证后的损坏文件）。启动时从 JSON 重建索引；损坏单文件被跳过，
-  `doctor()` 在 `episodes` 层报告。`clear_all` 把 `episodes/` 纳入同一事务；`stats` /
-  `full_cleanup` 报告事件数量。
+  `doctor()` 在 `episodes` 层报告。**文件名与内嵌 ID 不匹配或同 ID 多文件时整组失败关闭**：
+  该 ID 不加载，`record` / `remove` 返回 `Corrupt`，需备份后人工修复；`doctor()` 报具体不匹配 / 重复问题。
+  `clear_all` 把 `episodes/` 纳入同一事务；`stats` / `full_cleanup` 报告事件数量。
 - **巩固为知识**：`remember_from_episode(episode_id, RememberRequest)` 仍完全遵守 `remember` 的
   冲突 / 确认闸门与默认“模型自述未确认”；它只额外把事件作为 `Evidence { kind: "episode" }` 附上。
   若正文已是 `unchanged`，仍会通过元数据更新补上这条证据（可能 `revision + 1`）；多个事件可累积，
   重复巩固同一事件不会重复加证据或反复升版本。
-- **尚未做**：重要度目前只是字段与过滤 / 排序依据，不会自动淘汰或强化 Episode；完整游戏时间线、
-  知识有效期与读档回滚尚未实现。
+- **生命周期 / 回滚边界**：Episode 的重要度/时间/生命周期由显式 API 驱动，不会后台自动强化、自动归档或自动巩固；游戏内有效期与 `as_of`、全量 checkpoint / 恢复 / 分支见 §§3–5，需要宿主显式调用。Episode 的 `recorded_at` 是真实保存时间，游戏时间线由宿主自己的 `game_time` 表达。
 
 ### 7. 本地检索
 
@@ -569,13 +568,13 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 
 ### 10. 上下文窗口
 
-- `add_to_context(text, source)` 把 `[source] text` 作为一条 `ContextEntry` 追加，默认重要度 3；`add_to_context_with_importance(..., 1..=5)` 可指定保留优先级；`text` 为空返回 `Ok(false)`，非法重要度返回 `InvalidInput`；
+- `add_to_context(text, source)` 把 `[source] text` 作为一条 `ContextEntry` 追加，默认重要度 3；`add_to_context_with_importance(..., 1..=5)` 可指定保留优先级；`text` 为空**或因优先级最低在本次淘汰中被立即丢弃**返回 `Ok(false)`（被拒时不留下为它淘汰旧条目的副作用），非法重要度返回 `InvalidInput`；
 - `current_tokens` 是各条目估算之和（条目正文 + 换行）：中文约 1.5 字符 / token，其他约 4 字符 / token；只是估算，不是 tokenizer；
-- 超过 `context_max_tokens` 时按 `context_eviction_ratio`（默认 0.5）选出一批条目淘汰：**先低重要度，再同重要度内最旧**；默认全为 3 时就是原来的最旧优先。始终保证 `current_tokens <= max_tokens`；
+- 超过 `context_max_tokens` 时按 `context_eviction_ratio`（默认 0.5）选出一批条目淘汰：**先低重要度，再同重要度内最旧**；默认全为 3 时就是原来的最旧优先。正常 `add` 后保证 `current_tokens <= max_tokens`；从磁盘 / 快照恢复的旧窗口可能暂时超限，下一次 `add` 会先按当前上限淘汰 / 截断；
 - 单条内容本身超过整个窗口时截断为最长可行前缀 + `…[truncated]`（窗口小到连标记都放不下时直接硬截断）；整条也算上换行符，上界严格成立；
 - 每次变更原子保存到 `context_state.json`，重启后可恢复；旧原型的 `{context_window: "...", context_tokens: N}` 格式会被容忍读取并按行转成条目；
 - `clear_context(None)` 按配置 `snapshot_on_context_clear`（默认 `true`）先创建 `before_context_clear` 快照（含上下文）再清空；`clear_context(Some(false))` 不创建；返回被清掉的 token 数；
-- `restore_snapshot` 恢复的上下文是**原样恢复**（包括快照里保存的空上下文）；若历史快照比当前 `max_tokens` 大，会先完整恢复，下一次 `add_to_context` 时再按新上限淘汰。
+- `restore_snapshot` 恢复的上下文是**原样恢复**（包括快照里保存的空上下文）；若历史快照比当前 `max_tokens` 大，会先完整恢复，下一次 `add_to_context` 时按新上限淘汰到最多保留一条；若单条本身仍超限，会截断该条。新条目若在淘汰中落败则返回 `Ok(false)`。
 
 ### 11. 记忆生命周期：重要度、强化、衰减与软归档（横切能力，游戏线新增）
 
@@ -596,7 +595,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **有类型、有方向、有权重的关系**：`Relation { relation_id, from, to, kind, weight, note, ... }`。`RelationRequest::new(from, to, kind).weight(0.8).note(...)` 经 `relate_concepts` 写入；`kind` 是宿主自定义非空类型（如 `holds / unlocks / located_in / rival_of`），`weight` 为 `(0, 1]` 默认 1。相同 `(from, kind, to)` 的 ID 稳定并更新权重 / 备注，不会重复建边。未知端点返回 `NotFound`，自环 / 空类型 / 非法权重返回 `InvalidInput`；`unrelate(relation_id)` 精确删除。
 - **知识——概念引用**：`KnowledgeDoc.concepts: Vec<String>`（旧卡片缺省为空）；`RememberRequest::new(...).concept("alice")` 或 `.concepts([...])`，`KnowledgeUpdate::new().concepts([...])` 完整替换、`.clear_concepts()` 清空；搜索命中 `SearchHit.concepts` 同样返回。引用不要求概念已存在，未知引用不参与联想。删除概念会级联删除相关**关系**，但不会改写知识卡片上的字符串引用（它们只是变为不可达）。
 - **多跳联想**：`hub.associate(query, &AssociationOptions::new())`。查询文本匹配概念 ID、名称、别名、描述的规范相等 / 包含，或词元全包含；`.seed("concept_id")` 可直接给种子（分数 1.0，未知种子返回 `NotFound`）。遍历从种子出发，对允许 `relation_kinds` 的边**按方向可用于双向关联**（`from` 或 `to` 都能走向另一端），最多 `max_hops`（1..=8，默认 2）；每跳乘 `weight × hop_decay`（默认 0.5）并剪掉低于 `min_score`（默认 0.05）的分支，环不会无限扩展也不重复更新更差路径。
-- **可解释结果**：`AssociationResult { query, seed_concepts, concepts, knowledge }`。`ConceptHit` 带最佳 `score / hops / path`（路径含种子到目标）；`AssociatedKnowledge` 用最高命中概念分数给知识打分，带 `matched_concepts`。知识按分数降序、ID 升序，`top_k` 默认 10。默认只返回 Active、未过期的关联知识；支持 `.as_of(game_time)`、`.include_archived(true)`、`.view(KnowledgeView)` 复用既有作用域 / 持有者视角。概念图本身是全局的，视角只过滤最终知识，不是 ACL。
+- **可解释结果**：`AssociationResult { query, seed_concepts, concepts, knowledge }`。`ConceptHit` 带最佳 `score / hops / path`（路径含种子到目标）；`AssociatedKnowledge` 用最高命中概念分数给知识打分，带 `matched_concepts`。知识按分数降序、ID 升序，`top_k` 默认 10。默认只过滤 Active（与 `search` 一致，未设置 `as_of` 时保留历史 / 未来知识）；只有显式 `.as_of(game_time)` 才检查有效期，另支持 `.include_archived(true)`、`.view(KnowledgeView)` 复用既有作用域 / 持有者视角。概念图本身是全局的，视角只过滤最终知识，不是 ACL。
 - **持久化与一致性**：所有概念 / 关系在 `relations/graph.json`（含 format/version），整个图一次原子替换；写入失败不改内存。它在 `clear_all` 与全量 Memory checkpoint 中（checkpoint 的 `data/` 会带 `relations/graph.json`）；`doctor()` 的 `relations` 层校验格式、概念 ID / 名称及每条关系的端点 / 权重 / 类型。损坏图文件在打开时返回 `Corrupt`，不会当作空图覆盖。`stats / full_cleanup` 报告概念 / 关系数。
 - **CLI 与示例**：`agfm graph concept add <id> <name> [--alias ...] [--description ...]`、`concept remove <id>`、`concepts`、`relations`、`relate <from> <to> <kind> [--weight W] [--note ...]`、`unrelate <relation_id>`、`associate <query> [--max-hops N] [--top-k N] [--hop-decay X] [--min-score X] [--relation-kind K]... [--seed ID]... [--as-of T] [--include-archived] [--scope S]... [--facts] [--holder H]...`。`remember / knowledge update` 新增可重复 `--concept`，update 有 `--clear-concepts`。新增 `examples/game_graph.rs`。
 - **边界**：这是显式写入的轻量图，不做 LLM / 规则自动抽概念或自动建边，不做向量图上检索、关系类型推理（例如不自动从 `holds` 推出“有权使用”）、负权重 / 抑制边或跨工作区同步。联想返回知识而不直接返回 Episode；多跳是图路径发现，不是生成式推理。
@@ -607,7 +606,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **策略**：`ConsolidationPolicy::new(category)` 必须给知识分类；默认 `min_importance=4`、所有 Episode kind、所有游戏时间、`max_items=20`、`include_archived=false`。可 `.min_importance(1..=5)`、`.episode_kind(...)` / `.episode_kinds(...)`、`.game_time_range(from, to)`（闭区间）、`.scope("...")`（固定知识作用域；不设则沿用每条 Episode 自己的 scope）、`.max_items(N>0)`、`.include_archived(true)`。无效策略（空 category / kind / scope、越界重要度、反向区间、max_items=0）返回 `InvalidInput` 且不写任何条目。
 - **筛选与批量进度**：扫描 `episodes.list(None)`（游戏时间 / 记录时间 / ID 升序）。先跳过非 Active（除非 include_archived），再按重要度 / kind / 时间过滤；满足策略但已有**任意知识**以 `kind="episode"` 证据引用该 ID 的计入 `already_linked` 并跳过、不占尝试额度；其余候选最多实际尝试 `max_items` 条，超出计 `deferred_by_limit`。已关联不耗额度，所以一批冲突或多次运行不会饿死后续条目。
 - **结果与证据幂等**：`ConsolidationOutcome` 为 `created / linked_existing / updated / needs_confirmation`。同文 Episode 第二次得到 `unchanged` 时，既有 `remember_from_episode` 会把新 Episode 证据补到同一知识（`linked_existing`），不重复创建；成功关联后持久证据本身就是“已巩固”标记，重启 / 重试无需额外账本即可跳过（`already_linked`）。`max_items` 只限制本次尝试；重复调用直到 `deferred_by_limit=0`。I/O 失败可能已成功一部分，下次重试继续剩余项。
-- **冲突闸门绝不绕过**：相似 / 数值变化冲突只返回 `needs_confirmation`，报告带冲突 `similarity / conflict_reason` 和既有知识 `doc_id`（若可得），**不会**传 `confirm=true`、不会覆盖正文、不会添加 Episode 证据、也不会创建新知识。宿主看过报告后，显式 `remember_from_episode(..., request.confirm(true))` 或手工合并；下一次自动巩固只看到 `already_linked`。重复运行未处理的冲突会再次报告，直到宿主决定。
+- **冲突闸门绝不绕过**：相似 / 数值变化冲突只返回 `needs_confirmation`，报告带冲突 `similarity / conflict_reason` 和既有知识 `doc_id`（若可得），**不会**传 `confirm=true`、不会覆盖正文、不会添加 Episode 证据、也不会创建新知识。宿主看过报告后，显式 `remember_from_episode(..., request.confirm(true))` 或手工合并；确认改写会保留已有证据并与本次证据去重合并，因此旧 Episode 仍为 `already_linked`，新 Episode 也关联成功。重复运行未处理的冲突会再次报告，直到宿主决定。
 - **报告**：`ConsolidationReport { scanned_episodes, skipped_archived, skipped_by_policy, already_linked, deferred_by_limit, created, linked_existing, updated, needs_confirmation, items }`；`items` 仅列本次实际尝试，含 `episode_id / outcome / doc_id / similarity / conflict_reason`（可选字段省略）。`updated` 留给既有 remember 语义，正常自动巩固为 0。
 - **CLI 与示例**：`agfm consolidate <category> [--min-importance N] [--episode-kind KIND]... [--scope S] [--from-game-time T] [--to-game-time T] [--max-items N] [--include-archived]`；`--json` 输出报告，若 `needs_confirmation > 0` 返回退出码 `3`（与 remember 的待确认一致），否则 0。新增 `examples/game_consolidate.rs`。
 - **边界**：显式调用批量巩固，不跑后台线程 / 自动定时；不生成摘要、不自动抽概念或图边、不自动确认冲突、不删除 Episode，也不是跨多条 knowledge 的单一事务。成功关联只以已有证据为准；修改策略 classification / scope 不会让已经关联的 Episode 重新生成第二条知识。
@@ -728,23 +727,25 @@ workspace，不受此限制。`busy=true` 只表示没有扫描，不代表数�
 
 ## 测试与质量门禁
 
-主要面向 **Windows**（`x86_64-pc-windows-msvc`）。已在 Windows + Rust 1.85.1 上验证过以下命令；同一套测试也在 WSL Debian 的 Rust 1.85.1 上跑通过，CI 只跑 `windows-latest`：
+主要面向 **Windows**（`x86_64-pc-windows-msvc`）。CI 在 `windows-latest` 与 `ubuntu-latest` 上以 Rust 1.85.1 运行以下 locked 门禁；也在 WSL Debian 本地验证通过。版本 tag 额外运行 crates.io `publish --dry-run`；macOS 未验证：
 
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings   # CI 中运行
-cargo test
-cargo run --example demo
-cargo run --example game_episode
-cargo run --example game_beliefs
-cargo run --example game_checkpoint
-cargo run --example game_timeline
-cargo run --example game_lifecycle
-cargo run --example game_graph
-cargo run --example game_consolidate
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+cargo run --locked --example demo
+cargo run --locked --example game_episode
+cargo run --locked --example game_beliefs
+cargo run --locked --example game_checkpoint
+cargo run --locked --example game_timeline
+cargo run --locked --example game_lifecycle
+cargo run --locked --example game_graph
+cargo run --locked --example game_consolidate
+cargo package --locked
 ```
 
-测试共 **155** 项：41 个单元测试 + 113 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **166** 项：41 个单元测试 + 124 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -757,6 +758,7 @@ cargo run --example game_consolidate
 - Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
 - 批量 Episode 巩固：重要度 / kind / 时间范围策略、非法策略不写入、原文与作用域 / 重要度 / tags / 来源 / 证据映射、同文复用既有知识并累积证据、已关联跳过 / max_items 分批进度 / 重启幂等、相似冲突只报告 needs_confirmation 不覆写、宿主 confirm 后才更新、Archived opt-in、CLI consolidate 的退出码 3 与 JSON 报告；
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
+- 0.2.1 审计回归：恢复后立即读取概念图 / 关系 / 联想并再写图后重启核对；多 Episode 证据在相似冲突确认后仍合并并收敛；知识 / 行为固定哈希碰撞拒绝覆盖；近似事实移动有效期重叠被拒绝；超大恢复上下文截断、低优先级新条目 `false` 返回且无副作用；空查询 / BM25 的非法选项与错误向量维度；覆盖自身旧向量维度；重复 Episode / 错文件名知识 doctor 报告、只读锁诊断、中断事务报告、概念 ID 模糊种子；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
@@ -778,7 +780,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 6. token 是启发式估算，不是任何模型的真实 tokenizer。
 7. `scope / holder` 与 `KnowledgeView` 是宿主声明的标签 / 候选过滤器，不是身份、权限或安全边界；也没有嵌套信念或不确定度，也不会自动修正信念。Episode 的 `scope` 同理。
 8. 全量内存检查点是完整副本，没有增量 / 去重 / 压缩；分支只有独立检查点链，没有合并、rebase、选择性回滚或跨 workspace 迁移；检查点数据与业务数据一样明文保存。
-9. 知识有效期是宿主显式提供的游戏内整数闭区间，只影响查询候选；不自动让旧文档过期、不做时间调度或时间旅行式写入，默认检索仍能看到历史 / 未来文档。`as_of` 只作用于知识检索 / 列表，不改变 Episode、上下文或 checkpoint 路径。
+9. 知识有效期是宿主显式提供的游戏内整数闭区间，只影响查询候选；不自动让旧文档过期、不做时间调度或时间旅行式写入，默认检索仍能看到历史 / 未来文档。`as_of` 作用于知识 `search` / `knowledge list` / `associate`，不改变 Episode、上下文或 checkpoint 路径。
 10. 生命周期由宿主显式策略 / 游戏时间触发，不跑后台定时任务、不自动删除、不自动摘要；重要度不参与现有 BM25 打分（命中带字段，宿主可再排序）。一次清理逐文档原子写盘，不是跨 Store 的单一事务，I/O 失败时可能已归档一部分（重试幂等）。
 11. 概念图只包含宿主显式写入的概念与关系，不自动抽概念 / 建边，不做关系类型推理、向量图检索、负权重 / 抑制边或跨工作区同步；`associate` 返回概念路径与知识，不直接返回 Episode，也不是生成式推理。概念图全局可见，知识视角只过滤最终知识。
 12. 批量巩固是显式调用、原文复制，不做 LLM 摘要 / 新事实推断 / 自动确认，也不后台定时运行；它不自动抽概念或建边，不删除 Episode，I/O 失败时可能已巩固一部分（重试幂等）。`max_items` 是新尝试额度，未处理的冲突重复出现并可能占额度；成功关联仅以知识证据为准，改策略不会为已关联 Episode 另建知识。
@@ -802,7 +804,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [ ] 基准数据（延迟、召回、体积）与规模压测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](docs/DESIGN.md)；版本变化见 [`CHANGELOG.md`](CHANGELOG.md)；
-本版摘要与升级注意见 [`docs/release-notes-v0.2.0.md`](docs/release-notes-v0.2.0.md)；历史版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
+本版摘要与升级注意见 [`docs/release-notes-v0.2.1.md`](docs/release-notes-v0.2.1.md)；v0.2.0 见 [`docs/release-notes-v0.2.0.md`](docs/release-notes-v0.2.0.md)，更早版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
 
 ---
 

@@ -752,15 +752,14 @@ fn seed_match_score(
         return None;
     }
     let terms = std::iter::once(&concept.name)
+        .chain(std::iter::once(&concept.concept_id))
         .chain(concept.aliases.iter())
         .chain(concept.description.iter());
     let mut best: Option<f64> = None;
     for term in terms {
         let term_canonical = text::canonical_text(term);
         let term_tokens: HashSet<String> = text::tokenize(term).into_iter().collect();
-        let score = if query_canonical == term_canonical
-            || query_canonical == text::canonical_text(&concept.concept_id)
-        {
+        let score = if query_canonical == term_canonical {
             Some(1.0)
         } else if term_canonical.chars().count() >= 2 && query_canonical.contains(&term_canonical) {
             Some(0.9)

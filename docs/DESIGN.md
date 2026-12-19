@@ -93,6 +93,7 @@
 
 文件名使用 `hashed_stem = 脱敏的 ASCII 前缀 + 原始 ID 的 8 位 SHA-256`，**总是带哈希**：
 - 处理了 Windows / macOS 默认大小写不敏感文件系统下 `Foo` / `foo` 互相覆盖的问题；
+- 8 位后缀仍有碰撞可能：知识 / 行为在写前核对目标路径已有归属 / 保护状态，碰撞返回 `Corrupt`，不静默覆盖；文件名长度升级需要兼容迁移，v0.2.1 保持 0.2.0 布局；
 - 也处理了 `a/b`、`a:b` 等 ID 映射到同一文件名的问题；
 - 文件名不用于还原逻辑 ID，`doc_id` 永远以文档内容为准。
 
@@ -122,7 +123,7 @@
 截断回原长度。这是“本地优先、进程崩溃安全”的务实取舍，而不是数据库级保证。
 
 `MemoryHub::clear_all()` 是唯一跨 Store 的多文件事务，利用同盘 `rename` 的原子性实现：
-把 staging / archival / snapshots / knowledge / workflow 的业务数据与 `context_state.json`
+把 staging / archival / snapshots / knowledge / episodes / relations / checkpoints / workflow 的业务数据与 `context_state.json`
 依次移入 workspace 根下的 `.agfm-clear-tx/<tx>/backup`，清单先写 `preparing`，全部移走后再写
 `committed`。提交前任一 rename 或清单写入失败都会把已移走的路径逆序移回；提交后清空内存视图、
 重建空目录并删除备份。进程中途退出时，打开 workspace 会读取清单：`preparing` 全部回滚，
@@ -152,6 +153,8 @@
 
 ### 3.5 知识治理：默认不信任模型自述，冲突先确认
 
+> 本节的旧规则已被后续游戏线扩展：当前视角 / 有效期 / 证据 / 生命周期等权威说明见 §3.10–§3.13；这里保留治理动机，字段与冲突域以下文为准。
+
 原型的知识只是 `text/category/vector`，谁写进去都一样。插件暴露的真实问题是：**模型自述不是事实**，
 而且模型很容易用新说法悄悄覆盖旧事实。Rust 版因此：
 
@@ -159,24 +162,23 @@
   trust 权重 `verified=1.0`，未确认时 `user=0.95 > authored=0.85 > model=0.70`，作为最终得分乘数；
 - 确认动作独立：`confirm_knowledge(doc_id)` 升为 `verified=true, provenance=user, source=user-confirmed`，
   `revision+1` 并写 `changes`。再次确认是幂等的；
-- `remember` 对相同正文返回 `unchanged` 时不改元数据；显式更新走 `update_metadata(doc_id, KnowledgeUpdate)`：
-  可设置分类、来源、provenance、verified、confidence、tags、evidence、外部向量，`None` 保持原值，
-  `clear_confidence / clear_vector / tags([]) / evidence(vec![])` 清空可选值；有变化才 `revision+1`、
-  记 `metadata_updated` 并重建分类 / 标签 / 向量索引，输入校验失败不改盘也不改内存。把条目移入已有规范化
-  同文条目的分类会被拒绝，维持“同分类 canonical 文本唯一”的不变量。CLI 为 `knowledge update`；
-- **冲突闸门**（同分类，token 集合 Jaccard ≥ `conflict_threshold`，默认 0.6）：
+- `remember` 对相同正文返回 `unchanged` 时不改元数据；显式更新走 `Hub::update_knowledge_metadata(doc_id, KnowledgeUpdate)`：
+  可设置分类、scope、holder、有效期、重要度、pinned、状态、来源、provenance、verified、confidence、tags、concepts、evidence、外部向量，`None` 保持原值，
+   `clear_confidence / clear_vector / tags([]) / evidence(vec![])` 清空可选值；有变化才 `revision+1`、
+  记 `metadata_updated` 并重建分类 / 标签 / 向量索引，输入校验失败不改盘也不改内存。移入同视角 / 有效期槽位已有同文会被拒绝；移动视角或有效期后与既有条目有效期重叠且近似，也会按相似闸门拒绝。CLI 为 `knowledge update`；
+- **冲突闸门**（同视角：category 精确 + scope / holder 规范化相同；有效期有交集；token 集合 Jaccard ≥ `conflict_threshold`，默认 0.6）：
   - 显式 `doc_id` 已存在且文本不同 → 未 `confirm` 返回 `needs_confirmation`，不改盘；`confirm` 覆盖，
-    旧正文进 `changes`，`revision+1`；
+    旧正文进 `changes`，`revision+1`；已有 evidence 与本次证据去重合并（显式清空走 KnowledgeUpdate）；
   - 文本规范化（NFKC + 小写 + 压缩空白）后完全相同 → `unchanged`；
   - 相似但不同 → 未 `confirm` 返回 `needs_confirmation`；`confirm` 时若无显式新 `doc_id` 则更新那条相似条目，
     若显式给了新的 `doc_id` 则按调用方意图新建独立条目（避免“换个 ID 就绕过闸门”与“显式 ID 被悄悄改写”两个极端）；
-  - 跨分类相同文本不算冲突；
+  - 不同视角 / 有效期不重叠不算冲突；
 - 被拦下的写入不留任何痕迹（不写待处理队列）；调用方根据返回的 `similarity / conflict_reason / doc` 决定；
 - `needs_confirmation` 是正常返回而非 `Err`：它需要宿主的交互决策，不是技术失败。
 
 完全相同判断位于阈值开关之外：`conflict_threshold = 0` 只关闭“相似但不相同”的拦截，不关闭重复写入的
 幂等去重。`unchanged` 只比较正文，不会应用本次请求里的 `verified / source / tags / evidence` 等元数据
-修改；升级确认状态可用 `confirm_knowledge`，其它元数据用 `update_metadata` / `KnowledgeUpdate`。
+修改；升级确认状态可用 `confirm_knowledge`，其它元数据用 `update_knowledge_metadata` / `KnowledgeUpdate`。
 
 局限：Jaccard 是词面集合相似度，可能把“A 杀了 B”和“B 杀了 A”当成相似（bag-of-words 的经典盲点），
 也可能漏掉完全改写措辞的冲突。它的定位是提示人工确认，不是自动事实核验。`0` 可关闭相似文本拦截
@@ -228,15 +230,15 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ### 3.8 上下文窗口
 
-- 条目结构化：`{timestamp, source, text, tokens}`；`text` 是已经格式化的 `[source] 原文`，所以快照恢复
+- 条目结构化：`{timestamp, source, text, tokens, importance}`（v0.2 新增重要度，旧数据默认 3）；`text` 是已经格式化的 `[source] 原文`，所以快照恢复
   不需要重新拼装；
 - `current_tokens` 严格定义为各条目 `estimate_tokens(entry.text + "\n")` 之和；`add` 的淘汰循环保证
   `current_tokens <= max_tokens`；单条超过整个窗口时先二分找最长可容纳前缀再加 `…[truncated]`；
-- 淘汰按 `keep = max(1, floor(len * (1 - eviction_ratio)))`，一次淘汰最旧若干条，再重算 tokens；
+- 淘汰按 `keep = max(1, floor(len * (1 - eviction_ratio)))`，按 `(importance, 原索引)` 升序选取要删的条目（低重要度先，同重要度最旧先），再重算 tokens；新条目若在本次淘汰中落败，`add` 返回 `Ok(false)` 并恢复到仅规范化旧窗口的状态，不留下为它清除旧条目的副作用；
 - 每个变更都 `write_json_atomic`，写盘失败会把内存状态恢复到调用前（`add / clear / restore_*`）；
   `clear_context` 的快照逻辑在 Hub 层（组件不互相调用）：
   默认先 `create_snapshot("before_context_clear", …, include_context=true)` 再清空；
-- 恢复快照的上下文是原样替换（包括空 → 清空）；它可能超过当前更小的 `max_tokens`，下一次 `add` 时按新上限淘汰。
+- 恢复快照的上下文是原样替换（包括空 → 清空）；它可能超过当前更小的 `max_tokens`，下一次 `add` 会先按新上限淘汰旧窗口；若只剩一条仍超限，则按上限截断它。之后正常添加 / 淘汰并保证最终 `current_tokens <= max_tokens`。
   极小但合法的 `context_eviction_ratio` 被浮点舍入成“一条都不淘汰”时，`evict_once` 会在多条时强制至少淘汰一条。
 - `context_state.json` 兼容原型扁平文本：`{context_window, context_tokens}` → 按非空行转为条目、重算 tokens。
 
@@ -251,7 +253,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `recorded_at` 才是真实保存时钟；两者不混。`importance` 只接受 `1..=5`，默认 3。
 - **只追加与失败边界**：一事件一个 JSON，原子写成功后才更新内存；显式 ID 已存在返回 `InvalidInput`，
   目标路径存在却没被加载返回 `Corrupt`，不覆盖损坏文件。`remove` 先删文件再删内存，并可按精确 ID
-  清理取证后的损坏文件。启动时坏文件跳过，`doctor()` 在 `episodes` 层报告；`clear_all` 纳入
+  清理取证后的损坏文件。启动时坏文件跳过；有效 JSON 但内嵌 ID 与文件名不匹配 / 同 ID 多文件时该 ID 整组失败关闭（不加载，`record/remove` 返回 `Corrupt`），`doctor()` 在 `episodes` 层报告；`clear_all` 纳入
   `episodes/` 的同一事务，提交后清空内存视图。
 - **作用域不是 ACL**：`scope` 是调用方可选的分区标签（默认 `world`），过滤是规范化后的精确相等；
   它允许一个 workspace 分存多个存档 / NPC 视角，但库没有身份认证，不能阻止调用方查询别的 scope。
@@ -263,8 +265,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **巩固为知识**：`remember_from_episode` 复用原知识闸门，只保证附上 `Evidence(kind="episode",
   reference=episode_id, at=recorded_at)`；不把事件自动升级为已确认事实。`unchanged` 时通过元数据
   更新补证据，保留已有证据，重复同一事件幂等。冲突被拦截时不写知识也不留下新证据。
-- **边界**：没有按重要度自动保留 / 衰减 / 巩固调度，没有游戏内有效期、as_of 历史视图；旧 `Snapshot`
-  不含 Episode，但 3.11 的全量 Memory checkpoint 会连同 Episode 一起保存 / 恢复。
+- **边界**：没有后台自动保留 / 衰减 / 巩固调度；Episode 由显式生命周期策略归档 / 强化，知识有效期 / `as_of` 见 3.10，旧 `Snapshot` 不含 Episode，但 3.11 的全量 Memory checkpoint 会连同 Episode 一起保存 / 恢复。
 
 ### 3.10 知识作用域、角色信念与有效期：同一命题可以既是真相又是误信，也会随时代改变
 
@@ -396,7 +397,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   这是 best-score frontier relaxation，不是枚举所有路径 / 最短边数搜索。
 - **知识归并**：对每篇知识，只考虑它引用且已经到达的概念，取最高概念路径分作为文档 score，
   `matched_concepts` 按分数降序 / ID 升序列出所有命中。按 score 降序 / doc_id 升序，截到 `top_k`（默认10）。
-  默认跳过非 Active 与不在 `as_of` 有效期内的知识；`include_archived` / `view(KnowledgeView)` 可调。
+  默认只跳过非 Active；仅显式设置 `as_of` 时再检查有效期（未设置时与 search 一样保留 Active 的历史 / 未来知识）。`include_archived` / `view(KnowledgeView)` 可调。
   概念图全局，view 只过滤最终知识，不是 ACL。结果 `{query, seed_concepts, concepts, knowledge}` 完整可解释。
 - **系统整合**：`GraphStore` 是 MemoryHub 的第十个子系统；`MEMORY_DATA_TARGETS` 加入 `relations`，全量
   checkpoint / restore 天然覆盖概念与关系，`clear_all` 的 rename 事务包含并清空它们，`stats` 报告
@@ -430,7 +431,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   创建。一次调用可能部分成功，某条 I/O 失败后已写的保持完整，重试跳过它们继续剩余项。
 - **冲突闸门**：自动巩固从不设置 `confirm=true`。相似 / 数值冲突只返回 needs_confirmation + similarity /
   conflict_reason + 既有冲突 doc_id（若可得）；不改正文、不附证据、不创建新知识。宿主显式调用
-  `remember_from_episode(..., confirm(true))` 或人工合并后，证据令下次自动运行视为 already_linked。
+  `remember_from_episode(..., confirm(true))` 或人工合并后，确认改写会保留旧证据并去重合并新证据，因此旧 Episode 仍为 already_linked、新 Episode 也完成关联。注意相似 / 显式覆盖的其它请求元数据会按本次请求写回，证据是合并而非替换。
   未处理冲突每次运行都会再次出现并占一次尝试额度（报告可观测）。
 - **报告与 CLI**：报告计 scanned / skipped_archived / skipped_by_policy / already_linked / deferred_by_limit /
   created / linked_existing / updated / needs_confirmation，并只列实际尝试的 items。`updated` 为既有语义预留，
@@ -507,7 +508,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（113）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（124）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -531,6 +532,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `tests/episode_consolidation.rs` 覆盖重要度 / kind / 时间范围策略、非法策略原子拒绝、原摘要 / 作用域 /
   重要度 / tags / source / 证据映射、同文复用并累积证据、max_items 分批进度、重启后幂等、相似冲突只报告
   needs_confirmation、宿主显式 confirm 后才更新、Archived opt-in；CLI 覆盖 consolidate JSON 报告与退出码3。
+  `tests/audit_regressions.rs` 覆盖 0.2.1 审计修复：恢复后图读写 / 重启、证据合并与巩固收敛、固定知识 /
+  行为文件名碰撞拒绝、近似有效期移动冲突门禁、超大上下文 / false 返回、空查询与 BM25 参数校验、向量维度
+  自覆盖、Episode 重复 / 错文件名与 doctor、事务目录诊断、只读锁诊断、概念 ID 模糊种子。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。
@@ -552,4 +556,4 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 6. **生命周期与检查点演进**：知识 / Episode 已有显式强化、衰减与软归档，也有显式批量原文巩固；但还没有
    后台自动过期调度 / 自动确认 / 动态检索加权，巩固和清理也不是跨 Store 单一事务。全量 checkpoint / branch 已落地，但没有增量 / 去重、
    加密、合并或选择性回滚。
-7. **平台**：主要面向 Windows；已在 Windows（MSVC，Rust 1.85.1）与 WSL Linux 上验证 fmt / clippy / 全量测试 / demo，CI 只跑 `windows-latest`；macOS 未验证。
+7. **平台**：Windows MSVC 与 Ubuntu Linux 有 CI 矩阵（Rust 1.85.1，fmt / locked clippy / 全量测试 / rustdoc / 全部示例 / 包验证，tag 追加 publish dry-run），并已在 WSL Debian 本地验证；macOS 未验证。

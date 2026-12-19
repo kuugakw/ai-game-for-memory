@@ -121,18 +121,24 @@ fn rollback_clear_moves(
     let backup_dir = tx_dir.join("backup");
     for (index, original) in entries.iter().enumerate().rev() {
         let backup = backup_dir.join(format!("b{index}"));
-        if !backup.exists() {
-            continue;
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
         }
         let destination = workspace.join(original);
-        if destination.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "回滚目标 {} 已存在，无法自动恢复事务备份",
-                    destination.display()
-                ),
-            ));
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "回滚目标 {} 已存在，无法自动恢复事务备份",
+                        destination.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
@@ -720,6 +726,7 @@ impl MemoryHub {
         self.snapshots = loaded.snapshots;
         self.knowledge = loaded.knowledge;
         self.episodes = loaded.episodes;
+        self.graph = loaded.graph;
         self.decisions = loaded.decisions;
         self.behaviors = loaded.behaviors;
         self.context = loaded.context;
@@ -1245,6 +1252,7 @@ impl MemoryHub {
     }
 
     /// 以指定保留优先级（`1..=5`）追加上下文；淘汰时先移除低重要度，同重要度先移除最旧。
+    /// 新条目若因优先级最低在本次淘汰中立即出局，返回 `Ok(false)` 且不留下副作用。
     pub fn add_to_context_with_importance(
         &mut self,
         text: &str,

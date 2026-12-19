@@ -1,5 +1,34 @@
 # 更新记录
 
+## 0.2.1 — 2026-12-19 · 发布后审计修复：恢复一致性、证据幂等与输入硬化
+
+### 高危修复
+
+- **全量 checkpoint 恢复补上概念图内存替换**：`restore_memory_checkpoint` 成功路径此前漏了 `self.graph = loaded.graph`，恢复后 `list_concepts / associate / stats` 仍用旧内存图，下一次图写入会把旧图写回已恢复的 `relations/graph.json`。现在恢复后立即与磁盘一致；回归覆盖“恢复 → 读图 → 写图 → 重启核对”。
+- **确认覆盖不再丢证据**：`remember` 的显式 ID / 相似文本 `confirm=true` 更新现在保留旧 `evidence` 并与本次证据去重合并；只有 `KnowledgeUpdate::evidence(vec![])` 显式清空。修复了确认一个 Episode 冲突会抹掉其它 Episode 证据、批量巩固永远无法收敛的问题；其它请求元数据仍按确认请求写回，文档已明确。
+- **哈希文件名碰撞拒绝覆盖**：知识 / 行为写入前校验派生路径是否已存在、受保护或属于另一个 ID（含 Windows/macOS 默认大小写不敏感路径）；碰撞返回 `Corrupt` 而不静默覆盖另一篇知识 / 行为。为兼容 v0.2.0 磁盘布局保留 8 位哈希，真正修复的是落盘身份校验；`BehaviorStore` 同时检查内嵌 ID 与文件名绑定、重复 ID 失败关闭。新增固定碰撞对回归。
+
+### 其它修复
+
+- **元数据移动不再绕过相似冲突**：`update_knowledge_metadata` 改变视角 / 有效期时，除同槽同文检查外，还拒绝把近似文本移入与既有条目有效期重叠的视角；完全同文的不同有效期槽仍按既有约定可并存。失败不改内存。
+- **上下文上限与返回值**：恢复 / 重开后遗留的超大单条会在下一次 `add_to_context*` 先按当前上限截断；新条目若因优先级最低在本次淘汰中立即出局，返回 `Ok(false)` 并恢复旧窗口（不留下为它淘汰旧条目的副作用），`add` 完成后严格满足当前 token 上限。`stage_*` 仍会写入 staging，但其上下文条目可能因优先级被淘汰。
+- **搜索参数统一校验**：空查询也先校验 `top_k`、`KnowledgeView`、`query_vector` 非空 / 有限；提供 `query_vector` 时先按 workspace 外部向量空间校验维度（不论模式与是否有外部向量文档），再走 BM25 / hybrid / vector。
+- **外部向量覆盖**：`remember` 的显式 ID 确认覆盖 / 相似确认更新在真正写盘时排除将被覆盖的旧文档，可用新维度替换自己的旧向量；新建或真正混入其它维度仍在写前拒绝。
+- **Episode / 知识 / 行为加载与 doctor 同口径**：有效 JSON 但内嵌 ID 与文件名不匹配或同 ID 多文件时，Episode 该 ID 整组失败关闭（不加载，`record/remove` 拒绝），行为同 ID 失败关闭；知识继续写保护并扩展到大小写不敏感路径与 `.JSON` 扩展名。`doctor` 现在检查 ID / 文件名绑定与重复，并报告 `.agfm-clear-tx / .agfm-restore-tx` 下待恢复或清单损坏的事务目录（只读诊断不自动修复）。
+- **只读诊断与回滚边缘**：共享诊断锁改以只读句柄打开，只读锁文件 / 只读 workspace 不再因探锁失败而跳过扫描；`clear_all` 回滚按 `symlink_metadata` 判断备份 / 目标，悬空符号链接不再被当作“不存在”而被遗留事务清理删除。
+- **概念 ID 种子匹配**：`associate` 的模糊匹配现把 `concept_id` 与 name / aliases / description 一并参与规范相等、包含与词元匹配；此前文档声称支持但实现只匹配 ID 完全相等。
+- **文档 / CI 收口**：修正 README / DESIGN 中与 0.2.0 矛盾的“尚未实现”和旧冲突 / 上下文 / 有效期默认规则；CI 扩为 Windows + Ubuntu 矩阵、全部 `--locked`、两个 rustdoc / 8 个示例 / `cargo package --locked` 门禁，并在版本 tag 上跑 crates.io publish dry-run；`rust-version` 改为实际验证的 `1.85.1`。
+
+### 接口 / 行为说明
+
+- 补丁版未删除公开类型 / 字段；行为变化如上：`add_to_context*` 可在新条目立即被淘汰时返回 `false`；`confirm` 写入合并证据；`update_metadata` 对近似冲突返回 `InvalidInput`；哈希碰撞 / 重复 ID 返回 `Corrupt` 而不是覆盖 / 歧义加载；doctor 新增 `transactions` 层问题。
+- 未改磁盘 schema（仍为 2）或哈希文件名格式；0.2.0 workspace 直接打开，无需迁移。旧版可以继续读取未受这些异常影响的数据，但建议全部升级。
+
+### 验证
+
+- Windows MSVC 与 WSL Debian Rust 1.85.1：`cargo fmt --all --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` **166 项通过（41 单元 + 124 集成 + 1 文档）**；8 个示例与 rustdoc `-D warnings` 通过。
+- Windows 上 `cargo package --locked`、`cargo publish --locked --registry crates-io --dry-run` 通过；GitHub Actions Windows + Ubuntu 在发布提交与 `v0.2.1` 标签上通过。
+
 ## 0.2.0 — 2026-12-19 · 游戏记忆：Episode、信念、时间、生命周期、知识图谱、批量巩固与全量检查点
 
 ### 新增

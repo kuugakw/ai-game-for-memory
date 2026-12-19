@@ -57,6 +57,7 @@ pub struct BehaviorStore {
     behaviors_dir: PathBuf,
     transitions_log: PathBuf,
     behaviors: BTreeMap<String, Behavior>,
+    blocked_ids: HashSet<String>,
 }
 
 impl BehaviorStore {
@@ -69,6 +70,7 @@ impl BehaviorStore {
             behaviors_dir,
             transitions_log: workflow_dir.join("transitions.log"),
             behaviors: BTreeMap::new(),
+            blocked_ids: HashSet::new(),
         };
         store.load()?;
         Ok(store)
@@ -76,6 +78,7 @@ impl BehaviorStore {
 
     fn load(&mut self) -> Result<()> {
         self.behaviors.clear();
+        self.blocked_ids.clear();
         let entries = match fs::read_dir(&self.behaviors_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -83,7 +86,7 @@ impl BehaviorStore {
         };
         for entry in entries {
             let path = entry?.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            if !util::has_json_extension(&path) {
                 continue;
             }
             let bytes = fs::read(&path)?;
@@ -93,8 +96,17 @@ impl BehaviorStore {
             if behavior.behavior_id.is_empty() {
                 continue;
             }
-            self.behaviors
-                .insert(behavior.behavior_id.clone(), behavior);
+            let behavior_id = behavior.behavior_id.clone();
+            if self.file_path(&behavior_id) != path
+                || self.behaviors.contains_key(&behavior_id)
+                || self.blocked_ids.contains(&behavior_id)
+            {
+                // 文件名与内嵌 ID 绑定或重复 ID 时整组失败关闭，不让后读文件覆盖先读版本。
+                self.blocked_ids.insert(behavior_id.clone());
+                self.behaviors.remove(&behavior_id);
+                continue;
+            }
+            self.behaviors.insert(behavior_id, behavior);
         }
         self.recover_pending()?;
         Ok(())
@@ -183,6 +195,24 @@ impl BehaviorStore {
     ) -> Result<Behavior> {
         let behavior_id = updated.behavior_id.clone();
         let path = self.file_path(&behavior_id);
+        if self.blocked_ids.contains(&behavior_id) {
+            return Err(MemoryError::Corrupt(format!(
+                "行为文件 {} 与内嵌 behavior_id / 文件名身份不一致或存在重复，拒绝覆盖；请先备份后手动修复",
+                path.display()
+            )));
+        }
+        if previous.is_none() {
+            let identity = util::path_identity(&path);
+            let occupied_by_other = self.behaviors.keys().any(|id| {
+                id != &behavior_id && util::path_identity(&self.file_path(id)) == identity
+            });
+            if occupied_by_other || fs::symlink_metadata(&path).is_ok() {
+                return Err(MemoryError::Corrupt(format!(
+                    "行为文件 {} 已存在或与其它 behavior_id 哈希碰撞，拒绝覆盖",
+                    path.display()
+                )));
+            }
+        }
 
         if let Some(transition) = transition {
             updated.pending_transition = Some(transition.clone());
@@ -327,7 +357,7 @@ impl BehaviorStore {
                         }
                     };
                     let path = entry.path();
-                    if path.extension().is_some_and(|ext| ext == "json") {
+                    if util::has_json_extension(&path) {
                         match fs::remove_file(&path) {
                             Ok(()) => removed += 1,
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -352,11 +382,13 @@ impl BehaviorStore {
             }
         }
         self.behaviors.clear();
+        self.blocked_ids.clear();
         Ok(removed)
     }
 
     /// 仅在磁盘数据已由外部事务移走后重置内存；不触碰文件。
     pub(crate) fn reset_after_clear(&mut self) {
         self.behaviors.clear();
+        self.blocked_ids.clear();
     }
 }

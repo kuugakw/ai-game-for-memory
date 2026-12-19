@@ -31,7 +31,8 @@ pub(crate) enum DiagnosticLock {
 /// 尝试为只读诊断取得共享锁；不创建锁文件，也不修改文件内容。
 pub(crate) fn try_shared_for_diagnostics(workspace: &Path) -> Result<DiagnosticLock> {
     let path = workspace.join(".agfm.lock");
-    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+    // 共享锁只探测写者，不需要写权限；只读目录 / 只读锁文件也应可诊断。
+    let file = match OpenOptions::new().read(true).open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(DiagnosticLock::NoLockFile);

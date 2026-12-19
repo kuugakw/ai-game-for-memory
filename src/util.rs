@@ -138,6 +138,23 @@ pub fn hashed_stem(id: &str, fallback: &str) -> String {
     }
 }
 
+/// 用于拒绝覆盖的路径身份：Windows / 默认 macOS 文件系统大小写不敏感。
+pub(crate) fn path_identity(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if cfg!(any(windows, target_os = "macos")) {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
+/// `.json` 扩展名比较（Windows 默认大小写不敏感）。
+pub(crate) fn has_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
 /// 读取 JSON 文件；文件不存在时返回 `Ok(None)`。
 pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     if !path.exists() {

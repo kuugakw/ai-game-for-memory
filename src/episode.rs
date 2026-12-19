@@ -375,6 +375,7 @@ pub struct EpisodeStore {
     dir: PathBuf,
     episodes: BTreeMap<String, Episode>,
     index: HashMap<String, EpisodeIndex>,
+    blocked_ids: HashSet<String>,
 }
 
 impl EpisodeStore {
@@ -385,6 +386,7 @@ impl EpisodeStore {
             dir,
             episodes: BTreeMap::new(),
             index: HashMap::new(),
+            blocked_ids: HashSet::new(),
         };
         store.load()?;
         Ok(store)
@@ -403,6 +405,7 @@ impl EpisodeStore {
     fn load(&mut self) -> Result<()> {
         self.episodes.clear();
         self.index.clear();
+        self.blocked_ids.clear();
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -411,7 +414,7 @@ impl EpisodeStore {
         let mut paths: Vec<PathBuf> = Vec::new();
         for entry in entries {
             let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
+            if util::has_json_extension(&path) {
                 paths.push(path);
             }
         }
@@ -425,8 +428,18 @@ impl EpisodeStore {
             if episode.episode_id.trim().is_empty() {
                 continue;
             }
-            let index = build_index(&episode);
             let episode_id = episode.episode_id.clone();
+            if self.episode_path(&episode_id) != path
+                || self.episodes.contains_key(&episode_id)
+                || self.blocked_ids.contains(&episode_id)
+            {
+                // 同 ID 多文件或文件名绑定不一致时整组失败关闭，避免按路径排序静默遮蔽版本。
+                self.blocked_ids.insert(episode_id.clone());
+                self.episodes.remove(&episode_id);
+                self.index.remove(&episode_id);
+                continue;
+            }
+            let index = build_index(&episode);
             self.episodes.insert(episode_id.clone(), episode);
             self.index.insert(episode_id, index);
         }
@@ -469,12 +482,22 @@ impl EpisodeStore {
                         "episode_id `{id}` 已存在；事件只追加，不支持覆盖"
                     )));
                 }
+                if self.blocked_ids.contains(&id) {
+                    return Err(MemoryError::Corrupt(format!(
+                        "episode_id `{id}` 存在文件名不一致或重复的取证文件，拒绝写入；请先备份后手动修复"
+                    )));
+                }
                 id
             }
             None => self.next_episode_id(),
         };
 
         let path = self.episode_path(&episode_id);
+        if self.blocked_ids.contains(&episode_id) {
+            return Err(MemoryError::Corrupt(format!(
+                "episode_id `{episode_id}` 存在文件名不一致或重复的取证文件，拒绝覆盖"
+            )));
+        }
         match fs::metadata(&path) {
             Ok(_) => {
                 return Err(MemoryError::Corrupt(format!(
@@ -622,6 +645,11 @@ impl EpisodeStore {
     /// 也允许按精确 ID 删除加载时被跳过的损坏文件，便于宿主在备份取证后显式清理；
     /// ID 不存在时返回 `false`。
     pub fn remove(&mut self, episode_id: &str) -> Result<bool> {
+        if self.blocked_ids.contains(episode_id) {
+            return Err(MemoryError::Corrupt(format!(
+                "Episode `{episode_id}` 存在文件名不一致或重复的取证文件，不能只删一个规范路径；请备份后手动修复"
+            )));
+        }
         let path = self.episode_path(episode_id);
         let file_existed = match fs::remove_file(&path) {
             Ok(()) => true,
@@ -637,6 +665,7 @@ impl EpisodeStore {
     pub(crate) fn reset_after_clear(&mut self) {
         self.episodes.clear();
         self.index.clear();
+        self.blocked_ids.clear();
     }
 
     /// 事件总数。

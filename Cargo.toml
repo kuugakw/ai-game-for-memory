@@ -1,8 +1,8 @@
 [package]
 name = "ai-game-for-memory"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.85.1"
 description = "Local-first, layered memory engine for offline AI applications and games. Pure Rust, plain JSON/JSONL on disk."
 license = "MIT"
 repository = "https://github.com/kuugakw/ai-game-for-memory"

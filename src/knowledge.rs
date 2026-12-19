@@ -908,7 +908,7 @@ pub struct KnowledgeStore {
     hybrid_vector_weight: f64,
     docs: BTreeMap<String, KnowledgeDoc>,
     index: HashMap<String, DocIndex>,
-    protected_paths: HashSet<PathBuf>,
+    protected_paths: HashSet<String>,
 }
 
 impl KnowledgeStore {
@@ -968,14 +968,14 @@ impl KnowledgeStore {
         };
         let mut paths: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter(|path| util::has_json_extension(path))
             .collect();
         paths.sort();
         for path in paths {
             let bytes = fs::read(&path)?;
             // 单篇损坏不影响其它知识；doctor() 会报告具体的坏文件
             let Ok(doc) = serde_json::from_slice::<KnowledgeDoc>(&bytes) else {
-                self.protected_paths.insert(path);
+                self.protected_paths.insert(util::path_identity(&path));
                 continue;
             };
             if doc.doc_id.is_empty()
@@ -983,7 +983,7 @@ impl KnowledgeStore {
                 || self.docs.contains_key(&doc.doc_id)
             {
                 // 文件名与内嵌 doc_id 不匹配或重复时，不能把它当作可安全覆盖的正常文档。
-                self.protected_paths.insert(path);
+                self.protected_paths.insert(util::path_identity(&path));
                 continue;
             }
             let index = build_index(&doc);
@@ -995,9 +995,16 @@ impl KnowledgeStore {
 
     fn upsert_doc(&mut self, doc: KnowledgeDoc) -> Result<()> {
         let path = self.doc_path(&doc.doc_id);
-        if self.protected_paths.contains(&path) {
+        let identity = util::path_identity(&path);
+        let occupied_by_other = self
+            .docs
+            .keys()
+            .any(|id| id != &doc.doc_id && util::path_identity(&self.doc_path(id)) == identity);
+        let occupied_on_disk =
+            fs::symlink_metadata(&path).is_ok() && !self.docs.contains_key(&doc.doc_id);
+        if self.protected_paths.contains(&identity) || occupied_by_other || occupied_on_disk {
             return Err(MemoryError::Corrupt(format!(
-                "知识文件 {} 无法作为正常文档加载（JSON 损坏、doc_id / 文件名不匹配或重复）；拒绝覆盖，请先体检并备份后手动修复或清理",
+                "知识文件 {} 已被其它文档占用或无法作为正常文档加载（JSON 损坏、doc_id / 文件名不匹配或重复、文件名哈希碰撞）；拒绝覆盖，请先体检并备份后手动修复或清理",
                 path.display()
             )));
         }
@@ -1066,11 +1073,10 @@ impl KnowledgeStore {
     /// NFKC / 大小写 / 额外空白；`holder = None`（事实）与 `Some(..)`（信念）永不混为一条。
     /// 有效期两端均含（`None` 为无界）：不同有效期区间可并存同一正文以表达历史 / 未来事实，
     /// 相似冲突只比较有效期有交集的条目；相同标题的不同有效期不算重复。
+    /// 确认覆盖会按请求写回其它元数据，但已有 `evidence` 会保留并与本次证据去重合并；
+    /// 清空证据请用 `update_metadata(..., KnowledgeUpdate::new().evidence(vec![]))`。
     pub fn remember(&mut self, req: RememberRequest) -> Result<RememberResult> {
         self.validate_request(&req)?;
-        if let Some(vector) = &req.vector {
-            self.validate_vector_dimension(vector)?;
-        }
         let now = util::now_timestamp();
         let text = req.text.trim().to_string();
         let category = req.category.trim().to_string();
@@ -1126,6 +1132,9 @@ impl KnowledgeStore {
                     &now,
                     "overwrite_confirmed",
                 );
+                if let Some(vector) = req.vector.as_deref() {
+                    self.validate_vector_dimension_except(vector, Some(&existing.doc_id))?;
+                }
                 self.upsert_doc(updated.clone())?;
                 return Ok(RememberResult {
                     status: RememberStatus::Updated,
@@ -1201,6 +1210,9 @@ impl KnowledgeStore {
                         &now,
                         "similar_text_confirmed",
                     );
+                    if let Some(vector) = req.vector.as_deref() {
+                        self.validate_vector_dimension_except(vector, Some(&existing.doc_id))?;
+                    }
                     self.upsert_doc(updated.clone())?;
                     return Ok(RememberResult {
                         status: RememberStatus::Updated,
@@ -1213,6 +1225,9 @@ impl KnowledgeStore {
         }
 
         // 3) 新建
+        if let Some(vector) = req.vector.as_deref() {
+            self.validate_vector_dimension(vector)?;
+        }
         let doc_id = match &req.doc_id {
             Some(id) => id.clone(),
             None => self.generate_doc_id(
@@ -1353,7 +1368,8 @@ impl KnowledgeStore {
     ///
     /// 这是 `remember` 返回 `unchanged` 时的显式更新入口。字段语义见 [`KnowledgeUpdate`]。
     /// 没有实际变化时原样返回且不增加 revision；有变化时原子落盘、追加
-    /// `metadata_updated` 审计记录并重建索引。无效输入或磁盘写失败时内存状态不变。
+    /// `metadata_updated` 审计记录并重建索引。移动视角 / 有效期后不能与既有条目同槽同文，
+    /// 也不能与有效期重叠的既有近似文本绕过相似闸门。无效输入或磁盘写失败时内存状态不变。
     pub fn update_metadata(
         &mut self,
         doc_id: &str,
@@ -1466,6 +1482,41 @@ impl KnowledgeStore {
                     other.doc_id,
                     existing.doc_id
                 )));
+            }
+            if self.conflict_threshold > 0.0 {
+                let tokens = text::token_set(&existing.text);
+                if let Some((other_id, similarity)) = self
+                    .docs
+                    .values()
+                    .filter(|other| {
+                        other.doc_id != existing.doc_id
+                            && same_perspective(
+                                other,
+                                &doc.category,
+                                &doc.scope,
+                                doc.holder.as_deref(),
+                            )
+                            && other.overlaps_validity(doc.valid_from, doc.valid_until)
+                            // 同文可借助不同有效期端点表达不同时代的同一命题；
+                            // 已有测试允许仅移动有效期让同文重叠。这里只拦近似改写。
+                            && text::canonical_text(&other.text) != canonical
+                    })
+                    .map(|other| {
+                        (
+                            other.doc_id.as_str(),
+                            text::jaccard(&tokens, &text::token_set(&other.text)),
+                        )
+                    })
+                    .filter(|(_, similarity)| *similarity >= self.conflict_threshold)
+                    .max_by(|left, right| {
+                        left.1.total_cmp(&right.1).then_with(|| right.0.cmp(left.0))
+                    })
+                {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "目标视角 / 有效期与既有知识 {other_id} 相似（Jaccard {similarity:.3} ≥ 阈值 {:.3}）；元数据移动不能绕过相似冲突确认，请先显式合并或删除另一条",
+                        self.conflict_threshold
+                    )));
+                }
             }
         }
         if let Some(source) = update.source {
@@ -1762,9 +1813,6 @@ impl KnowledgeStore {
 
     /// 检索知识。
     pub fn search(&self, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>> {
-        if query.trim().is_empty() {
-            return Ok(Vec::new());
-        }
         let top_k = options.top_k.unwrap_or(self.top_k);
         if top_k == 0 {
             return Err(MemoryError::InvalidInput("top_k 必须大于 0".into()));
@@ -1774,6 +1822,10 @@ impl KnowledgeStore {
         }
         if let Some(vector) = options.query_vector.as_deref() {
             validate_vector(vector, "query_vector")?;
+            self.validate_vector_dimension(vector)?;
+        }
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
         }
         let query_tokens = text::tokenize(query);
         if query_tokens.is_empty() {
@@ -2135,7 +2187,14 @@ fn updated_doc(
     doc.confidence = req.confidence;
     doc.tags = clean_tags(req.tags.clone());
     doc.concepts = clean_tags(req.concepts.clone());
-    doc.evidence = req.evidence.clone();
+    // 确认改写正文不应抹掉历史证据：证据链也是 Episode 巩固的持久幂等标记。
+    // 需要显式清空时走 KnowledgeUpdate::evidence(vec![])。
+    doc.evidence = existing.evidence.clone();
+    for item in &req.evidence {
+        if !doc.evidence.contains(item) {
+            doc.evidence.push(item.clone());
+        }
+    }
     doc.vector = req.vector.clone();
     doc.revision = existing.revision.saturating_add(1);
     doc.updated_at = now.to_string();

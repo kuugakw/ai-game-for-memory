@@ -5,6 +5,7 @@
 //! 有活跃写者时只返回 `busy = true` 的“未扫描”报告，绝不会把写者正在追加的尾行误报为损坏。
 //! 引擎读取时会跳过坏行以保证可用性；这里的诊断则把这些“被跳过的东西”明确列出来。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -117,7 +118,11 @@ fn list_files(
             }
         };
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == extension) {
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        {
             paths.push(path);
         }
     }
@@ -144,6 +149,129 @@ fn check_json_file<T: DeserializeOwned>(
     *checked += 1;
     if let Err(err) = serde_json::from_slice::<T>(&bytes) {
         push_issue(issues, root, layer, path, None, err.to_string());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_bound_json_files<T: DeserializeOwned>(
+    root: &Path,
+    dir: &Path,
+    paths: &[PathBuf],
+    fallback: &str,
+    layer: &str,
+    id_of: impl Fn(&T) -> String,
+    checked: &mut usize,
+    issues: &mut Vec<HealthIssue>,
+) {
+    let mut seen = HashSet::new();
+    for path in paths {
+        *checked += 1;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                push_issue(issues, root, layer, path, None, err.to_string());
+                continue;
+            }
+        };
+        let value = match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) => value,
+            Err(err) => {
+                push_issue(issues, root, layer, path, None, err.to_string());
+                continue;
+            }
+        };
+        let id = id_of(&value);
+        if id.trim().is_empty() {
+            push_issue(
+                issues,
+                root,
+                layer,
+                path,
+                None,
+                format!("{} 内嵌 ID 为空", layer),
+            );
+            continue;
+        }
+        let expected = dir.join(format!("{}.json", crate::util::hashed_stem(&id, fallback)));
+        if *path != expected {
+            push_issue(
+                issues,
+                root,
+                layer,
+                path,
+                None,
+                format!(
+                    "内嵌 ID `{id}` 与文件名不匹配（期望 {}）；存储加载会拒绝它",
+                    expected.strip_prefix(root).unwrap_or(&expected).display()
+                ),
+            );
+        }
+        if !seen.insert(id.clone()) {
+            push_issue(
+                issues,
+                root,
+                layer,
+                path,
+                None,
+                format!("重复的 {layer} ID `{id}`；同 ID 的多个文件会造成歧义"),
+            );
+        }
+    }
+}
+
+fn check_transactions(root: &Path, checked: &mut usize, issues: &mut Vec<HealthIssue>) {
+    for dir_name in [".agfm-clear-tx", ".agfm-restore-tx"] {
+        let tx_root = root.join(dir_name);
+        let entries = match fs::read_dir(&tx_root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                push_issue(
+                    issues,
+                    root,
+                    "transactions",
+                    &tx_root,
+                    None,
+                    format!("无法读取事务目录: {err}"),
+                );
+                continue;
+            }
+        };
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    *checked += 1;
+                    let manifest_path = path.join("manifest.json");
+                    let message = match fs::read(&manifest_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|value| {
+                            value
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        }) {
+                        Some(state) => format!(
+                            "发现尚未恢复 / 清理的事务（state={state}）；请备份并用当前版本重新打开 workspace 完成恢复，doctor 不会修改它"
+                        ),
+                        None => "发现事务目录但 manifest.json 缺失或无法解析；请保留备份并人工检查".to_string(),
+                    };
+                    push_issue(issues, root, "transactions", &path, None, message);
+                }
+                Err(err) => push_issue(
+                    issues,
+                    root,
+                    "transactions",
+                    &tx_root,
+                    None,
+                    format!("无法读取事务目录项: {err}"),
+                ),
+            }
+        }
     }
 }
 
@@ -453,33 +581,42 @@ fn diagnose_workspace_unlocked(workspace: impl AsRef<Path>) -> DoctorReport {
     ) {
         check_json_file::<Snapshot>(root, &path, "snapshots", &mut checked, &mut issues);
     }
-    for path in list_files(
+    let knowledge_dir = root.join("knowledge");
+    let knowledge_paths = list_files(root, &knowledge_dir, "json", "knowledge", &mut issues);
+    check_bound_json_files::<KnowledgeDoc>(
         root,
-        &root.join("knowledge"),
-        "json",
+        &knowledge_dir,
+        &knowledge_paths,
+        "doc",
         "knowledge",
+        |doc| doc.doc_id.clone(),
+        &mut checked,
         &mut issues,
-    ) {
-        check_json_file::<KnowledgeDoc>(root, &path, "knowledge", &mut checked, &mut issues);
-    }
-    for path in list_files(
+    );
+    let episodes_dir = root.join("episodes");
+    let episode_paths = list_files(root, &episodes_dir, "json", "episodes", &mut issues);
+    check_bound_json_files::<Episode>(
         root,
-        &root.join("episodes"),
-        "json",
+        &episodes_dir,
+        &episode_paths,
+        "episode",
         "episodes",
+        |episode| episode.episode_id.clone(),
+        &mut checked,
         &mut issues,
-    ) {
-        check_json_file::<Episode>(root, &path, "episodes", &mut checked, &mut issues);
-    }
-    for path in list_files(
+    );
+    let behaviors_dir = root.join("workflow").join("behaviors");
+    let behavior_paths = list_files(root, &behaviors_dir, "json", "behaviors", &mut issues);
+    check_bound_json_files::<Behavior>(
         root,
-        &root.join("workflow").join("behaviors"),
-        "json",
+        &behaviors_dir,
+        &behavior_paths,
+        "behavior",
         "behaviors",
+        |behavior| behavior.behavior_id.clone(),
+        &mut checked,
         &mut issues,
-    ) {
-        check_json_file::<Behavior>(root, &path, "behaviors", &mut checked, &mut issues);
-    }
+    );
     for path in list_files(
         root,
         &root.join("workflow").join("reviews"),
@@ -507,6 +644,7 @@ fn diagnose_workspace_unlocked(workspace: impl AsRef<Path>) -> DoctorReport {
             );
         }
     }
+    check_transactions(root, &mut checked, &mut issues);
     let (checkpoint_checked, checkpoint_issues) = crate::checkpoint::diagnose(root);
     checked += checkpoint_checked;
     for (path, message) in checkpoint_issues {
