@@ -1,6 +1,6 @@
 # 设计说明（Rust 重写）
 
-> 面向维护者。用户文档见 [README](../README.md)。
+> 面向维护者。用户文档见 [文档索引](README.md)，项目概览见 [主页](../README.md)。
 >
 > 分支约定：`main` 是 Rust 实现，是唯一的开发主线；`prototype` 是冻结的 Python 原型，只作参考、不再更新。
 

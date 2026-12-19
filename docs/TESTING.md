@@ -1,0 +1,45 @@
+# 测试与质量门禁
+
+> [主页](../README.md) · [文档索引](README.md) · [已知限制](LIMITATIONS.md)
+
+主要面向 **Windows**（`x86_64-pc-windows-msvc`）。CI 在 `windows-latest` 与 `ubuntu-latest` 上以 Rust 1.85.1 运行以下 locked 门禁；也在 WSL Debian 本地验证通过。版本 tag 额外运行 crates.io `publish --dry-run`；macOS 未验证：
+
+```bash
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+cargo run --locked --example demo
+cargo run --locked --example game_episode
+cargo run --locked --example game_beliefs
+cargo run --locked --example game_checkpoint
+cargo run --locked --example game_timeline
+cargo run --locked --example game_lifecycle
+cargo run --locked --example game_graph
+cargo run --locked --example game_consolidate
+cargo run --locked --example game_memory
+cargo package --locked
+```
+
+测试共 **186** 项：43 个单元测试 + 142 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 游戏接入层 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+
+- 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
+- 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
+- 快照命名冲突、名称与前缀查找、路径穿越防护、空上下文恢复、上下界淘汰与截断；
+- 快照最新选择使用内嵌时间戳的绝对秒、同秒数值序号与毫秒（保留时区偏移），不依赖 mtime；旧、新损坏候选不会错误阻断或静默回退；
+- 知识新建 / 重复 / 相似冲突 / 显式 ID 覆盖 / 历史记录 / 确认升级 / 元数据更新（设置、清空、无变化、非法输入、索引重建与持久化）/ 删除 / 可信度降权 / 外部向量 / 摘要；世界事实与各 NPC 信念分域、旧卡片缺省、视角联合过滤、移动视角 / 覆盖时的目标域同文唯一性；
+- 知识游戏内有效期：闭区间边界、`as_of` 检索 / 视角列表、旧文档无界缺省、同正文不同时间槽并存、有效期不相交的相似事实不冲突、元数据移动时间槽的冲突回滚；损坏知识文件写保护、`doctor` 报告与显式清空后重建；
+- 生命周期：低重要度上下文先于高重要度被淘汰（同重要度仍最旧优先）、`StageOptions::context_importance` 原子校验；知识与 Episode 的衰减级数 / 有效重要度、pinned 跳过、过期归档、软归档后默认检索隐藏而 include_archived 可见、强化升级 / 刷新锚点 / 重新激活、时间回退拒绝、重启持久化与手动 archive / activate；
+- 知识图谱：概念 upsert / 别名去重 / 关系稳定 ID 更新 / 未知端点与非法权重校验 / 持久化 / 删除概念级联删边、知识概念引用与元数据替换；别名种子、双向多跳路径分数 / 跳数 / 路径解释、max_hops / relation-kind / min_score / top_k、显式种子反向遍历、as_of / view / include_archived 过滤；损坏图 doctor 报告；CLI concept / relate / associate；
+- Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
+- 批量 Episode 巩固：重要度 / kind / 时间范围策略、非法策略不写入、原文与作用域 / 重要度 / tags / 来源 / 证据映射、同文复用既有知识并累积证据、已关联跳过 / max_items 分批进度 / 重启幂等、相似冲突只报告 needs_confirmation 不覆写、宿主 confirm 后才更新、Archived opt-in、CLI consolidate 的退出码 3 与 JSON 报告；
+- 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
+- 0.2.1 审计回归：恢复后立即读取概念图 / 关系 / 联想并再写图后重启核对；多 Episode 证据在相似冲突确认后仍合并并收敛；知识 / 行为固定哈希碰撞拒绝覆盖；近似事实移动有效期重叠被拒绝；超大恢复上下文截断、低优先级新条目 `false` 返回且无副作用；空查询 / BM25 的非法选项与错误向量维度；覆盖自身旧向量维度；重复 Episode / 错文件名知识 doctor 报告、只读锁诊断、中断事务报告、概念 ID 模糊种子；
+- 0.3.0 游戏接入层：角色私有 scope / 额外共享 scope 的授予与收回、actor ID 规范唯一、保留私有 scope 禁止授予、holder 与 scope 一致、未确认陈述 / 客观事实 / 角色信念标签、actor 字段不参与确认、可信宿主确认持久化、关系只读自己发出的态度与同回合 remove→adjust 中性基数、场景 / 亲历全局加权、Planning 承诺优先、prompt 预算省略、显式回合缓冲重启继续、discard 无副作用、同回合 confirm 顺序投影 / 标识碰撞 / 向量维度预检、提交中途崩溃幂等重试、存档同时恢复 Hub + 角色 / 场景 / 关系 / 承诺、自动保护槽可整体读回、同步读档失败清意图、部分读档恢复续完、到期承诺 / 重谈 / 显式巩固、未来 Episode 拒绝；
+- 0.3.1 参数基线：默认上下文上限 / 冲突下限 / hybrid 向量权重锁定并与参考实战基线对照；BM25 `1.2/0.2` 使用在知识检索与 Episode 检索；未生搬依赖缺失算法的 recency / TTL / 字符预算参数，详细表见 [`docs/PARAMETERS.md`](PARAMETERS.md)；
+- 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
+- 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
+- `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
+- 失败注入回归：只读/拒绝写入目录场景下的上下文回滚、清空失败自动快照回滚、`stage` 流水补偿、知识删除与行为日志一致性、pending 迁移在两种中断窗口后的恢复、非活动旧文件的坏行阻断过期清理、截断 UTF-8 尾部恢复、独立 doctor、外部向量维度校验、全角/组合字符摘要与快照排序。
+
+CI 见 [`.github/workflows/tests.yml`](../.github/workflows/tests.yml)。

@@ -1,0 +1,105 @@
+# 配置与数据布局
+
+> [主页](../README.md) · [文档索引](README.md) · [参数默认值对照](PARAMETERS.md) · [使用指南](USAGE.md)
+
+本页列出 `Config` 默认值、数据目录与持久化边界。
+
+## Config
+
+```rust
+let config = Config::new("my_workspace")
+    .with_context_max_tokens(8_000)
+    .with_context_eviction_ratio(0.5)
+    .with_staging_roll_hours(1)
+    .with_rag_top_k(5)
+    .with_review_high_risk_only(true)
+    .with_snapshot_on_context_clear(true)
+    .with_retention_days(7)
+    .with_conflict_threshold(0.55)
+    .with_hybrid_vector_weight(0.1);
+let hub = MemoryHub::with_config(config)?;
+```
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `workspace` | `ai_game_for_memory_data` | 数据目录 |
+| `context_max_tokens` | `60000` | 上下文窗口估算 token 上限，必须 > 0；对齐参考的绝对输入预算 |
+| `context_eviction_ratio` | `0.5` | 超限时一次淘汰多少条的比例，`(0, 1]`；先低重要度，再同重要度最旧 |
+| `staging_roll_hours` | `1` | 流水滚动小时数，`1..=24` |
+| `rag_top_k` | `5` | 检索默认返回条数，必须 > 0 |
+| `review_high_risk_only` | `true` | `true`：只审查高风险；`false`：中风险也审查 |
+| `snapshot_on_context_clear` | `true` | 清空上下文前自动快照 |
+| `retention_days` | `7` | 流水文件保留天数；`full_cleanup` 按文件修改时间清理过期文件（跳过当前活动文件） |
+| `conflict_threshold` | `0.55` | 同视角 / 有效期交集相似文本冲突下限（Jaccard），`0` 关闭相似度拦截（完全同文仍去重） |
+| `hybrid_vector_weight` | `0.1` | hybrid RRF 中向量通道权重，`[0, 1]`；默认只作 tie-breaker |
+
+`MemoryHub::with_config` 会先 `validate()`；非法配置返回 `MemoryError::Config`，不会创建半个 hub 或残留锁。
+
+---
+
+## 数据目录与持久化边界
+
+```text
+my_workspace/
+├── meta.json                    # {"format":"ai-game-for-memory","schema_version":2,...}
+├── .agfm.lock                   # 独占锁文件（内容无意义，不要删）
+├── context_state.json           # 结构化上下文状态
+├── staging/
+│   └── staging_20261217T1900.jsonl
+├── archival/
+│   ├── action_logs.jsonl        # 每行 START_MARKER 或 ARCHIVE_ENTRY
+│   └── ...
+├── snapshots/
+│   └── before_boss_fight_20261217_193000.json
+├── knowledge/
+│   └── k_921036f3a1b2_3f6a1c2d.json
+├── episodes/
+│   └── evt_tavern_promise_<hash>.json
+├── relations/
+│   └── graph.json                 # 概念节点 + 有类型/权重关系（含 format/version）
+├── checkpoints/
+│   ├── registry.json             # 活动分支 / 各分支头 / 下一个序号
+│   └── ckpt_00000001_<16hex>/
+│       ├── manifest.json         # 元数据 + 每个业务文件的 SHA-256
+│       └── data/...              # 完整业务层副本（staging / knowledge / ...）
+└── workflow/
+    ├── behaviors/<stem>_<hash>.json
+    ├── reviews/decision_<16hex>.json
+    └── transitions.log
+```
+
+**保证**
+
+- 所有整文件 JSON 状态（meta / context / 知识 / 事件 / 概念图 / 快照 / 行为 / 决策审查 / 检查点 manifest 与分支注册表）通过临时文件 + `sync_all` + rename 原子替换；检查点数据文件也逐个原子写入临时目录后再整体 rename 为正式检查点；
+- 内存状态在写盘失败时回滚：`ContextWindow` 的 `add / clear / restore_*` 失败不留下幽灵条目；`remove_knowledge` 删除失败时保持内存与磁盘一致；`clear_context` 清空失败时会回滚本次自动快照；行为状态变化先把 pending 迁移意图写入行为 JSON，再追加带同一 `transition_id` 的 `transitions.log` 行，最后清除 pending；普通失败会撤销刚发布的状态，进程中断则由下次打开补齐或清理日志；
+- 同一个 workspace 只能被一个 `MemoryHub` 实例打开（同进程 / 跨进程）：打开时对 `.agfm.lock` 取操作系统级独占锁，拿不到返回 `MemoryError::Locked`；进程崩溃由操作系统自动释放锁；
+- 流水与归档的 JSONL 追加是“写入 + flush”；单行坏数据被读取时跳过，`doctor()` 可查；重新打开会修复被截断的行尾；
+- `full_cleanup()` 先归档；本次归档有 `failed` 条目（包括无法解析的坏行）时跳过过期文件清理；当前正在写的文件永不清理；
+- `restore_memory_checkpoint()` 先校验目标副本，再在 `.agfm-restore-tx/` 中保留当前业务文件与分支注册表备份，安装目标副本并重建全部内存 Store 后才提交。普通失败恢复旧文件 / 旧注册表 / 旧内存；进程中断时下次打开会回滚未提交事务，已提交则只清理备份并保留新状态。
+- `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、relations、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
+
+**格式版本**：当前 `SCHEMA_VERSION = 2`（v0.2.0 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
+
+**不保证**
+
+- 不是数据库事务：一次整理跨多个分类文件，不是全局原子提交（靠 `dedup_id` 幂等重放收敛）；每次 JSONL 追加不调用 `fsync`，掉电可能丢最后若干条已 flush 的记录；
+- 没有多写者并发协调；不要绕过 `MemoryHub` 直接改文件再同时读写。单写者、串行调用是设计前提：上层 Store 的构造器仅 crate 内部可见，外部统一通过 `MemoryHub` 使用，且其写 API 要求 `&mut self`（`&self` 方法只读）；
+- 没有数据加密 / 脱敏 / 访问控制；数据目录里可能是完整玩家对话；
+- `doctor` 检查元数据、类型、可解析性和检查点副本 SHA-256，不做其它跨层逻辑一致性校验，例如不会验证归档 dedup 是否覆盖 staging 全部记录；全量恢复的跨路径原子性由单独恢复事务负责。
+
+**数据体检**
+
+```bash
+agfm -w save_001_memory doctor
+```
+
+`diagnose_workspace(path)` 与 `MemoryHub::doctor()` 只读扫描 meta、context、staging、archival、snapshots、
+knowledge、episodes、relations、workflow 下的 JSON / JSONL 与 transitions 日志，并校验 `checkpoints/` 的注册表、
+manifest 与副本摘要，返回
+`DoctorReport { healthy, busy, checked_files, issues }`；每条 issue 带 `layer / path / line / message`。
+诊断不构造 `MemoryHub`、不创建目录或文件，也不会写文件内容，因此在 `meta.json` 或 `context_state.json` 已损坏时
+仍能给出报告；目录枚举失败也会成为 issue。发现损坏时 CLI 退出码为 2。
+独立 `diagnose_workspace` 会对已存在的 `.agfm.lock` 尝试取得共享锁并在扫描期间持有：若已有活跃写者，
+它返回 `healthy=false, busy=true, checked_files=0` 与一条 `layer="workspace"` 的“请稍后重试”提示，而不是把
+正在写入的尾行误报为损坏；写者关闭后再运行即可扫描。已经持有独占锁的 `MemoryHub::doctor()` 直接扫描自己的
+workspace，不受此限制。`busy=true` 只表示没有扫描，不代表数据损坏。
