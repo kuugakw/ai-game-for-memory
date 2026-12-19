@@ -35,15 +35,18 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             workspace: PathBuf::from("ai_game_for_memory_data"),
-            context_max_tokens: 128_000,
+            // 与 dsh-ai-for-memory 的绝对输入预算保持一致：大模型窗口不等于应无限塞入记忆。
+            context_max_tokens: 60_000,
             context_eviction_ratio: 0.5,
             staging_roll_hours: 1,
             rag_top_k: 5,
             review_high_risk_only: true,
             snapshot_on_context_clear: true,
             retention_days: 7,
-            conflict_threshold: 0.6,
-            hybrid_vector_weight: 0.5,
+            // 与实战插件的同主题冲突下限对齐；完全同文去重不受阈值影响。
+            conflict_threshold: 0.55,
+            // 哈希向量只是词面检索的 tie-breaker，不再与 BM25 等权。
+            hybrid_vector_weight: 0.1,
         }
     }
 }
@@ -163,8 +166,10 @@ mod tests {
     fn defaults_are_valid() {
         let config = Config::default();
         assert!(config.validate().is_ok());
-        assert_eq!(config.context_max_tokens, 128_000);
+        assert_eq!(config.context_max_tokens, 60_000);
         assert_eq!(config.rag_top_k, 5);
+        assert_eq!(config.conflict_threshold, 0.55);
+        assert_eq!(config.hybrid_vector_weight, 0.1);
         assert!(config.snapshot_on_context_clear);
     }
 

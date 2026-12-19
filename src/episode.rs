@@ -29,8 +29,9 @@ pub const MIN_EPISODE_IMPORTANCE: u8 = 1;
 /// 重要度允许的最大值。
 pub const MAX_EPISODE_IMPORTANCE: u8 = 5;
 
+// Episode 与知识共用同一套短记忆 BM25 默认，避免两套检索器参数漂移。
 const BM25_K1: f64 = 1.2;
-const BM25_B: f64 = 0.75;
+const BM25_B: f64 = 0.2;
 const DEFAULT_KIND: &str = "event";
 const DEFAULT_SCOPE: &str = "world";
 const DEFAULT_IMPORTANCE: u8 = 3;

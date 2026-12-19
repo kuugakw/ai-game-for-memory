@@ -166,7 +166,7 @@
   可设置分类、scope、holder、有效期、重要度、pinned、状态、来源、provenance、verified、confidence、tags、concepts、evidence、外部向量，`None` 保持原值，
    `clear_confidence / clear_vector / tags([]) / evidence(vec![])` 清空可选值；有变化才 `revision+1`、
   记 `metadata_updated` 并重建分类 / 标签 / 向量索引，输入校验失败不改盘也不改内存。移入同视角 / 有效期槽位已有同文会被拒绝；移动视角或有效期后与既有条目有效期重叠且近似，也会按相似闸门拒绝。CLI 为 `knowledge update`；
-- **冲突闸门**（同视角：category 精确 + scope / holder 规范化相同；有效期有交集；token 集合 Jaccard ≥ `conflict_threshold`，默认 0.6）：
+- **冲突闸门**（同视角：category 精确 + scope / holder 规范化相同；有效期有交集；token 集合 Jaccard ≥ `conflict_threshold`，默认 0.55，对齐 `dsh-ai-for-memory` 的 `CONFLICT_FLOOR`）：
   - 显式 `doc_id` 已存在且文本不同 → 未 `confirm` 返回 `needs_confirmation`，不改盘；`confirm` 覆盖，
     旧正文进 `changes`，`revision+1`；已有 evidence 与本次证据去重合并（显式清空走 KnowledgeUpdate）；
   - 文本规范化（NFKC + 小写 + 压缩空白）后完全相同 → `unchanged`；
@@ -210,12 +210,12 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **分词**：NFKC + 小写。ASCII / 其他字母文字按 alnum（内部可含 `.`）切词；CJK 片段产出全部单字 +
   相邻 bigram；标点切断片段。单字保证“猫”这类单字查询可命中，bigram 提升词组精度。索引
   正文 + tags + category。
-- **BM25**：`idf = ln(max(1, N/(df+1))) + 1`，`k1=1.5, b=0.75`；N / df 用全语料统计，分类过滤只作用于候选，
+- **BM25**：`idf = ln(max(1, N/(df+1))) + 1`，`k1=1.2, b=0.2`（v0.3.1 按参考实战的短记忆语料基线校准）；N / df 用全语料统计，分类过滤只作用于候选，
   让同一查询在不同过滤下排序稳定。
 - **哈希向量**：128 维，`crc32(token) % 128` 累加 TF，L2 归一化。确定、跨进程稳定，**不是语义 embedding**。
   向量通道只给与查询共享至少一个 token 的哈希文档非零分，避免哈希碰撞把零共享词的文档拉进来。
 - **hybrid**：不再对分数做 min-max 线性混合（对分数量纲 / 离群值敏感），改为 RRF：
-  `score = Σ weight / (10 + rank)`，BM25 权重 1.0，向量权重 `hybrid_vector_weight`（默认 0.5）。
+`score = Σ weight / (10 + rank)`，BM25 权重 1.0，向量权重 `hybrid_vector_weight`（默认 0.1，128 维词袋哈希只作 tie-breaker）。
   只有进入某通道正分排名才拿该通道的贡献；权重为 0 时不建立向量排名，不返回零分向量命中。
 - **trust**：最终得分乘文档 trust 权重；`bm25_rank / vector_rank` 仍报告通道内原始名次。
 - **外部向量**：文档带 `vector` 则标记为 external；只有调用方提供 `query_vector` 时才参与向量通道。
@@ -260,7 +260,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   把结果交给哪个 NPC 由宿主负责。知识卡片也有 `scope / holder` 视角（见 3.10），但同样只是过滤。
 - **检索**：`search_episodes` 先按 scope、全部 participants、location、kind、闭区间 game_time、
   最低重要度过滤候选，再在 `summary + kind + participants + location + tags` 上做 BM25
-  （`k1=1.2, b=0.75`；N / df 用过滤后的候选语料）。非空查询无共同 token 返回空；空查询按游戏时间倒序
+（`k1=1.2, b=0.2`；N / df 用过滤后的候选语料）。非空查询无共同 token 返回空；空查询按游戏时间倒序
   浏览，重要度只是字段，不用来压过“最近发生”。返回 `{episode, score, snippet}`。
 - **巩固为知识**：`remember_from_episode` 复用原知识闸门，只保证附上 `Evidence(kind="episode",
   reference=episode_id, at=recorded_at)`；不把事件自动升级为已确认事实。`unchanged` 时通过元数据

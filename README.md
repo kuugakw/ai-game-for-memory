@@ -3,7 +3,7 @@
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.3.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.3.0)
+[![Release](https://img.shields.io/badge/release-0.3.1-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.3.1)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、纯文件（JSON / JSONL）、零网络依赖、无数据库。
@@ -13,7 +13,7 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-> 最新发布版本 **0.3.0**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.3.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.3.0)）。新增 **`GameMemory` 游戏接入层**：角色可见性、场景 / 意图召回、模型提示上下文、显式回合提交、游戏存档绑定角色 / 关系 / 承诺快照、游戏时间整理。底层 `MemoryHub`、Episode / 信念 / 有效期 / 生命周期 / 图谱 / checkpoint 全部保留，磁盘 schema 仍为 2。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
+> 最新发布版本 **0.3.1**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.3.1) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.3.1)）。0.3.0 新增 **`GameMemory` 游戏接入层**（角色可见性、场景 / 意图召回、模型上下文、回合 / 存档绑定）；0.3.1 参考实战项目 `dsh-ai-for-memory` 校准 BM25 / RRF / 冲突阈值 / 上下文预算默认值，见 [`docs/PARAMETERS.md`](docs/PARAMETERS.md)。底层 `MemoryHub`、Episode / 信念 / 有效期 / 生命周期 / 图谱 / checkpoint 全部保留，磁盘 schema 仍为 2。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 
 ### 游戏接入层 `GameMemory`（0.3.0）
 
@@ -99,10 +99,10 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 ```toml
 # Cargo.toml
 [dependencies]
-ai-game-for-memory = "0.3.0"
+ai-game-for-memory = "0.3.1"
 
 # 或直接依赖 GitHub tag / 本地仓库：
-# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.3.0" }
+# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.3.1" }
 # ai-game-for-memory = { path = "../ai-game-for-memory" }
 ```
 
@@ -197,8 +197,8 @@ cargo run --example demo
 ### 作为命令行工具使用
 
 ```bash
-# 从 crates.io 安装 v0.3.0（仓库根目录也可用 cargo install --path .）
-cargo install ai-game-for-memory --version 0.3.0 --locked
+# 从 crates.io 安装 v0.3.1（仓库根目录也可用 cargo install --path .）
+cargo install ai-game-for-memory --version 0.3.1 --locked
 
 agfm -w save_001_memory stage action "进入酒馆" --source game_loop
 agfm -w save_001_memory archive
@@ -417,7 +417,7 @@ let at_five = hub.search("东门", &SearchOptions::default().as_of(5))?;
   把条目移入已有规范化同文条目的**目标时间槽**（分类 / 作用域 / 持有者 / 有效期端点一起判断）也会被拒绝；
 - 正文、`doc_id`、`created_at` 不变；改正文仍走 `remember` 的冲突确认 / 覆盖路径。
 
-**冲突与更新闸门**（默认 `conflict_threshold = 0.6`，按同一视角且有效期有交集的 token 集合 Jaccard 相似度）
+**冲突与更新闸门**（默认 `conflict_threshold = 0.55`，按同一视角且有效期有交集的 token 集合 Jaccard 相似度）
 
 | 情况 | 未 `confirm` | `confirm = true` |
 |---|---|---|
@@ -494,7 +494,7 @@ hub.remember_from_episode(
   `game_time_range(from, to)`（闭区间）和 `min_importance`。作用域、参与者、地点、类型按
   NFKC + 小写 + 压缩空白比较；地点 / 类型 / 作用域是“存在且相等”才通过。
 - **BM25 与排序**：在 `summary + kind + participants + location + tags` 上做本地词面检索，
-  `k1=1.2, b=0.75`，没有共同 token 返回空；同分按重要度、游戏时间、保存时间、ID。
+  `k1=1.2, b=0.2`，没有共同 token 返回空；同分按重要度、游戏时间、保存时间、ID。
   空查询是浏览：返回过滤后的全部候选，按游戏时间倒序（不按重要度压过时间）。纯标点查询返回空。
   返回 `EpisodeHit { episode, score, snippet }`，`score` 不可跨查询比较。
 - **作用域边界**：`scope` 是分区标签，**不是权限系统**。它让同一 workspace 能区分存档或角色视角，
@@ -516,9 +516,9 @@ hub.remember_from_episode(
 
 | 模式 | 行为 |
 |---|---|
-| `bm25` | 仅词面 BM25（`k1=1.5, b=0.75`） |
+| `bm25` | 仅词面 BM25（`k1=1.2, b=0.2`，按 `dsh-ai-for-memory` 的短记忆基线校准） |
 | `vector` | 仅余弦相似度（本地 128 维哈希向量，或外部向量） |
-| `hybrid`（默认） | BM25 排名与向量排名做 **RRF**：`Σ weight / (10 + rank)`，BM25 权重 1.0，向量权重 `hybrid_vector_weight`（默认 0.5） |
+| `hybrid`（默认） | BM25 排名与向量排名做 **RRF**：`Σ weight / (10 + rank)`，BM25 权重 1.0，向量权重 `hybrid_vector_weight`（默认 0.1，哈希向量只作 tie-breaker） |
 
 - **分词**：先 NFKC 归一化并转小写；拉丁字母 / 数字按连续词（允许内部 `.`，如 `127.0.0.1`）切分；
   CJK 连续片段产出**单字 + 相邻双字 bigram**，兼顾单字查询和词组精度；标点切断片段；
@@ -638,23 +638,23 @@ let config = Config::new("my_workspace")
     .with_review_high_risk_only(true)
     .with_snapshot_on_context_clear(true)
     .with_retention_days(7)
-    .with_conflict_threshold(0.6)
-    .with_hybrid_vector_weight(0.5);
+.with_conflict_threshold(0.55)
+.with_hybrid_vector_weight(0.1);
 let hub = MemoryHub::with_config(config)?;
 ```
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `workspace` | `ai_game_for_memory_data` | 数据目录 |
-| `context_max_tokens` | `128000` | 上下文窗口估算 token 上限，必须 > 0 |
+| `context_max_tokens` | `60000` | 上下文窗口估算 token 上限，必须 > 0；对齐参考的绝对输入预算 |
 | `context_eviction_ratio` | `0.5` | 超限时一次淘汰多少条的比例，`(0, 1]`；先低重要度，再同重要度最旧 |
 | `staging_roll_hours` | `1` | 流水滚动小时数，`1..=24` |
 | `rag_top_k` | `5` | 检索默认返回条数，必须 > 0 |
 | `review_high_risk_only` | `true` | `true`：只审查高风险；`false`：中风险也审查 |
 | `snapshot_on_context_clear` | `true` | 清空上下文前自动快照 |
 | `retention_days` | `7` | 流水文件保留天数；`full_cleanup` 按文件修改时间清理过期文件（跳过当前活动文件） |
-| `conflict_threshold` | `0.6` | 同分类相似文本冲突阈值（Jaccard），`0` 关闭相似度拦截（完全同文仍去重） |
-| `hybrid_vector_weight` | `0.5` | hybrid RRF 中向量通道权重，`[0, 1]` |
+| `conflict_threshold` | `0.55` | 同视角 / 有效期交集相似文本冲突下限（Jaccard），`0` 关闭相似度拦截（完全同文仍去重） |
+| `hybrid_vector_weight` | `0.1` | hybrid RRF 中向量通道权重，`[0, 1]`；默认只作 tie-breaker |
 
 `MemoryHub::with_config` 会先 `validate()`；非法配置返回 `MemoryError::Config`，不会创建半个 hub 或残留锁。
 
@@ -775,6 +775,7 @@ cargo package --locked
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
 - 0.2.1 审计回归：恢复后立即读取概念图 / 关系 / 联想并再写图后重启核对；多 Episode 证据在相似冲突确认后仍合并并收敛；知识 / 行为固定哈希碰撞拒绝覆盖；近似事实移动有效期重叠被拒绝；超大恢复上下文截断、低优先级新条目 `false` 返回且无副作用；空查询 / BM25 的非法选项与错误向量维度；覆盖自身旧向量维度；重复 Episode / 错文件名知识 doctor 报告、只读锁诊断、中断事务报告、概念 ID 模糊种子；
 - 0.3.0 游戏接入层：角色私有 scope / 额外共享 scope 的授予与收回、actor ID 规范唯一、保留私有 scope 禁止授予、holder 与 scope 一致、未确认陈述 / 客观事实 / 角色信念标签、actor 字段不参与确认、可信宿主确认持久化、关系只读自己发出的态度与同回合 remove→adjust 中性基数、场景 / 亲历全局加权、Planning 承诺优先、prompt 预算省略、显式回合缓冲重启继续、discard 无副作用、同回合 confirm 顺序投影 / 标识碰撞 / 向量维度预检、提交中途崩溃幂等重试、存档同时恢复 Hub + 角色 / 场景 / 关系 / 承诺、自动保护槽可整体读回、同步读档失败清意图、部分读档恢复续完、到期承诺 / 重谈 / 显式巩固、未来 Episode 拒绝；
+- 0.3.1 参数基线：默认上下文上限 / 冲突下限 / hybrid 向量权重锁定并与参考实战基线对照；BM25 `1.2/0.2` 使用在知识检索与 Episode 检索；未生搬依赖缺失算法的 recency / TTL / 字符预算参数，详细表见 [`docs/PARAMETERS.md`](docs/PARAMETERS.md)；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
@@ -820,7 +821,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [ ] 基准数据（延迟、召回、体积）与规模压测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](docs/DESIGN.md)；版本变化见 [`CHANGELOG.md`](CHANGELOG.md)；
-本版摘要与升级注意见 [`docs/release-notes-v0.3.0.md`](docs/release-notes-v0.3.0.md)；v0.2.1 见 [`docs/release-notes-v0.2.1.md`](docs/release-notes-v0.2.1.md)，更早版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
+本版摘要与升级注意见 [`docs/release-notes-v0.3.1.md`](docs/release-notes-v0.3.1.md)；v0.3.0 见 [`docs/release-notes-v0.3.0.md`](docs/release-notes-v0.3.0.md)，更早版本见 [`docs/release-notes-v0.1.2.md`](docs/release-notes-v0.1.2.md)。
 
 ---
 

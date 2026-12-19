@@ -24,8 +24,9 @@ use crate::text;
 use crate::util;
 
 const RRF_K: f64 = 10.0;
-const BM25_K1: f64 = 1.5;
-const BM25_B: f64 = 0.75;
+// 与 dsh-ai-for-memory 的短记忆 / 归档片段实测默认值对齐：低 b 避免长记忆仅因长度被惩罚。
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.2;
 /// 检索结果摘要片段的字符上限。
 pub const SNIPPET_MAX_CHARS: usize = 160;
 /// 未显式指定作用域时使用的通用作用域名。

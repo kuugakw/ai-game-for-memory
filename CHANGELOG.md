@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.3.1 — 2026-12-19 · 按 `dsh-ai-for-memory` 实战基线校准检索 / 上下文默认参数
+
+- **BM25**：知识与 Episode 的 `k1/b` 从 `1.5/0.75`、`1.2/0.75` 对齐为同一短记忆基线 **`1.2/0.2`**。参考插件明确说明记忆文档短且分块，低 `b` 避免长归档片段仅因长度被重罚；仍保留本库的语料级 IDF 与 scope / validity 候选过滤。
+- **Hybrid RRF**：`hybrid_vector_weight` 默认从 `0.5` 降到 **`0.1`**。参考把 128 维词袋哈希向量当 BM25 的 tie-breaker；BM25 权重 1.0、RRF k=10 原本已一致，本次只收向量通道权重。
+- **上下文硬上限**：`context_max_tokens` 默认从 `128000` 降到 **`60000`**，与参考的绝对输入预算一致；模型窗口大不代表应无限塞入记忆。`context_eviction_ratio=0.5` 保留，但它与参考按使用率触发清空的算法不是同一参数。
+- **冲突提示下限**：`conflict_threshold` 默认从 `0.6` 降到 **`0.55`**，对齐参考 `CONFLICT_FLOOR`。Rust 仍只自动去重显式同槽同文，其余近似改写一律进入人工确认；没有照搬参考的 0.85 自动合并 / 数值极性检测。
+- **没有生搬的参考参数**：追问 recency 通道 0.35 / 72h / gapFill2、自动按回合整理与快照、知识 TTL / sweep grace / max、字符裁剪与恢复预算、快照 / 导出 / 预取上限、自动注入 `triggerMaxHits=3 / budgetChars=480`。这些在本库缺少同语义算法或按不同单位工作，直接赋值会制造“看起来可调、其实无效”的参数。完整对照、依据与后续差距见 [`docs/PARAMETERS.md`](docs/PARAMETERS.md)。
+- **兼容性**：`Config` 字段 / 方法未增删，`SCHEMA_VERSION=2` 与磁盘格式不变；只改默认值。已有 workspace 的配置不会被重写，新开的 `Config::new(...)` 采用新默认；需要旧行为可显式 `.with_context_max_tokens(128_000)` / `.with_conflict_threshold(0.6)` / `.with_hybrid_vector_weight(0.5)`，BM25 常量在 v0.3.1 尚不可配置。
+- **验证**：WSL Debian 与 Windows MSVC Rust 1.85.1：fmt、locked clippy、**186 项测试**、9 个示例、rustdoc `-D warnings`、package / publish dry-run 通过；CI Windows + Ubuntu 的提交与 `v0.3.1` 标签矩阵通过。
+
 ## 0.3.0 — 2026-12-19 · 游戏接入层：角色可见性、回合 / 存档绑定、角色召回与上下文
 
 ### 新增 `GameMemory`
