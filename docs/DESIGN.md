@@ -52,6 +52,8 @@
 `MemoryHub` 打开 workspace 时按固定顺序做：校验配置 → 创建目录 → 取独占文件锁 → 检查 / 写入
 `meta.json`（`schema_version`）→ 初始化九个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
 （快照包含上下文、清上下文前打快照、归档消耗 staging 等）。
+生命周期不是第十个目录：共享策略 / 状态类型在 `lifecycle.rs`，上下文优先级由 ContextWindow 使用，
+知识 / Episode 字段在各自 JSON 中，`MemoryHub` 编排显式清理；它天然随全量 checkpoint 一起保存 / 恢复。
 
 源码模块：
 
@@ -64,6 +66,7 @@
 | `src/checkpoint.rs` | 全量记忆检查点、完整性 manifest、时间线分支、恢复事务与崩溃恢复 |
 | `src/knowledge.rs` | 知识卡片、治理闸门、内存索引、BM25 / 向量 / RRF 检索 |
 | `src/episode.rs` | 游戏事件记忆：作用域 / 游戏时间过滤、BM25 检索、持久化与损坏保护 |
+| `src/lifecycle.rs` | 重要度 / 强化 / 衰减 / 软归档的共享策略、状态与报告类型 |
 | `src/decision.rs` | 决策请求 / 审查记录 / 结构闸门 / 审计统计 |
 | `src/behavior.rs` | 行为三态与切换日志 |
 | `src/context.rs` | 上下文窗口、截断、淘汰、持久化、旧格式读取 |
@@ -328,12 +331,47 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **边界**：单 workspace 内使用，不是迁移包或备份压缩格式；副本与源数据同样明文，包含完整副本空间成本；
   恢复会替换活动状态，没有选择性层回滚、跨分支合并或真实并发写入。
 
-### 3.12 错误与体检
+### 3.12 记忆生命周期：显式强化、可解释衰减与不破坏性归档
+
+- **上下文先保重要内容**：`ContextEntry.importance: u8` 默认 3；`ContextWindow::add` 保持旧默认，
+  `add_with_importance` / `Hub::add_to_context_with_importance` / `StageOptions::context_importance`
+  显式设置 `1..=5`。超限仍按 `eviction_ratio` 决定淘汰多少条，但选择顺序改为
+  `(importance, 原始索引)` 升序；同重要度先最旧，全默认时与原 FIFO 完全等价。保留条目的相对顺序不变，
+  token 重算与原上界不变，旧 state / 快照缺字段按 3 载入并 clamp 到合法范围。非法重要度在 staging / context
+  写前拒绝。它只是淘汰优先级，不拆分、压缩或摘要条目。
+- **知识与 Episode 的持久字段**：`importance`（1..=5，默认 3）、`pinned`、`status: active|archived`、
+  `reinforcement_count`、`last_reinforced_at: Option<i64>`（游戏内时间）。旧 JSON 缺字段默认合法值。
+  `pinned` 只阻止自动软归档，显式 `remove` / `clear_all` 仍按原语义执行。`importance` 不改变已有 BM25
+  IDF / 向量 / trust 打分；`SearchHit` 带回字段供宿主再排序；Episode 的旧 `min_importance` 仍过滤原始重要度。
+- **强化是显式写入**：`reinforce_knowledge` / `reinforce_episode` 重要度 +1（封顶 5）、强化次数饱和 +1、
+  锚点设为本次 `game_time`、状态恢复 Active；知识 `revision+1` 并追加 `reinforced` change。强化时间早于
+  当前锚点原子拒绝。读取 / 搜索不暗中强化，是否算“再次接触”必须由宿主决定，避免检索改变记忆。
+- **衰减只是计算**：锚点对知识是 `last_reinforced_at.or(valid_from)`，对 Episode 是
+  `last_reinforced_at.unwrap_or(event.game_time)`。`steps = max(0, floor((game_time - anchor)/stale_after))`；
+  有效重要度 = `max(1, importance - steps)`（用 i128 做差防溢出）。无锚点知识不自动衰减；重要度原字段
+  从不因时间自动减少，报告只说明本次的 `effective_importance / decay_steps`。成功覆盖 / 确认 remember
+  更新文本时采用请求的生命周期元数据并把锚点重置；显式 `reinforce` 才递增强化次数。
+- **策略与清理**：`LifecyclePolicy { stale_after > 0, archive_at_or_below: 0..=5, archive_expired }`；
+  `archive_at_or_below=0` 关闭衰减归档。`apply_memory_lifecycle(game_time, policy)` 先验证策略，再对所有
+  Active / 非 pinned 条目计算：知识 `valid_until < game_time` 且允许则 `expired`（优先于衰减，即便重要度 5）；
+  否则 `steps>0 && threshold>0 && effective<=threshold` 则 `decayed`。Episode 只可能是 `decayed`。
+  pinned 跳过并计入报告；已 Archived 不重复报告。库不按真实时间 / 后台线程自动触发。
+- **软归档状态机**：自动 / `KnowledgeUpdate::archive()` 只把状态设为 Archived；知识 `revision+1` 并追加
+  `lifecycle_expired` / `lifecycle_decayed` 或 `metadata_updated`；Episode 只写状态。文件、正文、证据与
+  有效期都保留，`get_* / list_*` 与 checkpoint 仍包含。默认知识检索、Episode 检索、视角 as-of 列表跳过
+  Archived；`include_archived(true)` 可查；`KnowledgeUpdate::activate()` / `reinforce_*` 可恢复 Active。
+  过期知识在未清理前如果带 `as_of` 仍按有效期排除，但不带 `as_of` 默认检索仍可能看见 Active 过期条目——
+  这是显式清理与时间过滤正交的结果。
+- **边界**：`apply_memory_lifecycle` 是多次单文件原子写入，不是跨知识 / Episode 的单一事务；中途 I/O 失败
+  可能已归档一部分，重试幂等。没有自动摘要 / 自动巩固、自动重要度推断、动态 BM25 重要度权重、后台调度、
+  硬删除或 TTL 秒表。上下文有保留优先级但没有“reinforce 单条上下文”的独立 API。
+
+### 3.13 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（未发布增量：新增 episodes、知识视角与 checkpoints）；版本 1 仍可打开，所有 Store
+  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（未发布增量：新增 episodes、知识视角、生命周期字段与 checkpoints）；版本 1 仍可打开，所有 Store
   成功加载后把标记原子升级为 2，此后不支持版本 2 的旧二进制会拒绝打开，避免它忽略事件层或用旧的
   `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
@@ -369,6 +407,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 13. 知识有效期两端均含，反向端点必须原子拒绝；未设置 `as_of` 不删除 / 过滤历史，设置后只筛候选。
     无法正常加载或文件名与 `doc_id` 不匹配的知识文件受写保护，任何 remember / update / confirm
     都不能静默覆盖，只有显式清空或人工修复后重开才能解除。
+14. 上下文超限先淘汰更低重要度，再淘汰同重要度中更旧者；合法重要度只能是 1..=5。生命周期清理
+    只软归档 Active 且非 pinned 的条目，不删除文件、不改写衰减后的重要度；pinned 跳过，强化时间不能
+    早于锚点，强化解除归档并刷新锚点；无效策略不得改动任何状态。
 
 ## 5. 借鉴自 DSH 插件 vs 刻意不搬
 
@@ -379,7 +420,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 | 决策审查 | 长度比例 → 结构化 reversible / recoverable_via | 直接采用结构闸门；未加“用户明确授权”等绕过口子 |
 | RRF 融合 | BM25 + 向量 + 时间序通道 | 只保留 BM25 + 向量两通道；时间序 / 追问补词等对话特性不做 |
 | 长文档切块、渐进披露、缓存 | 为万级知识库优化 | v0.1 全量内存索引 + 摘要片段；无 LRU / chunk 评分 |
-| 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 未做：对游戏记忆生命周期需要更简单的策略，先把 trust 与治理做对 |
+| 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 部分实现：`importance`、`pinned`、显式强化、按游戏时间计算的衰减、知识过期与不破坏性软归档；不按真实时间 TTL 自动调度，不自动推断重要度，不自动摘要 / 巩固，也不把重要度混入 BM25 打分 |
 | 知识关系图 | 概念 + 8 种关系 + 多跳 | 未做，列为后续 |
 | 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权与嵌套信念未做 |
 | 面板 / MCP / HTTP / SQLite / 本地模型 / 同步 / 修复 | DSH 平台能力 | 全部不做 |
@@ -391,7 +432,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（100）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（105）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -404,6 +445,10 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `tests/knowledge_temporal.rs` 覆盖闭区间边界、`as_of` 与视角历史列表、旧文档无界缺省、同正文不同
   时间槽并存、非重叠相似事实、元数据移动 / 显式覆盖的槽位冲突与反向区间原子拒绝；
   `tests/knowledge_resilience.rs` 覆盖损坏知识不被同 ID 覆写、其它知识仍可写、`clear_all` 后重建。
+  `tests/memory_lifecycle.rs` 覆盖低重要度上下文先淘汰 / 高重要度保留 / 同重要度仍最旧优先、
+  StageOptions 重要度原子校验、知识 / Episode 衰减周期与有效重要度、pinned 跳过、过期归档、
+  默认检索隐藏 Archived / include_archived 可见、强化升级 / 锚点重置 / 解除归档 / 时间回退拒绝、
+  重启持久化与手动 archive / activate；CLI 测试覆盖 lifecycle、reinforce 与生命周期 flags。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。
@@ -417,10 +462,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    但都是调用方负责的过滤。真正的调用者身份 / ACL、作用域所有权、跨存档合并策略、嵌套信念与
    不确定度 / 自动时间演化尚未实现；当前不把标签当安全边界。
 2. **关系图**：面向游戏的轻量概念 / 关系，是否需要以及最小 API；不能照搬插件的 400 行关系发现。
-3. **生命周期**：模型写入的低价值知识永久保留？需要 TTL / 重要度 / 归档（参考插件但简化）。
+3. **自动生命周期**：如何自动推断重要度、后台调度、自动摘要 / 巩固？当前提供显式 primitives 与策略，
+   不替宿主决定哪些记忆值得保留。
 4. **更强的冲突判定**：按槽位 / 属性检测（“HP 上限 = 100 → 200”）而不仅靠 Jaccard；需要领域结构。
 5. **性能**：索引全量内存、全量扫描查 df；到万级 / 十万级文档时的倒排 / 缓存策略；
-6. **生命周期与检查点演进**：知识已有显式游戏时间有效期 / `as_of`，但还没有重要度驱动的强化 / 衰减 /
-   自动巩固、自动过期调度，Episode 也仍只提供字段、过滤和人工调用巩固。全量 checkpoint / branch
-   已落地，但没有增量 / 去重、加密、合并或选择性回滚。
+6. **生命周期与检查点演进**：知识 / Episode 已有显式强化、衰减与软归档，但还没有自动巩固、自动过期调度、
+   动态检索加权，清理也不是跨 Store 单一事务。全量 checkpoint / branch 已落地，但没有增量 / 去重、
+   加密、合并或选择性回滚。
 7. **平台**：主要面向 Windows；已在 Windows（MSVC，Rust 1.85.1）与 WSL Linux 上验证 fmt / clippy / 全量测试 / demo，CI 只跑 `windows-latest`；macOS 未验证。

@@ -15,7 +15,7 @@
 
 > 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 >
-> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
+> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、重要度生命周期与软归档、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
 
 ---
 
@@ -54,7 +54,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 142 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 147 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -394,7 +394,7 @@ let at_five = hub.search("东门", &SearchOptions::default().as_of(5))?;
 
 正文没变但元数据要改时，用独立入口 `hub.update_knowledge_metadata(doc_id, KnowledgeUpdate::new()...)`：
 
-- 可更新 `category / scope / holder / valid_from / valid_until / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；
+- 可更新 `category / scope / holder / valid_from / valid_until / importance / pinned / status / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；`.archive()` / `.activate()` 手动软归档 / 重新激活，`.importance(1..=5)` / `.pinned(bool)` 直接调整生命周期字段；
 - `clear_holder()` 把角色信念变为客观事实；`clear_confidence()`、`tags([])`、`evidence(vec![])`、`clear_vector()` 用于显式清空其它可选值；
 - `clear_valid_from()` / `clear_valid_until()` 清除单个时间端点；设置后仍要求开始不晚于结束；共享同一同文时间槽的移动也会拒绝；
 - 没有实际变化时原样返回且不增加 `revision`；有变化时原子写回、`revision + 1`、追加一条
@@ -513,7 +513,7 @@ hub.remember_from_episode(
 - **BM25**：IDF 使用整个语料（分类过滤只限制候选，不改变 IDF）；文档长度 = 所有索引 token 数（含标签 / 分类）；
 - **哈希向量**：128 维，token 的 CRC32 取模落到某一维，词频累加后 L2 归一化；本质是词袋哈希向量，**不是语义 embedding**。同一段文本在任何进程 / 平台都得到同一向量；
 - **防碰撞误命中**：哈希向量通道只给“与查询至少共享一个 token”的文档打非零分；没有共同词的查询在所有模式都返回空；
-- **可信度加权**：各通道原始得分排名后，最终 `score` 再乘 trust 权重；命中返回 `score / bm25_score / vector_score / bm25_rank / vector_rank / trust_weight / verified / provenance / category / scope / holder（若有）/ snippet / text`。`SearchOptions::view(KnowledgeView)` 只限制参与候选的作用域与事实 / 信念持有者，不改变索引内容与语料级 IDF；
+- **可信度加权**：各通道原始得分排名后，最终 `score` 再乘 trust 权重；命中返回 `score / bm25_score / vector_score / bm25_rank / vector_rank / trust_weight / verified / provenance / category / scope / holder（若有）/ valid_from / valid_until / importance / pinned / status / snippet / text`。`SearchOptions::view(KnowledgeView)` 只限制参与候选的作用域与事实 / 信念持有者，`as_of` / `include_archived` 同样只筛候选，不改变索引内容与语料级 IDF；重要度也不自动加权；
 - **摘要片段**：`snippet` 是围绕最佳命中 token 的约 160 字符窗口（超长加 `…`），全文仍在 `text`；
 - **外部 embedding**：`RememberRequest::vector(vec![...])` 存的向量只与 `SearchOptions::query_vector(...)` 的查询在向量通道比较；没有 `query_vector` 时这些文档不参与向量通道。一个知识库只接受一种外部向量维度：写入维度不一致的第二个向量会返回 `InvalidInput`；查询向量也必须是同维度的非空有限数字列表（不比较部分维度）。同一空间内仍请使用同一模型；
 - 结果只保留分数 > 0 的文档，按 `score` 降序（同分按 `doc_id`）；空 / 纯标点查询返回空；`top_k` 默认取 `rag_top_k`，显式传 0 返回 `InvalidInput`；
@@ -569,13 +569,26 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 
 ### 10. 上下文窗口
 
-- `add_to_context(text, source)` 把 `[source] text` 作为一条 `ContextEntry` 追加；`text` 为空返回 `Ok(false)`；
+- `add_to_context(text, source)` 把 `[source] text` 作为一条 `ContextEntry` 追加，默认重要度 3；`add_to_context_with_importance(..., 1..=5)` 可指定保留优先级；`text` 为空返回 `Ok(false)`，非法重要度返回 `InvalidInput`；
 - `current_tokens` 是各条目估算之和（条目正文 + 换行）：中文约 1.5 字符 / token，其他约 4 字符 / token；只是估算，不是 tokenizer；
-- 超过 `context_max_tokens` 时按 `context_eviction_ratio`（默认 0.5）淘汰最旧的条目，直到装得下；始终保证 `current_tokens <= max_tokens`；
+- 超过 `context_max_tokens` 时按 `context_eviction_ratio`（默认 0.5）选出一批条目淘汰：**先低重要度，再同重要度内最旧**；默认全为 3 时就是原来的最旧优先。始终保证 `current_tokens <= max_tokens`；
 - 单条内容本身超过整个窗口时截断为最长可行前缀 + `…[truncated]`（窗口小到连标记都放不下时直接硬截断）；整条也算上换行符，上界严格成立；
 - 每次变更原子保存到 `context_state.json`，重启后可恢复；旧原型的 `{context_window: "...", context_tokens: N}` 格式会被容忍读取并按行转成条目；
 - `clear_context(None)` 按配置 `snapshot_on_context_clear`（默认 `true`）先创建 `before_context_clear` 快照（含上下文）再清空；`clear_context(Some(false))` 不创建；返回被清掉的 token 数；
 - `restore_snapshot` 恢复的上下文是**原样恢复**（包括快照里保存的空上下文）；若历史快照比当前 `max_tokens` 大，会先完整恢复，下一次 `add_to_context` 时再按新上限淘汰。
+
+### 11. 记忆生命周期：重要度、强化、衰减与软归档（横切能力，游戏线新增）
+
+- **上下文保留优先级**：`ContextEntry.importance` 为 `1..=5`（旧条目 / 旧快照缺字段默认 3）。`StageOptions::context_importance(...)` 可让一次 `stage_*` 同步写入上下文时带优先级；CLI 为 `stage ... --context-importance 1..5`。非法值在任何 staging / context 写入前拒绝。
+- **知识与 Episode 的字段**：知识新增 `importance`（默认 3）、`pinned`、`status: active | archived`、`reinforcement_count`、`last_reinforced_at`；创建用 `RememberRequest::new(...).importance(5).pinned(true).last_reinforced_at(game_time)`。Episode 同样新增这些字段（`EpisodeRequest::pinned(...)`；旧事件锚点回退为自身 `game_time`）。旧 JSON 缺字段自动为重要度 3、未固定、Active、未强化、无锚点。
+- **强化**：`reinforce_knowledge(doc_id, game_time)` / `reinforce_episode(episode_id, game_time)` 表示角色再次接触或使用该记忆：原始重要度 +1（封顶 5）、`reinforcement_count +1`、`last_reinforced_at = Some(game_time)`、状态恢复 Active；知识 `revision +1` 并记录 `changes.reason="reinforced"`。时间不得早于当前锚点。普通 `search` 是只读操作，不会暗改记忆；何时算“再次接触”由宿主调用。
+- **显式衰减策略**：`LifecyclePolicy::new(stale_after)`（`stale_after > 0`），`.archive_at_or_below(1)`（默认 1；0 关闭衰减归档），`.archive_expired(true)`（默认 true）。`hub.apply_memory_lifecycle(game_time, policy)` 才触发一次清理，库不会后台按真实时间调度。
+  - 每越过 `stale_after` 个游戏时间刻度衰减 1 级：`steps = floor((game_time - anchor) / stale_after)`，`effective = max(1, importance - steps)`。知识锚点是 `last_reinforced_at.or(valid_from)`，两者都没有则不会自动衰减；Episode 锚点是 `last_reinforced_at.unwrap_or(game_time)`；未来才到锚点不衰减。
+  - 未 pinned 的 Active 知识在 `valid_until < game_time` 时归档（原因 `expired`，即使重要度 5）；否则若 `steps > 0` 且有效重要度 ≤ 阈值则归档（原因 `decayed`）。Episode 只参与衰减归档。原始 `importance` 不会被衰减改写，报告带 `effective_importance / decay_steps`。
+  - 返回 `LifecycleReport { game_time, archived_knowledge, archived_episodes, skipped_pinned_knowledge, skipped_pinned_episodes, active_knowledge, active_episodes }`。已 Archived 的条目不会重复报告；`pinned` 跳过自动归档。无效策略返回 `InvalidInput` 且不改任何条目。
+- **软归档不是删除**：只把 `status` 改为 Archived（知识同时 `revision+1` / 追加 `lifecycle_expired|lifecycle_decayed`），文件、正文、证据、有效期和 checkpoint 内容全部保留。默认知识 / Episode 检索与 `list_knowledge_in_view_at` 不看 Archived；`SearchOptions::include_archived(true)` / `EpisodeSearchOptions::include_archived(true)` 可查，`get_*`、`list_knowledge`、`list_episodes` 仍能体检到。`SearchHit` / Episode 对象带回重要度、固定状态与生命周期状态（不参与既有 BM25 打分，宿主可据此再排序）。`KnowledgeUpdate` 可 `.importance(...)`、`.pinned(...)`、`.archive()`、`.activate()`；Episode 用 `reinforce_episode` 重新激活。
+- **CLI**：`lifecycle <game_time> --stale-after N [--archive-at-or-below N] [--keep-expired]`；`remember --importance N [--pinned] [--last-reinforced-at T]`；`recall --include-archived`；`knowledge update --importance N --pinned true|false --archive|--activate`；`knowledge reinforce <doc_id> --game-time T`。新增 `examples/game_lifecycle.rs`。
+- **边界**：这是宿主驱动的“保留 / 衰减 / 不破坏性归档”；没有后台定时任务、自动删除、自动摘要 / 自动把 Episode 巩固为知识、跨 Store 的批量事务或动态 BM25 加权。一次清理按单个文档原子写盘，若中途 I/O 失败可能已有部分条目归档（已写的各自完整，重试幂等：已归档不再处理）。
 
 ---
 
@@ -599,7 +612,7 @@ let hub = MemoryHub::with_config(config)?;
 |---|---|---|
 | `workspace` | `ai_game_for_memory_data` | 数据目录 |
 | `context_max_tokens` | `128000` | 上下文窗口估算 token 上限，必须 > 0 |
-| `context_eviction_ratio` | `0.5` | 超限时一次淘汰最旧内容的比例，`(0, 1]` |
+| `context_eviction_ratio` | `0.5` | 超限时一次淘汰多少条的比例，`(0, 1]`；先低重要度，再同重要度最旧 |
 | `staging_roll_hours` | `1` | 流水滚动小时数，`1..=24` |
 | `rag_top_k` | `5` | 检索默认返回条数，必须 > 0 |
 | `review_high_risk_only` | `true` | `true`：只审查高风险；`false`：中风险也审查 |
@@ -702,9 +715,10 @@ cargo run --example game_episode
 cargo run --example game_beliefs
 cargo run --example game_checkpoint
 cargo run --example game_timeline
+cargo run --example game_lifecycle
 ```
 
-测试共 **142** 项：41 个单元测试 + 100 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **147** 项：41 个单元测试 + 105 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -712,6 +726,7 @@ cargo run --example game_timeline
 - 快照最新选择使用内嵌时间戳的绝对秒、同秒数值序号与毫秒（保留时区偏移），不依赖 mtime；旧、新损坏候选不会错误阻断或静默回退；
 - 知识新建 / 重复 / 相似冲突 / 显式 ID 覆盖 / 历史记录 / 确认升级 / 元数据更新（设置、清空、无变化、非法输入、索引重建与持久化）/ 删除 / 可信度降权 / 外部向量 / 摘要；世界事实与各 NPC 信念分域、旧卡片缺省、视角联合过滤、移动视角 / 覆盖时的目标域同文唯一性；
 - 知识游戏内有效期：闭区间边界、`as_of` 检索 / 视角列表、旧文档无界缺省、同正文不同时间槽并存、有效期不相交的相似事实不冲突、元数据移动时间槽的冲突回滚；损坏知识文件写保护、`doctor` 报告与显式清空后重建；
+- 生命周期：低重要度上下文先于高重要度被淘汰（同重要度仍最旧优先）、`StageOptions::context_importance` 原子校验；知识与 Episode 的衰减级数 / 有效重要度、pinned 跳过、过期归档、软归档后默认检索隐藏而 include_archived 可见、强化升级 / 刷新锚点 / 重新激活、时间回退拒绝、重启持久化与手动 archive / activate；
 - Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
@@ -736,6 +751,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 7. `scope / holder` 与 `KnowledgeView` 是宿主声明的标签 / 候选过滤器，不是身份、权限或安全边界；也没有嵌套信念或不确定度，也不会自动修正信念。Episode 的 `scope` 同理。
 8. 全量内存检查点是完整副本，没有增量 / 去重 / 压缩；分支只有独立检查点链，没有合并、rebase、选择性回滚或跨 workspace 迁移；检查点数据与业务数据一样明文保存。
 9. 知识有效期是宿主显式提供的游戏内整数闭区间，只影响查询候选；不自动让旧文档过期、不做时间调度或时间旅行式写入，默认检索仍能看到历史 / 未来文档。`as_of` 只作用于知识检索 / 列表，不改变 Episode、上下文或 checkpoint 路径。
+10. 生命周期由宿主显式策略 / 游戏时间触发，不跑后台定时任务、不自动删除、不自动摘要或自动把 Episode 巩固为知识；重要度不参与现有 BM25 打分（命中带字段，宿主可再排序）。一次清理逐文档原子写盘，不是跨 Store 的单一事务，I/O 失败时可能已归档一部分（重试幂等）。
 
 **后续可做（按价值排序）**
 
@@ -744,7 +760,8 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [ ] 真正的身份认证 / ACL、所有权与嵌套信念 / 不确定度模型（当前 `scope / holder` 是宿主声明的标签，不是权限系统）；
 - [x] 全量 Memory checkpoint / branch：保存 / 恢复全部业务记忆层，自动保护旧状态，可从旧检查点开独立时间线；
 - [x] 知识游戏内有效期与 `as_of` 历史检索 / 视角列表：闭区间、旧数据无界兼容、不同时间槽并存与冲突隔离；
-- [ ] 重要度驱动的上下文保留、强化、衰减、自动巩固与过期知识生命周期；
+- [x] 重要度驱动的上下文保留优先级、知识 / Episode 强化、显式衰减与过期软归档；
+- [ ] 后台调度 / 自动摘要 / 自动巩固、自动抽取重要度以及动态检索加权；
 - [ ] 知识关系图（概念 + 有类型关系 + 多跳联想）——插件已验证有价值，但要面向游戏场景简化；
 - [ ] 更结构化的决策理由（不是长度，而是引用证据 / 关联快照），以及可恢复操作自动校验前置快照存在；
 - [ ] 长文档分块与 chunk 级评分、可选真实 embedding / reranker trait；

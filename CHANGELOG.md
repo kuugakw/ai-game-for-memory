@@ -1,6 +1,6 @@
 # 更新记录
 
-## Unreleased — 游戏记忆：Episode、作用域信念、时间与全量检查点
+## Unreleased — 游戏记忆：Episode、时间、生命周期与全量检查点
 
 ### 新增
 
@@ -20,16 +20,20 @@
 - **知识游戏内有效期**：`KnowledgeDoc` / `RememberRequest` 新增 `valid_from: Option<i64>` 与 `valid_until: Option<i64>`（与 Episode `game_time` 同一宿主尺度，两端均含，`None` 为无界）；新增 `is_valid_at`、`overlaps_validity` 与 `.valid_from(...) / .valid_until(...)`。旧卡片缺字段自动无界兼容；反向区间返回 `InvalidInput`。`KnowledgeUpdate` 可设置 / 清除单个端点；精确去重 / 同文冲突槽位包含有效期端点，相似冲突只比较有效期有交集的事实，因此同一正文可在不同时代并存。
 - **`as_of` 历史读取**：`SearchOptions::as_of(t)` 在候选过滤阶段只保留有效期含 `t` 的文档；`SearchHit` 带回有效期端点；新增 `MemoryHub::list_knowledge_in_view_at` / `KnowledgeStore::list_in_view_at`。不设置时仍返回全部历史 / 未来文档，旧检索行为不变。CLI `remember` 支持 `--valid-from / --valid-until`，`recall` 与 `knowledge list` 支持 `--as-of`，`knowledge update` 支持设置、清除有效期端点。新增 `examples/game_timeline.rs`、2 项 `tests/knowledge_temporal.rs` 与 1 项 CLI 时间测试。
 - **审计一致性修复**：快照“最新”键不再截断到本地秒；它用内嵌 RFC3339 的绝对秒 + 同秒数值序号 + 毫秒 + ID，保留时区偏移与毫秒精度，ID-only 损坏候选以保守秒内上界比较，避免同秒不同名选错及损坏文件静默回退。知识加载把无法解析、空 ID、文件名与内嵌 `doc_id` 不匹配或重复的路径记入写保护；`upsert` 对这些路径返回 `Corrupt`，`remember / update / confirm` 不会覆盖取证文件，其它知识仍可写，只有 `clear_all` 或人工修复后重开解除保护。新增 `tests/knowledge_resilience.rs` 与快照毫秒 / 时区回归。
+- **重要度感知的上下文淘汰**：`ContextEntry` 新增 `importance: 1..=5`（默认 3）；超限仍按 `context_eviction_ratio` 决定淘汰数量，但先选低重要度、同重要度再选最旧（全默认时与旧 FIFO 等价），保留条目原顺序不变。新增 `ContextWindow::add_with_importance`、`MemoryHub::add_to_context_with_importance`、`StageOptions::context_importance(...)` 与 CLI `stage --context-importance`；非法重要度在 staging / context 写入前返回 `InvalidInput`。
+- **知识与 Episode 生命周期字段**：新增 `importance`（默认 3）、`pinned`、`status: active|archived`、`reinforcement_count`、`last_reinforced_at`；旧 JSON 缺字段自动默认合法值。`RememberRequest` 可 `.importance(...) / .pinned(...) / .last_reinforced_at(...)`，`EpisodeRequest` 可 `.pinned(...)`。新增 `KnowledgeDoc::is_active / lifecycle_anchor / effective_importance_at` 与对应 Episode 辅助方法。
+- **显式强化与可解释衰减**：新增 `MemoryHub::reinforce_knowledge / reinforce_episode`：重要度 +1（封顶 5）、强化次数 +1、设置游戏时间锚点并恢复 Active；知识 `revision+1` 并追加 `reinforced` change，早于锚点的时间回退原子拒绝。新增 `LifecycleStatus`、`LifecyclePolicy`、`LifecycleArchiveReason`、`LifecycleArchivedItem`、`LifecycleReport` 与 `MemoryHub::apply_memory_lifecycle(game_time, policy)`：按完整 `stale_after` 周期计算 `effective = max(1, importance - steps)`，不改写原重要度；未 pinned 的过期知识归档为 `expired`，衰减到阈值归档为 `decayed`；Episode 参与衰减。无效策略不改状态。
+- **不破坏性软归档**：`status=archived` 保留全部 JSON、正文与证据，但有界默认检索（知识 / Episode）和知识 as-of 视角列表跳过；`SearchOptions::include_archived(true)` / `EpisodeSearchOptions::include_archived(true)` 可查，`get_* / list_*` 与 checkpoint 仍包含。`KnowledgeUpdate` 新增 `.importance(...) / .pinned(...) / .archive() / .activate()`。CLI 新增 `lifecycle <game_time> --stale-after ...`、`recall --include-archived`、`knowledge reinforce`、生命周期 update flags、remember importance / pinned / 锚点 flags；新增 `examples/game_lifecycle.rs`、4 项 `tests/memory_lifecycle.rs` 与 1 项 CLI 生命周期测试。
 
 ### 格式 / API 变化
 
 - `SCHEMA_VERSION` 升级为 `2`。未发布版本 2 现包含 episodes、知识视角字段与 checkpoints；新 workspace 写版本 2，已有版本 1 workspace 自动升级标记，之后不认识这些层的旧二进制会被 `UnsupportedFormat` 拒绝。正式发版时需按新增字段、格式升级与这些行为变化选择合适版本号。
-- `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch`，`CleanupReport` 新增 `episodes / memory_checkpoints`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型，`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit 的公开字段相应增加（知识有效期字段、检索命中端点）。`clear_all` 现在也删除检查点与分支并重置 `main`，删除文件计数包含检查点副本文件。
-- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；有效期是显式游戏内整数闭区间、`as_of` 是候选过滤，不做自动过期 / 自动修正。没有身份认证、嵌套信念或不确定度。检查点也没有增量去重、压缩、加密、合并或选择性回滚；重要度驱动的保留 / 强化 / 衰减 / 自动巩固仍未实现。
+- `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch`，`CleanupReport` 新增 `episodes / memory_checkpoints`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型，`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`、生命周期策略 / 报告 / 状态；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit / ContextEntry / ContextState / Episode / EpisodeRequest / EpisodeSearchOptions / StageOptions 的公开字段相应增加。`clear_all` 现在也删除检查点与分支并重置 `main`，删除文件计数包含检查点副本文件。
+- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；有效期是显式游戏内整数闭区间、`as_of` 是候选过滤。生命周期是宿主显式策略：没有后台调度、自动重要度推断、自动摘要 / 自动巩固或动态 BM25 重要度加权，清理逐文档原子写盘而非跨 Store 单一事务。没有身份认证、嵌套信念或不确定度。检查点也没有增量去重、压缩、加密、合并或选择性回滚。
 
 ### 验证（开发分支）
 
-- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **142 项测试（41 单元 + 100 集成 + 1 文档）** 通过；`cargo run --example game_episode`、`game_beliefs`、`game_checkpoint`、`game_timeline` 通过。此时未发版。
+- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **147 项测试（41 单元 + 105 集成 + 1 文档）** 通过；`game_episode`、`game_beliefs`、`game_checkpoint`、`game_timeline`、`game_lifecycle` 五个示例通过。此时未发版。
 
 ## 0.1.2 — 2026-12-18 · 元数据更新、清理事务与诊断协调
 

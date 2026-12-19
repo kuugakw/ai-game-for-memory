@@ -38,6 +38,9 @@ use crate::knowledge::{
     KnowledgeDoc, KnowledgeStore, KnowledgeUpdate, KnowledgeView, RememberRequest, RememberResult,
     RememberStatus, SearchHit, SearchOptions,
 };
+use crate::lifecycle::{
+    LifecyclePolicy, LifecycleReport, LifecycleStatus, DEFAULT_MEMORY_IMPORTANCE,
+};
 use crate::lock::WorkspaceLock;
 use crate::model::{
     ArchiveCategory, BehaviorStatus, CoarseType, RiskLevel, SearchMode, VerifyStatus,
@@ -413,7 +416,11 @@ impl MemoryHub {
             verify_status,
             risk_level,
             metadata,
+            context_importance,
         } = opts;
+        if let Some(importance) = context_importance {
+            crate::lifecycle::validate_importance(importance)?;
+        }
         let (default_verify, default_risk) = match coarse_type {
             CoarseType::Error => (VerifyStatus::Fail, RiskLevel::Medium),
             _ => (VerifyStatus::Pending, RiskLevel::Low),
@@ -423,9 +430,10 @@ impl MemoryHub {
         let record = self
             .staging
             .append(content, coarse_type, &source, verify, risk, metadata)?;
-        if let Err(context_err) = self.context.add(
+        if let Err(context_err) = self.context.add_with_importance(
             &format!("[{}] {}", coarse_type.context_label(), content),
             &source,
+            context_importance.unwrap_or(DEFAULT_MEMORY_IMPORTANCE),
         ) {
             // 两个文件无法组成一个真正的原子事务；在 context 保存失败时撤销刚写的流水行，
             // 让调用方看到的 Err 不会留下一条以后会被再次重试的“幽灵记录”。
@@ -781,6 +789,12 @@ impl MemoryHub {
         self.knowledge.update_metadata(doc_id, update)
     }
 
+    /// 再次接触 / 使用一条知识：重要度升一级（最高 5）、强化次数 +1、刷新游戏时间锚点；
+    /// 已软归档的条目重新激活。时间不能逆着原锚点回退。
+    pub fn reinforce_knowledge(&mut self, doc_id: &str, game_time: i64) -> Result<KnowledgeDoc> {
+        self.knowledge.reinforce(doc_id, game_time)
+    }
+
     /// 删除一条知识；返回是否确实删除了。
     pub fn remove_knowledge(&mut self, doc_id: &str) -> Result<bool> {
         self.knowledge.remove(doc_id)
@@ -810,6 +824,12 @@ impl MemoryHub {
         self.episodes.list(scope)
     }
 
+    /// 再次经历 / 使用一条事件：重要度升一级（最高 5）、强化次数 +1、刷新游戏时间锚点；
+    /// 已软归档的事件重新激活。时间不能逆着原锚点回退。
+    pub fn reinforce_episode(&mut self, episode_id: &str, game_time: i64) -> Result<Episode> {
+        self.episodes.reinforce(episode_id, game_time)
+    }
+
     /// 按游戏时间、角色、地点、类型、重要度过滤并对事件摘要做 BM25 检索。
     pub fn search_episodes(
         &self,
@@ -832,6 +852,52 @@ impl MemoryHub {
     /// 各作用域的事件数。
     pub fn episode_stats(&self) -> BTreeMap<String, usize> {
         self.episodes.scope_stats()
+    }
+
+    /// 显式执行一次重要度生命周期清理：归档已过期知识，以及长期未强化并衰减到阈值的
+    /// 低重要度知识 / Episode。只软归档、不删除，pinned 条目跳过；默认检索不再返回 Archived，
+    /// 可用 `include_archived(true)` 查看。调用前请使用显式策略参数，库不会自动按真实时间调度。
+    pub fn apply_memory_lifecycle(
+        &mut self,
+        game_time: i64,
+        policy: LifecyclePolicy,
+    ) -> Result<LifecycleReport> {
+        policy.validate()?;
+        let skipped_pinned_knowledge = self
+            .knowledge
+            .list(None)
+            .iter()
+            .filter(|doc| doc.status == LifecycleStatus::Active && doc.pinned)
+            .count();
+        let skipped_pinned_episodes = self
+            .episodes
+            .list(None)
+            .iter()
+            .filter(|episode| episode.status == LifecycleStatus::Active && episode.pinned)
+            .count();
+        let archived_knowledge = self.knowledge.apply_lifecycle(game_time, &policy)?;
+        let archived_episodes = self.episodes.apply_lifecycle(game_time, &policy)?;
+        let active_knowledge = self
+            .knowledge
+            .list(None)
+            .iter()
+            .filter(|doc| doc.status == LifecycleStatus::Active)
+            .count();
+        let active_episodes = self
+            .episodes
+            .list(None)
+            .iter()
+            .filter(|episode| episode.status == LifecycleStatus::Active)
+            .count();
+        Ok(LifecycleReport {
+            game_time,
+            archived_knowledge,
+            archived_episodes,
+            skipped_pinned_knowledge,
+            skipped_pinned_episodes,
+            active_knowledge,
+            active_episodes,
+        })
     }
 
     /// 把事件巩固为一条知识，并把事件 ID 写入证据链。
@@ -936,6 +1002,16 @@ impl MemoryHub {
     /// 往上下文窗口追加一条内容；`text` 为空返回 `Ok(false)`。
     pub fn add_to_context(&mut self, text: &str, source: &str) -> Result<bool> {
         self.context.add(text, source)
+    }
+
+    /// 以指定保留优先级（`1..=5`）追加上下文；淘汰时先移除低重要度，同重要度先移除最旧。
+    pub fn add_to_context_with_importance(
+        &mut self,
+        text: &str,
+        source: &str,
+        importance: u8,
+    ) -> Result<bool> {
+        self.context.add_with_importance(text, source, importance)
     }
 
     /// 上下文窗口摘要信息。

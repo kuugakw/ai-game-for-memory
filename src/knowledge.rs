@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MemoryError, Result};
+use crate::lifecycle::{
+    decay_steps, decayed_importance, validate_importance, LifecycleArchiveReason,
+    LifecycleArchivedItem, LifecyclePolicy, LifecycleStatus,
+};
 use crate::model::{Provenance, SearchMode};
 use crate::text;
 use crate::util;
@@ -86,6 +90,21 @@ pub struct KnowledgeDoc {
     /// 有效期结束（含），与 `valid_from` 同一时间尺度；`None` 表示无上界。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<i64>,
+    /// 重要度 `1..=5`，默认 3；只用于生命周期策略 / 可解释报告，不改变既有 BM25 排名。
+    #[serde(default = "default_knowledge_importance")]
+    pub importance: u8,
+    /// 是否禁止自动生命周期归档；显式 remove / clear 不受影响。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// 生命周期状态；归档保留文件和内容，默认检索会跳过，`include_archived(true)` 可查。
+    #[serde(default)]
+    pub status: LifecycleStatus,
+    /// 显式强化次数。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reinforcement_count: u32,
+    /// 最近一次强化 / 创建时的游戏时间锚点；用于计算衰减，不参与全文索引。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reinforced_at: Option<i64>,
     /// 来源标识；缺失时归为 `unknown`。
     #[serde(default = "default_source")]
     pub source: String,
@@ -127,10 +146,40 @@ fn default_knowledge_scope() -> String {
     DEFAULT_KNOWLEDGE_SCOPE.to_string()
 }
 
+fn default_knowledge_importance() -> u8 {
+    crate::lifecycle::DEFAULT_MEMORY_IMPORTANCE
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 impl KnowledgeDoc {
     /// 这条知识是否是某个持有者的信念（而不是客观事实）。
     pub fn is_belief(&self) -> bool {
         self.holder.is_some()
+    }
+
+    /// 当前是否是正常参与默认检索的 Active 知识。
+    pub fn is_active(&self) -> bool {
+        self.status == LifecycleStatus::Active
+    }
+
+    /// 衰减计算的起点：最近强化时间；没有则用 `valid_from`；都没有则没有自动衰减。
+    pub fn lifecycle_anchor(&self) -> Option<i64> {
+        self.last_reinforced_at.or(self.valid_from)
+    }
+
+    /// 在给定游戏时间与衰减周期下的有效重要度；原 `importance` 不被修改。
+    pub fn effective_importance_at(&self, game_time: i64, stale_after: i64) -> u8 {
+        decayed_importance(
+            self.importance,
+            decay_steps(self.lifecycle_anchor(), game_time, stale_after),
+        )
     }
 
     /// 在宿主给出的游戏时间 `game_time` 上，这条知识是否处于有效期内（两端均含）。
@@ -187,6 +236,12 @@ pub struct RememberRequest {
     pub valid_from: Option<i64>,
     /// 有效期结束（含，游戏内整数时间）；默认无上界。
     pub valid_until: Option<i64>,
+    /// 重要度 `1..=5`，默认 3。
+    pub importance: u8,
+    /// 是否固定住、跳过自动生命周期归档，默认 false。
+    pub pinned: bool,
+    /// 可选的初始强化时间锚点；不设时采用 `valid_from`，两者都无则不会自动衰减。
+    pub last_reinforced_at: Option<i64>,
     /// 来源标识；空字符串会被归一为 `unknown`。
     pub source: String,
     /// 来源可信层级。
@@ -216,6 +271,9 @@ impl RememberRequest {
             holder: None,
             valid_from: None,
             valid_until: None,
+            importance: crate::lifecycle::DEFAULT_MEMORY_IMPORTANCE,
+            pinned: false,
+            last_reinforced_at: None,
             source: "unknown".to_string(),
             provenance: Provenance::Model,
             verified: false,
@@ -254,6 +312,24 @@ impl RememberRequest {
     /// 设置有效期结束（含）。
     pub fn valid_until(mut self, game_time: i64) -> Self {
         self.valid_until = Some(game_time);
+        self
+    }
+
+    /// 设置重要度（`1..=5`）。
+    pub fn importance(mut self, importance: u8) -> Self {
+        self.importance = importance;
+        self
+    }
+
+    /// 固定住这条知识，使自动生命周期清理跳过它。
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    /// 设置初始强化时间锚点（游戏内时间），用于后续衰减。
+    pub fn last_reinforced_at(mut self, game_time: i64) -> Self {
+        self.last_reinforced_at = Some(game_time);
         self
     }
 
@@ -319,6 +395,8 @@ impl RememberRequest {
 ///   客观事实，使用 [`Self::holder`] / [`Self::clear_holder`]。
 /// - `valid_from / valid_until: None` 保持原值；`Some(Some(t))` 设置端点；`Some(None)` 清空，
 ///   分别使用 [`Self::valid_from`] / [`Self::clear_valid_from`] 等。
+/// - `importance / pinned / status` 为 `None` 时保持原值；1..=5 的重要度会被校验，状态可用
+///   [`Self::archive`] / [`Self::activate`] 手动切换（软归档不删除）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KnowledgeUpdate {
     /// 新分类；必须非空，且不能把同文条目移入已有同文条目的分类。
@@ -331,6 +409,12 @@ pub struct KnowledgeUpdate {
     pub valid_from: Option<Option<i64>>,
     /// 有效期结束更新；`Some(None)` 清空上界。
     pub valid_until: Option<Option<i64>>,
+    /// 重要度更新（`1..=5`）。
+    pub importance: Option<u8>,
+    /// 是否固定住以跳过自动生命周期归档。
+    pub pinned: Option<bool>,
+    /// 手动软归档 / 重新激活；不删除内容。
+    pub status: Option<LifecycleStatus>,
     /// 新来源标识；空字符串会归一为 `unknown`。
     pub source: Option<String>,
     /// 新来源可信层级。
@@ -398,6 +482,30 @@ impl KnowledgeUpdate {
     /// 清除有效期结束（变为无上界）。
     pub fn clear_valid_until(mut self) -> Self {
         self.valid_until = Some(None);
+        self
+    }
+
+    /// 设置重要度（`1..=5`）。
+    pub fn importance(mut self, importance: u8) -> Self {
+        self.importance = Some(importance);
+        self
+    }
+
+    /// 设置是否固定住（自动生命周期归档跳过）。
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = Some(pinned);
+        self
+    }
+
+    /// 手动软归档：保留文件和内容，默认检索跳过。
+    pub fn archive(mut self) -> Self {
+        self.status = Some(LifecycleStatus::Archived);
+        self
+    }
+
+    /// 手动重新激活已软归档知识。
+    pub fn activate(mut self) -> Self {
+        self.status = Some(LifecycleStatus::Active);
         self
     }
 
@@ -632,6 +740,8 @@ pub struct SearchOptions {
     pub view: Option<KnowledgeView>,
     /// 可选游戏内时间点；设置后只让该时刻处于有效期内的文档参与检索。
     pub as_of: Option<i64>,
+    /// 是否也返回已软归档知识；默认 false，只返回 Active。
+    pub include_archived: bool,
 }
 
 impl Default for SearchOptions {
@@ -643,6 +753,7 @@ impl Default for SearchOptions {
             query_vector: None,
             view: None,
             as_of: None,
+            include_archived: false,
         }
     }
 }
@@ -683,6 +794,12 @@ impl SearchOptions {
         self.as_of = Some(game_time);
         self
     }
+
+    /// 是否包含已软归档知识；默认不包含。
+    pub fn include_archived(mut self, include: bool) -> Self {
+        self.include_archived = include;
+        self
+    }
 }
 
 /// 一条检索命中。
@@ -715,6 +832,12 @@ pub struct SearchHit {
     /// 有效期结束（含）；`None` 表示无上界。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<i64>,
+    /// 重要度。
+    pub importance: u8,
+    /// 是否固定住。
+    pub pinned: bool,
+    /// 当前生命周期状态。
+    pub status: LifecycleStatus,
     /// 围绕命中词的摘要片段。
     pub snippet: String,
     /// 完整正文。
@@ -864,6 +987,7 @@ impl KnowledgeStore {
             ));
         }
         validate_validity(req.valid_from, req.valid_until)?;
+        validate_importance(req.importance)?;
         if let Some(id) = &req.doc_id {
             if id.trim().is_empty() {
                 return Err(MemoryError::InvalidInput("doc_id 必须为非空字符串".into()));
@@ -1065,6 +1189,11 @@ impl KnowledgeStore {
             holder,
             valid_from,
             valid_until,
+            importance: req.importance,
+            pinned: req.pinned,
+            status: LifecycleStatus::Active,
+            reinforcement_count: 0,
+            last_reinforced_at: req.last_reinforced_at.or(valid_from),
             source,
             provenance: req.provenance,
             verified: req.verified,
@@ -1256,6 +1385,25 @@ impl KnowledgeStore {
         if validity_changed {
             validate_validity(doc.valid_from, doc.valid_until)?;
         }
+        if let Some(importance) = update.importance {
+            validate_importance(importance)?;
+            if importance != doc.importance {
+                doc.importance = importance;
+                changed = true;
+            }
+        }
+        if let Some(pinned) = update.pinned {
+            if pinned != doc.pinned {
+                doc.pinned = pinned;
+                changed = true;
+            }
+        }
+        if let Some(status) = update.status {
+            if status != doc.status {
+                doc.status = status;
+                changed = true;
+            }
+        }
         if perspective_changed || validity_changed {
             let canonical = text::canonical_text(&existing.text);
             if let Some(other) = self.docs.values().find(|other| {
@@ -1347,6 +1495,101 @@ impl KnowledgeStore {
         Ok(doc)
     }
 
+    /// 再次接触 / 使用一条知识：重要度升一级（最高 5）、记录强化次数与游戏时间锚点；
+    /// 已软归档的条目会重新激活。时间锚点不能逆着游戏时间回退。
+    pub fn reinforce(&mut self, doc_id: &str, game_time: i64) -> Result<KnowledgeDoc> {
+        let existing = self
+            .docs
+            .get(doc_id)
+            .cloned()
+            .ok_or_else(|| MemoryError::NotFound(format!("知识条目不存在: {doc_id}")))?;
+        if let Some(anchor) = existing.lifecycle_anchor() {
+            if game_time < anchor {
+                return Err(MemoryError::InvalidInput(format!(
+                    "强化时间 {game_time} 不能早于知识 {doc_id} 的锚点 {anchor}"
+                )));
+            }
+        }
+        let now = util::now_timestamp();
+        let mut doc = existing;
+        doc.importance = doc
+            .importance
+            .saturating_add(1)
+            .min(crate::lifecycle::MAX_MEMORY_IMPORTANCE);
+        doc.reinforcement_count = doc.reinforcement_count.saturating_add(1);
+        doc.last_reinforced_at = Some(game_time);
+        doc.status = LifecycleStatus::Active;
+        doc.revision = doc.revision.saturating_add(1);
+        doc.updated_at = now.clone();
+        doc.changes.push(KnowledgeChange {
+            at: now,
+            reason: "reinforced".to_string(),
+            previous_text: None,
+        });
+        self.upsert_doc(doc.clone())?;
+        Ok(doc)
+    }
+
+    /// 按显式游戏时间策略软归档过期的 Active 知识，或长期未强化且衰减到阈值的 Active 知识。
+    ///
+    /// 只改 `status`、`revision` 与 `changes`；不删除文件、不改正文、不回写衰减后的有效重要度。
+    /// pinned 条目由 Hub 报告跳过数量；这里也直接跳过。每个文档单独原子写盘。
+    pub fn apply_lifecycle(
+        &mut self,
+        game_time: i64,
+        policy: &LifecyclePolicy,
+    ) -> Result<Vec<LifecycleArchivedItem>> {
+        policy.validate()?;
+        let mut targets = Vec::new();
+        for doc in self.docs.values() {
+            if doc.status != LifecycleStatus::Active || doc.pinned {
+                continue;
+            }
+            let steps = decay_steps(doc.lifecycle_anchor(), game_time, policy.stale_after);
+            let effective = decayed_importance(doc.importance, steps);
+            let reason = if policy.archive_expired
+                && doc.valid_until.is_some_and(|until| until < game_time)
+            {
+                LifecycleArchiveReason::Expired
+            } else if policy.archive_at_or_below > 0
+                && steps > 0
+                && effective <= policy.archive_at_or_below
+            {
+                LifecycleArchiveReason::Decayed
+            } else {
+                continue;
+            };
+            targets.push((
+                doc.clone(),
+                LifecycleArchivedItem {
+                    id: doc.doc_id.clone(),
+                    reason,
+                    effective_importance: effective,
+                    decay_steps: steps,
+                },
+            ));
+        }
+        let now = util::now_timestamp();
+        let mut archived = Vec::with_capacity(targets.len());
+        for (mut doc, item) in targets {
+            doc.status = LifecycleStatus::Archived;
+            doc.revision = doc.revision.saturating_add(1);
+            doc.updated_at = now.clone();
+            doc.changes.push(KnowledgeChange {
+                at: now.clone(),
+                reason: match item.reason {
+                    LifecycleArchiveReason::Expired => "lifecycle_expired",
+                    LifecycleArchiveReason::Decayed => "lifecycle_decayed",
+                }
+                .to_string(),
+                previous_text: None,
+            });
+            self.upsert_doc(doc)?;
+            archived.push(item);
+        }
+        Ok(archived)
+    }
+
     /// 删除一条知识；返回是否确实删除了。
     pub fn remove(&mut self, doc_id: &str) -> Result<bool> {
         if !self.docs.contains_key(doc_id) {
@@ -1406,6 +1649,7 @@ impl KnowledgeStore {
             .filter(|doc| {
                 category.is_none_or(|wanted| doc.category == wanted)
                     && view.matches(doc)
+                    && doc.status == LifecycleStatus::Active
                     && doc.is_valid_at(game_time)
             })
             .cloned()
@@ -1499,6 +1743,7 @@ impl KnowledgeStore {
                     && options
                         .as_of
                         .is_none_or(|game_time| doc.is_valid_at(game_time))
+                    && (options.include_archived || doc.status == LifecycleStatus::Active)
             })
             .map(|(id, _)| id)
             .collect();
@@ -1730,6 +1975,9 @@ impl KnowledgeStore {
             holder: doc.holder.clone(),
             valid_from: doc.valid_from,
             valid_until: doc.valid_until,
+            importance: doc.importance,
+            pinned: doc.pinned,
+            status: doc.status,
             snippet: text::snippet(&doc.text, query_tokens, SNIPPET_MAX_CHARS),
             text: doc.text.clone(),
             verified: doc.verified,
@@ -1824,6 +2072,11 @@ fn updated_doc(
     doc.holder = holder.map(str::to_string);
     doc.valid_from = valid_from;
     doc.valid_until = valid_until;
+    doc.importance = req.importance;
+    doc.pinned = req.pinned;
+    doc.status = LifecycleStatus::Active;
+    doc.reinforcement_count = 0;
+    doc.last_reinforced_at = req.last_reinforced_at.or(valid_from);
     doc.source = source.to_string();
     doc.provenance = req.provenance;
     doc.verified = req.verified;
@@ -1874,6 +2127,11 @@ mod tests {
             holder: None,
             valid_from: None,
             valid_until: None,
+            importance: crate::lifecycle::DEFAULT_MEMORY_IMPORTANCE,
+            pinned: false,
+            status: LifecycleStatus::Active,
+            reinforcement_count: 0,
+            last_reinforced_at: None,
             source: "unknown".to_string(),
             provenance,
             verified,

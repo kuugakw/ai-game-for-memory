@@ -15,6 +15,10 @@ use serde_json::Value;
 
 use crate::error::{MemoryError, Result};
 use crate::knowledge::Evidence;
+use crate::lifecycle::{
+    decay_steps, decayed_importance, LifecycleArchiveReason, LifecycleArchivedItem,
+    LifecyclePolicy, LifecycleStatus,
+};
 use crate::text;
 use crate::util;
 
@@ -71,6 +75,18 @@ pub struct Episode {
     /// 剧情重要度 `1..=5`，默认 3。
     #[serde(default = "default_importance")]
     pub importance: u8,
+    /// 是否固定住、跳过自动生命周期归档。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// 生命周期状态；Archived 仍保留文件，默认事件检索跳过。
+    #[serde(default)]
+    pub status: LifecycleStatus,
+    /// 显式强化次数。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reinforcement_count: u32,
+    /// 最近一次强化时间；旧事件缺省时以事件自身 `game_time` 为锚点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reinforced_at: Option<i64>,
     /// 标签，也参与词面检索。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -91,6 +107,32 @@ impl Episode {
         evidence.at = Some(self.recorded_at.clone());
         evidence
     }
+
+    /// 是否属于正常参与默认检索的 Active 事件。
+    pub fn is_active(&self) -> bool {
+        self.status == LifecycleStatus::Active
+    }
+
+    /// 衰减锚点：最近强化时间，否则事件自身游戏时间。
+    pub fn lifecycle_anchor(&self) -> i64 {
+        self.last_reinforced_at.unwrap_or(self.game_time)
+    }
+
+    /// 在给定游戏时间与衰减周期下的有效重要度；不修改原 `importance`。
+    pub fn effective_importance_at(&self, game_time: i64, stale_after: i64) -> u8 {
+        decayed_importance(
+            self.importance,
+            decay_steps(Some(self.lifecycle_anchor()), game_time, stale_after),
+        )
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// 记录一条事件的请求。
@@ -112,6 +154,8 @@ pub struct EpisodeRequest {
     pub location: Option<String>,
     /// 剧情重要度 `1..=5`。
     pub importance: u8,
+    /// 是否固定住、跳过自动生命周期归档；默认 false。
+    pub pinned: bool,
     /// 标签。
     pub tags: Vec<String>,
     /// 来源标识。
@@ -132,6 +176,7 @@ impl EpisodeRequest {
             participants: Vec::new(),
             location: None,
             importance: DEFAULT_IMPORTANCE,
+            pinned: false,
             tags: Vec::new(),
             source: None,
             details: None,
@@ -182,6 +227,12 @@ impl EpisodeRequest {
     /// 设置剧情重要度 `1..=5`。
     pub fn importance(mut self, importance: u8) -> Self {
         self.importance = importance;
+        self
+    }
+
+    /// 固定住这条事件，使自动生命周期清理跳过它。
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
         self
     }
 
@@ -237,6 +288,8 @@ pub struct EpisodeSearchOptions {
     pub to_game_time: Option<i64>,
     /// 最低重要度。
     pub min_importance: Option<u8>,
+    /// 是否也检索已软归档事件；默认 false。
+    pub include_archived: bool,
 }
 
 impl EpisodeSearchOptions {
@@ -291,6 +344,12 @@ impl EpisodeSearchOptions {
     /// 设置最低重要度。
     pub fn min_importance(mut self, importance: u8) -> Self {
         self.min_importance = Some(importance);
+        self
+    }
+
+    /// 是否包含已软归档事件；默认不包含。
+    pub fn include_archived(mut self, include: bool) -> Self {
+        self.include_archived = include;
         self
     }
 }
@@ -436,6 +495,10 @@ impl EpisodeStore {
             participants,
             location,
             importance: request.importance,
+            pinned: request.pinned,
+            status: LifecycleStatus::Active,
+            reinforcement_count: 0,
+            last_reinforced_at: None,
             tags,
             source,
             details: request.details,
@@ -447,6 +510,84 @@ impl EpisodeStore {
         self.episodes
             .insert(episode.episode_id.clone(), episode.clone());
         Ok(episode)
+    }
+
+    /// 再次经历 / 使用一条事件：重要度升一级（最高 5）、记录强化次数与游戏时间锚点；
+    /// 已软归档的事件会重新激活。强化时间不能早于事件锚点。
+    pub fn reinforce(&mut self, episode_id: &str, game_time: i64) -> Result<Episode> {
+        let existing = self
+            .episodes
+            .get(episode_id)
+            .cloned()
+            .ok_or_else(|| MemoryError::NotFound(format!("Episode 不存在: {episode_id}")))?;
+        let anchor = existing.lifecycle_anchor();
+        if game_time < anchor {
+            return Err(MemoryError::InvalidInput(format!(
+                "强化时间 {game_time} 不能早于 Episode {episode_id} 的锚点 {anchor}"
+            )));
+        }
+        let mut episode = existing;
+        episode.importance = episode
+            .importance
+            .saturating_add(1)
+            .min(MAX_EPISODE_IMPORTANCE);
+        episode.reinforcement_count = episode.reinforcement_count.saturating_add(1);
+        episode.last_reinforced_at = Some(game_time);
+        episode.status = LifecycleStatus::Active;
+        let path = self.episode_path(&episode.episode_id);
+        util::write_json_atomic(&path, &episode)?;
+        self.index
+            .insert(episode.episode_id.clone(), build_index(&episode));
+        self.episodes
+            .insert(episode.episode_id.clone(), episode.clone());
+        Ok(episode)
+    }
+
+    /// 按显式游戏时间策略，把长期未强化并衰减到阈值的 Active Episode 软归档（不删除）。
+    /// `pinned` 条目直接跳过；每个事件单独原子写盘。
+    pub fn apply_lifecycle(
+        &mut self,
+        game_time: i64,
+        policy: &LifecyclePolicy,
+    ) -> Result<Vec<LifecycleArchivedItem>> {
+        policy.validate()?;
+        let mut targets = Vec::new();
+        for episode in self.episodes.values() {
+            if episode.status != LifecycleStatus::Active || episode.pinned {
+                continue;
+            }
+            let steps = decay_steps(
+                Some(episode.lifecycle_anchor()),
+                game_time,
+                policy.stale_after,
+            );
+            let effective = decayed_importance(episode.importance, steps);
+            if policy.archive_at_or_below > 0
+                && steps > 0
+                && effective <= policy.archive_at_or_below
+            {
+                targets.push((
+                    episode.clone(),
+                    LifecycleArchivedItem {
+                        id: episode.episode_id.clone(),
+                        reason: LifecycleArchiveReason::Decayed,
+                        effective_importance: effective,
+                        decay_steps: steps,
+                    },
+                ));
+            }
+        }
+        let mut archived = Vec::with_capacity(targets.len());
+        for (mut episode, item) in targets {
+            episode.status = LifecycleStatus::Archived;
+            let path = self.episode_path(&episode.episode_id);
+            util::write_json_atomic(&path, &episode)?;
+            self.index
+                .insert(episode.episode_id.clone(), build_index(&episode));
+            self.episodes.insert(episode.episode_id.clone(), episode);
+            archived.push(item);
+        }
+        Ok(archived)
     }
 
     /// 按 ID 取事件。
@@ -569,6 +710,7 @@ impl EpisodeStore {
                     && options
                         .min_importance
                         .is_none_or(|min| episode.importance >= min)
+                    && (options.include_archived || episode.status == LifecycleStatus::Active)
                     && filter_participants.iter().all(|required| {
                         episode
                             .participants

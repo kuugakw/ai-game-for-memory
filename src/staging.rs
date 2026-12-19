@@ -34,6 +34,8 @@ pub struct StageOptions {
     pub risk_level: Option<RiskLevel>,
     /// 任意附加元数据（可省略）。
     pub metadata: Option<Value>,
+    /// 同步加入上下文的保留优先级 `1..=5`；默认 3，仅影响上下文淘汰顺序。
+    pub context_importance: Option<u8>,
 }
 
 impl StageOptions {
@@ -58,6 +60,12 @@ impl StageOptions {
     /// 设置附加元数据。
     pub fn metadata(mut self, value: Value) -> Self {
         self.metadata = Some(value);
+        self
+    }
+
+    /// 设置同步进入上下文时的保留优先级（`1..=5`）。
+    pub fn context_importance(mut self, importance: u8) -> Self {
+        self.context_importance = Some(importance);
         self
     }
 }

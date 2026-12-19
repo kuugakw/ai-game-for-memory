@@ -870,3 +870,137 @@ fn cli_temporal_validity_filters_recall_and_lists_as_of() {
     assert_eq!(unchanged["valid_until"], 10);
     assert_eq!(unchanged["revision"], 1);
 }
+
+#[test]
+fn cli_lifecycle_archives_softly_and_reinforcement_reactivates() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().to_string_lossy().into_owned();
+    let w = w.as_str();
+    for (id, text, importance, pinned) in [
+        ("low", "dormant lantern clue", "1", false),
+        ("high", "ancient crown ceremony", "5", false),
+        ("pin", "pinned fragile memory", "1", true),
+    ] {
+        let mut args = vec![
+            "-w",
+            w,
+            "--json",
+            "remember",
+            text,
+            "--category",
+            "lore",
+            "--doc-id",
+            id,
+            "--valid-from",
+            "0",
+            "--valid-until",
+            "100",
+            "--importance",
+            importance,
+        ];
+        if pinned {
+            args.push("--pinned");
+        }
+        let out = agfm(&args);
+        assert!(out.status.success(), "stderr={}", stderr_text(&out));
+        let created = stdout_json(&out);
+        assert_eq!(
+            created["doc"]["importance"],
+            importance.parse::<u64>().unwrap()
+        );
+        assert_eq!(created["doc"]["status"], "active");
+        if pinned {
+            assert_eq!(created["doc"]["pinned"], true);
+        } else {
+            assert!(created["doc"].get("pinned").is_none());
+        }
+    }
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "lifecycle",
+        "10",
+        "--stale-after",
+        "10",
+        "--archive-at-or-below",
+        "1",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let report = stdout_json(&out);
+    assert_eq!(report["game_time"], 10);
+    assert_eq!(report["archived_knowledge"].as_array().unwrap().len(), 1);
+    assert_eq!(report["archived_knowledge"][0]["id"], "low");
+    assert_eq!(report["archived_knowledge"][0]["reason"], "decayed");
+    assert_eq!(report["archived_knowledge"][0]["effective_importance"], 1);
+    assert_eq!(report["skipped_pinned_knowledge"], 1);
+    assert_eq!(report["active_knowledge"], 2);
+
+    let out = agfm(&["-w", w, "--json", "recall", "dormant lantern"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert!(stdout_json(&out).as_array().unwrap().is_empty());
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "recall",
+        "dormant lantern",
+        "--include-archived",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let hits = stdout_json(&out);
+    assert_eq!(hits[0]["doc_id"], "low");
+    assert_eq!(hits[0]["status"], "archived");
+    assert_eq!(hits[0]["importance"], 1);
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "reinforce",
+        "low",
+        "--game-time",
+        "10",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let reinforced = stdout_json(&out);
+    assert_eq!(reinforced["status"], "active");
+    assert_eq!(reinforced["importance"], 2);
+    assert_eq!(reinforced["reinforcement_count"], 1);
+    assert_eq!(reinforced["last_reinforced_at"], 10);
+    let out = agfm(&["-w", w, "--json", "recall", "dormant lantern"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_json(&out)[0]["doc_id"], "low");
+
+    let out = agfm(&["-w", w, "--json", "knowledge", "update", "low", "--archive"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_json(&out)["status"], "archived");
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "update",
+        "low",
+        "--activate",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_json(&out)["status"], "active");
+
+    let before = agfm(&["-w", w, "--json", "knowledge", "list"]);
+    assert!(before.status.success());
+    let before = stdout_json(&before);
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "remember",
+        "invalid importance fact",
+        "--importance",
+        "0",
+    ]);
+    assert!(!out.status.success());
+    let after = stdout_json(&agfm(&["-w", w, "--json", "knowledge", "list"]));
+    assert_eq!(before, after);
+}

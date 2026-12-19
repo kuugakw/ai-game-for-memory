@@ -6,6 +6,7 @@
 //! - 游戏线新增 [`EpisodeStore`]：带游戏时间、作用域、参与者、地点、重要度的事件记忆；
 //! - 知识卡片支持 `scope` 与 `holder`，可用 [`KnowledgeView`] 区分客观事实和角色信念；
 //! - 知识卡片可带游戏内 `valid_from / valid_until`，检索用 `SearchOptions::as_of` 回查历史；
+//! - 上下文可设置保留优先级；知识与 Episode 支持显式强化、衰减计算与不破坏性软归档；
 //! - 全量 Memory checkpoint 可恢复全部业务层，并支持保留旧检查点的命名时间线分支；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
@@ -38,6 +39,7 @@ pub mod episode;
 pub mod error;
 pub mod hub;
 pub mod knowledge;
+pub mod lifecycle;
 mod lock;
 pub mod model;
 pub mod snapshot;
@@ -65,6 +67,10 @@ pub use knowledge::{
     ConflictReason, Evidence, KnowledgeChange, KnowledgeDoc, KnowledgeStore, KnowledgeUpdate,
     KnowledgeView, RememberRequest, RememberResult, RememberStatus, SearchHit, SearchOptions,
     DEFAULT_KNOWLEDGE_SCOPE,
+};
+pub use lifecycle::{
+    LifecycleArchiveReason, LifecycleArchivedItem, LifecyclePolicy, LifecycleReport,
+    LifecycleStatus, DEFAULT_MEMORY_IMPORTANCE, MAX_MEMORY_IMPORTANCE, MIN_MEMORY_IMPORTANCE,
 };
 pub use model::{
     ArchiveCategory, BehaviorStatus, CoarseType, Provenance, ReviewOutcome, RiskLevel, SearchMode,

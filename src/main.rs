@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use ai_game_for_memory::{
     ArchiveCategory, BehaviorStatus, CoarseType, DecisionRequest, KnowledgeUpdate, KnowledgeView,
-    MemoryError, MemoryHub, MemoryRestoreOptions, Provenance, RememberRequest, RememberStatus,
-    RiskLevel, SearchMode, SearchOptions, StageOptions, VerifyStatus,
+    LifecyclePolicy, MemoryError, MemoryHub, MemoryRestoreOptions, Provenance, RememberRequest,
+    RememberStatus, RiskLevel, SearchMode, SearchOptions, StageOptions, VerifyStatus,
 };
 
 #[derive(Parser, Debug)]
@@ -59,6 +59,9 @@ enum Command {
         /// 附加元数据 JSON（或 @文件）
         #[arg(long)]
         metadata: Option<String>,
+        /// 同步进入上下文的保留优先级 1~5（默认 3；低重要度先淘汰）
+        #[arg(long)]
+        context_importance: Option<u8>,
     },
     /// 查看临时流水（只显示最新的 N 条，按时间顺序输出）
     Log {
@@ -81,6 +84,20 @@ enum Command {
         #[command(subcommand)]
         command: CheckpointCommand,
     },
+    /// 显式执行一次重要度生命周期清理（软归档过期 / 衰减知识，不删除）
+    Lifecycle {
+        /// 本次评估使用的游戏内时间
+        game_time: i64,
+        /// 距上次强化多少游戏时间刻度衰减一级（必须 > 0）
+        #[arg(long)]
+        stale_after: i64,
+        /// 衰减后的有效重要度不高于此值时归档；0 关闭衰减归档
+        #[arg(long, default_value_t = 1)]
+        archive_at_or_below: u8,
+        /// 不归档已过有效期的知识（默认会归档）
+        #[arg(long)]
+        keep_expired: bool,
+    },
     /// 写入一条知识（默认是未确认的模型自述，相似内容会要求确认）
     Remember {
         /// 知识正文
@@ -100,6 +117,15 @@ enum Command {
         /// 有效期结束（含，游戏内整数时间）
         #[arg(long)]
         valid_until: Option<i64>,
+        /// 重要度 1~5（默认 3）
+        #[arg(long, default_value_t = 3)]
+        importance: u8,
+        /// 固定住，跳过自动生命周期归档
+        #[arg(long)]
+        pinned: bool,
+        /// 初始强化时间锚点（游戏内时间；不设时用 valid-from，均无则不衰减）
+        #[arg(long)]
+        last_reinforced_at: Option<i64>,
         /// 显式 doc_id
         #[arg(long)]
         doc_id: Option<String>,
@@ -147,6 +173,9 @@ enum Command {
         /// 只返回该游戏时间点有效的知识（有效期两端含）
         #[arg(long)]
         as_of: Option<i64>,
+        /// 也返回已软归档知识
+        #[arg(long)]
+        include_archived: bool,
     },
     /// 查看 / 确认 / 删除知识
     Knowledge {
@@ -275,6 +304,13 @@ enum KnowledgeCommand {
     Get { doc_id: String },
     /// 确认一条知识（verified=true，provenance=user）
     Confirm { doc_id: String },
+    /// 再次使用 / 接触一条知识：重要度 +1，刷新衰减锚点，已归档则重新激活
+    Reinforce {
+        doc_id: String,
+        /// 本次强化发生的游戏内时间（不能早于原锚点）
+        #[arg(long)]
+        game_time: i64,
+    },
     /// 更新已有知识的元数据（不改正文；未传字段保持原值）
     Update {
         doc_id: String,
@@ -302,6 +338,18 @@ enum KnowledgeCommand {
         /// 清除有效期上界
         #[arg(long, conflicts_with = "valid_until")]
         clear_valid_until: bool,
+        /// 新重要度 1~5
+        #[arg(long)]
+        importance: Option<u8>,
+        /// 更新固定状态：true / false
+        #[arg(long, value_name = "true|false")]
+        pinned: Option<bool>,
+        /// 手动软归档（不删除，默认检索跳过）
+        #[arg(long, conflicts_with = "activate")]
+        archive: bool,
+        /// 手动重新激活已软归档知识
+        #[arg(long, conflicts_with = "archive")]
+        activate: bool,
         /// 新来源标识
         #[arg(long)]
         source: Option<String>,
@@ -517,6 +565,7 @@ fn run(cli: Cli) -> CliResult {
             risk,
             verify,
             metadata,
+            context_importance,
         } => {
             let metadata = parse_json_input(metadata.as_deref())?;
             let mut opts = StageOptions::default().source(source);
@@ -528,6 +577,9 @@ fn run(cli: Cli) -> CliResult {
             }
             if let Some(metadata) = metadata {
                 opts = opts.metadata(metadata);
+            }
+            if let Some(context_importance) = context_importance {
+                opts = opts.context_importance(context_importance);
             }
             let record = hub.stage(kind, &content, opts)?;
             if as_json {
@@ -752,6 +804,42 @@ fn run(cli: Cli) -> CliResult {
                 Ok(0)
             }
         },
+        Command::Lifecycle {
+            game_time,
+            stale_after,
+            archive_at_or_below,
+            keep_expired,
+        } => {
+            let policy = LifecyclePolicy::new(stale_after)
+                .archive_at_or_below(archive_at_or_below)
+                .archive_expired(!keep_expired);
+            let report = hub.apply_memory_lifecycle(game_time, policy)?;
+            if as_json {
+                return emit_json(&report);
+            }
+            println!(
+                "生命周期清理（game_time={game_time}）：归档知识 {} 条，归档 Episode {} 条，活跃知识 {} 条，活跃 Episode {} 条；跳过 pinned：知识 {} / Episode {}",
+                report.archived_knowledge.len(),
+                report.archived_episodes.len(),
+                report.active_knowledge,
+                report.active_episodes,
+                report.skipped_pinned_knowledge,
+                report.skipped_pinned_episodes
+            );
+            for item in report.archived_knowledge {
+                println!(
+                    "知识 {}：{:?}，有效重要度 {}，衰减周期 {}",
+                    item.id, item.reason, item.effective_importance, item.decay_steps
+                );
+            }
+            for item in report.archived_episodes {
+                println!(
+                    "Episode {}：{:?}，有效重要度 {}，衰减周期 {}",
+                    item.id, item.reason, item.effective_importance, item.decay_steps
+                );
+            }
+            Ok(0)
+        }
         Command::Remember {
             text,
             category,
@@ -759,6 +847,9 @@ fn run(cli: Cli) -> CliResult {
             holder,
             valid_from,
             valid_until,
+            importance,
+            pinned,
+            last_reinforced_at,
             doc_id,
             source,
             provenance,
@@ -770,6 +861,8 @@ fn run(cli: Cli) -> CliResult {
             let mut request = RememberRequest::new(text, category)
                 .verified(verified)
                 .scope(scope)
+                .importance(importance)
+                .pinned(pinned)
                 .confirm(confirm);
             if let Some(holder) = holder {
                 request = request.holder(holder);
@@ -779,6 +872,9 @@ fn run(cli: Cli) -> CliResult {
             }
             if let Some(valid_until) = valid_until {
                 request = request.valid_until(valid_until);
+            }
+            if let Some(last_reinforced_at) = last_reinforced_at {
+                request = request.last_reinforced_at(last_reinforced_at);
             }
             if let Some(doc_id) = doc_id {
                 request = request.doc_id(doc_id);
@@ -863,6 +959,7 @@ fn run(cli: Cli) -> CliResult {
             holders,
             mode,
             as_of,
+            include_archived,
         } => {
             let mut options = SearchOptions::default().mode(mode);
             if let Some(top_k) = top_k {
@@ -873,6 +970,9 @@ fn run(cli: Cli) -> CliResult {
             }
             if let Some(as_of) = as_of {
                 options = options.as_of(as_of);
+            }
+            if include_archived {
+                options = options.include_archived(true);
             }
             let has_view = !scopes.is_empty() || facts || !holders.is_empty();
             if has_view {
@@ -977,6 +1077,21 @@ fn run(cli: Cli) -> CliResult {
                 );
                 Ok(0)
             }
+            KnowledgeCommand::Reinforce { doc_id, game_time } => {
+                let doc = hub.reinforce_knowledge(&doc_id, game_time)?;
+                if as_json {
+                    return emit_json(&doc);
+                }
+                println!(
+                    "已强化知识 {}：importance={}，reinforcement_count={}，status={:?}，revision={}",
+                    doc.doc_id,
+                    doc.importance,
+                    doc.reinforcement_count,
+                    doc.status,
+                    doc.revision
+                );
+                Ok(0)
+            }
             KnowledgeCommand::Update {
                 doc_id,
                 category,
@@ -987,6 +1102,10 @@ fn run(cli: Cli) -> CliResult {
                 valid_until,
                 clear_valid_from,
                 clear_valid_until,
+                importance,
+                pinned,
+                archive,
+                activate,
                 source,
                 provenance,
                 verified,
@@ -1018,6 +1137,17 @@ fn run(cli: Cli) -> CliResult {
                 }
                 if clear_valid_until {
                     update = update.clear_valid_until();
+                }
+                if let Some(importance) = importance {
+                    update = update.importance(importance);
+                }
+                if let Some(pinned) = pinned {
+                    update = update.pinned(pinned);
+                }
+                if archive {
+                    update = update.archive();
+                } else if activate {
+                    update = update.activate();
                 }
                 if let Some(source) = source {
                     update = update.source(source);

@@ -1,7 +1,7 @@
 //! 有上界的上下文窗口。
 //!
 //! - `current_tokens` 是所有条目 token 估算之和，永远不超过 `max_tokens`（恢复超大历史快照除外，见 [`ContextWindow::restore_state`]）；
-//! - 超限时按 `context_eviction_ratio` 淘汰最旧条目；
+//! - 超限时按 `context_eviction_ratio` 淘汰低重要度优先 / 同重要度最旧的条目；
 //! - 单条内容超过整个窗口时截断并追加 `…[truncated]` 标记；
 //! - 上下文状态以 JSON 原子写入 `<workspace>/context_state.json`，进程重启后可恢复。
 
@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{MemoryError, Result};
+use crate::lifecycle::{
+    validate_importance, DEFAULT_MEMORY_IMPORTANCE, MAX_MEMORY_IMPORTANCE, MIN_MEMORY_IMPORTANCE,
+};
 use crate::util;
 
 /// 单条内容被截断时追加的标记。
@@ -30,6 +33,13 @@ pub struct ContextEntry {
     /// 该条目的 token 估算（含换行符）。
     #[serde(default)]
     pub tokens: usize,
+    /// 保留优先级 `1..=5`，默认 3；只影响淘汰顺序，不改变 token 计数或条目顺序。
+    #[serde(default = "default_entry_importance")]
+    pub importance: u8,
+}
+
+fn default_entry_importance() -> u8 {
+    DEFAULT_MEMORY_IMPORTANCE
 }
 
 /// 可序列化的上下文窗口状态（也用于快照里的 `context` 字段）。
@@ -177,7 +187,7 @@ impl ContextWindow {
         self.state.current_tokens = self.state.entries.iter().map(|entry| entry.tokens).sum();
     }
 
-    /// 按比例淘汰最旧条目；没有可淘汰的条目时返回 `false`。
+    /// 按比例淘汰条目：先选低重要度，再在同重要度内选最旧；没有可淘汰的条目时返回 `false`。
     fn evict_once(&mut self) -> bool {
         let len = self.state.entries.len();
         if len == 0 {
@@ -195,13 +205,30 @@ impl ContextWindow {
             return false;
         }
         let remove = len - keep;
-        self.state.entries.drain(0..remove);
+        let mut by_priority: Vec<usize> = (0..len).collect();
+        by_priority.sort_by_key(|&index| (self.state.entries[index].importance, index));
+        let mut removing: Vec<usize> = by_priority[..remove].to_vec();
+        removing.sort_unstable_by(|left, right| right.cmp(left));
+        for index in removing {
+            self.state.entries.remove(index);
+        }
         self.recount();
         true
     }
 
     /// 往上下文窗口追加一条内容；`text` 为空返回 `Ok(false)`。
     pub fn add(&mut self, text: &str, source: &str) -> Result<bool> {
+        self.add_with_importance(text, source, DEFAULT_MEMORY_IMPORTANCE)
+    }
+
+    /// 以指定重要度追加一条上下文内容；低重要度条目会先于高重要度条目被淘汰。
+    pub fn add_with_importance(
+        &mut self,
+        text: &str,
+        source: &str,
+        importance: u8,
+    ) -> Result<bool> {
+        validate_importance(importance)?;
         if text.is_empty() {
             return Ok(false);
         }
@@ -221,6 +248,7 @@ impl ContextWindow {
             source: source.to_string(),
             text: fitted,
             tokens,
+            importance,
         });
         self.state.current_tokens += tokens;
         while self.state.current_tokens > self.max_tokens && self.state.entries.len() > 1 {
@@ -289,6 +317,9 @@ fn normalize_state(mut state: ContextState) -> ContextState {
     state.schema_version = 1;
     for entry in &mut state.entries {
         entry.tokens = entry_tokens(&entry.text);
+        entry.importance = entry
+            .importance
+            .clamp(MIN_MEMORY_IMPORTANCE, MAX_MEMORY_IMPORTANCE);
     }
     state.current_tokens = state.entries.iter().map(|entry| entry.tokens).sum();
     state
@@ -304,6 +335,7 @@ fn state_from_legacy_text(text: &str) -> ContextState {
             source: String::new(),
             text: line.to_string(),
             tokens: entry_tokens(line),
+            importance: DEFAULT_MEMORY_IMPORTANCE,
         })
         .collect::<Vec<_>>();
     let current_tokens = entries.iter().map(|entry| entry.tokens).sum();
