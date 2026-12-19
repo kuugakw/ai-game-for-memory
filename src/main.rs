@@ -8,9 +8,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use ai_game_for_memory::{
-    ArchiveCategory, BehaviorStatus, CoarseType, DecisionRequest, KnowledgeUpdate, KnowledgeView,
-    LifecyclePolicy, MemoryError, MemoryHub, MemoryRestoreOptions, Provenance, RememberRequest,
-    RememberStatus, RiskLevel, SearchMode, SearchOptions, StageOptions, VerifyStatus,
+    ArchiveCategory, AssociationOptions, BehaviorStatus, CoarseType, ConceptRequest,
+    DecisionRequest, KnowledgeUpdate, KnowledgeView, LifecyclePolicy, MemoryError, MemoryHub,
+    MemoryRestoreOptions, Provenance, RelationRequest, RememberRequest, RememberStatus, RiskLevel,
+    SearchMode, SearchOptions, StageOptions, VerifyStatus,
 };
 
 #[derive(Parser, Debug)]
@@ -98,6 +99,11 @@ enum Command {
         #[arg(long)]
         keep_expired: bool,
     },
+    /// 概念关系图：概念节点、有类型关系与多跳知识联想
+    Graph {
+        #[command(subcommand)]
+        command: GraphCommand,
+    },
     /// 写入一条知识（默认是未确认的模型自述，相似内容会要求确认）
     Remember {
         /// 知识正文
@@ -129,6 +135,9 @@ enum Command {
         /// 显式 doc_id
         #[arg(long)]
         doc_id: Option<String>,
+        /// 关联概念 ID，可重复
+        #[arg(long = "concept", value_name = "CONCEPT_ID")]
+        concepts: Vec<String>,
         /// 来源标识
         #[arg(long)]
         source: Option<String>,
@@ -282,6 +291,88 @@ enum CheckpointCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum GraphCommand {
+    /// 概念节点操作
+    Concept {
+        #[command(subcommand)]
+        command: ConceptCommand,
+    },
+    /// 列出全部概念
+    Concepts,
+    /// 列出全部关系
+    Relations,
+    /// 新增关系，或更新同一 (from, kind, to) 的权重 / 备注
+    Relate {
+        from: String,
+        to: String,
+        kind: String,
+        /// 关联强度 (0, 1]
+        #[arg(long, default_value_t = 1.0)]
+        weight: f64,
+        /// 备注
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// 按精确 relation_id 删除关系
+    Unrelate { relation_id: String },
+    /// 从文本 / 显式种子做多跳概念联想，并返回被概念关联的知识
+    Associate {
+        /// 匹配概念名 / 别名 / 描述的文本
+        query: String,
+        /// 最大跳数 1~8
+        #[arg(long, default_value_t = 2)]
+        max_hops: usize,
+        /// 最多返回多少条关联知识
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        /// 每跳衰减因子 (0, 1]
+        #[arg(long, default_value_t = 0.5)]
+        hop_decay: f64,
+        /// 路径分数剪枝下限 [0, 1]
+        #[arg(long, default_value_t = 0.05)]
+        min_score: f64,
+        /// 只沿这些关系类型遍历，可重复
+        #[arg(long = "relation-kind", value_name = "KIND")]
+        relation_kinds: Vec<String>,
+        /// 显式种子概念 ID，可重复
+        #[arg(long = "seed", value_name = "CONCEPT_ID")]
+        seeds: Vec<String>,
+        /// 只返回该游戏时间点有效的知识
+        #[arg(long)]
+        as_of: Option<i64>,
+        /// 包含已软归档知识
+        #[arg(long)]
+        include_archived: bool,
+        /// 限定关联知识的作用域，可重复
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// 关联知识只包含客观事实
+        #[arg(long)]
+        facts: bool,
+        /// 关联知识包含指定角色的信念，可重复
+        #[arg(long = "holder", value_name = "HOLDER")]
+        holders: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConceptCommand {
+    /// 创建或完整替换一个概念
+    Add {
+        concept_id: String,
+        name: String,
+        /// 别名，可重复
+        #[arg(long = "alias", value_name = "ALIAS")]
+        aliases: Vec<String>,
+        /// 描述（参与种子匹配）
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// 删除概念并级联删除相关关系
+    Remove { concept_id: String },
+}
+
+#[derive(Subcommand, Debug)]
 enum KnowledgeCommand {
     /// 列出知识
     List {
@@ -371,6 +462,12 @@ enum KnowledgeCommand {
         /// 清空标签
         #[arg(long, conflicts_with = "tags")]
         clear_tags: bool,
+        /// 完整替换关联概念 ID，可重复
+        #[arg(long = "concept", value_name = "CONCEPT_ID")]
+        concepts: Vec<String>,
+        /// 清空关联概念引用（不删除概念节点）
+        #[arg(long, conflicts_with = "concepts")]
+        clear_concepts: bool,
     },
     /// 删除一条知识
     Remove { doc_id: String },
@@ -840,6 +937,184 @@ fn run(cli: Cli) -> CliResult {
             }
             Ok(0)
         }
+        Command::Graph { command } => match command {
+            GraphCommand::Concept { command } => match command {
+                ConceptCommand::Add {
+                    concept_id,
+                    name,
+                    aliases,
+                    description,
+                } => {
+                    let mut request = ConceptRequest::new(concept_id, name).aliases(aliases);
+                    if let Some(description) = description {
+                        request = request.description(description);
+                    }
+                    let concept = hub.upsert_concept(request)?;
+                    if as_json {
+                        return emit_json(&concept);
+                    }
+                    println!(
+                        "已保存概念 {}：{}（别名 {:?}）",
+                        concept.concept_id, concept.name, concept.aliases
+                    );
+                    Ok(0)
+                }
+                ConceptCommand::Remove { concept_id } => {
+                    if !hub.remove_concept(&concept_id)? {
+                        return Err(Box::new(MemoryError::NotFound(format!(
+                            "概念不存在: {concept_id}"
+                        ))));
+                    }
+                    if as_json {
+                        return emit_json(&json!({
+                            "deleted": true,
+                            "concept_id": concept_id,
+                        }));
+                    }
+                    println!("已删除概念 {concept_id}（相关关系已级联删除）");
+                    Ok(0)
+                }
+            },
+            GraphCommand::Concepts => {
+                let concepts = hub.list_concepts();
+                if as_json {
+                    return emit_json(&concepts);
+                }
+                if concepts.is_empty() {
+                    println!("（没有概念）");
+                }
+                for concept in concepts {
+                    println!(
+                        "{}  name={}  aliases={:?}",
+                        concept.concept_id, concept.name, concept.aliases
+                    );
+                }
+                Ok(0)
+            }
+            GraphCommand::Relations => {
+                let relations = hub.list_relations();
+                if as_json {
+                    return emit_json(&relations);
+                }
+                if relations.is_empty() {
+                    println!("（没有概念关系）");
+                }
+                for relation in relations {
+                    println!(
+                        "{}  {} -[{} {:.3}]-> {}",
+                        relation.relation_id,
+                        relation.from,
+                        relation.kind,
+                        relation.weight,
+                        relation.to
+                    );
+                }
+                Ok(0)
+            }
+            GraphCommand::Relate {
+                from,
+                to,
+                kind,
+                weight,
+                note,
+            } => {
+                let mut request = RelationRequest::new(from, to, kind).weight(weight);
+                if let Some(note) = note {
+                    request = request.note(note);
+                }
+                let relation = hub.relate_concepts(request)?;
+                if as_json {
+                    return emit_json(&relation);
+                }
+                println!(
+                    "已保存关系 {}：{} -[{} {:.3}]-> {}",
+                    relation.relation_id,
+                    relation.from,
+                    relation.kind,
+                    relation.weight,
+                    relation.to
+                );
+                Ok(0)
+            }
+            GraphCommand::Unrelate { relation_id } => {
+                if !hub.unrelate(&relation_id)? {
+                    return Err(Box::new(MemoryError::NotFound(format!(
+                        "关系不存在: {relation_id}"
+                    ))));
+                }
+                if as_json {
+                    return emit_json(&json!({
+                        "deleted": true,
+                        "relation_id": relation_id,
+                    }));
+                }
+                println!("已删除关系 {relation_id}");
+                Ok(0)
+            }
+            GraphCommand::Associate {
+                query,
+                max_hops,
+                top_k,
+                hop_decay,
+                min_score,
+                relation_kinds,
+                seeds,
+                as_of,
+                include_archived,
+                scopes,
+                facts,
+                holders,
+            } => {
+                let mut options = AssociationOptions::new()
+                    .max_hops(max_hops)
+                    .top_k(top_k)
+                    .hop_decay(hop_decay)
+                    .min_score(min_score)
+                    .relation_kinds(relation_kinds)
+                    .seeds(seeds)
+                    .include_archived(include_archived);
+                if let Some(as_of) = as_of {
+                    options = options.as_of(as_of);
+                }
+                if !scopes.is_empty() || facts || !holders.is_empty() {
+                    let mut view = KnowledgeView::new();
+                    if !scopes.is_empty() {
+                        view = view.scopes(scopes);
+                    }
+                    if facts {
+                        view = view.facts();
+                    }
+                    for holder in holders {
+                        view = view.holder(holder);
+                    }
+                    options = options.view(view);
+                }
+                let result = hub.associate(&query, &options)?;
+                if as_json {
+                    return emit_json(&result);
+                }
+                println!("种子概念：{:?}", result.seed_concepts);
+                for hit in result.concepts {
+                    println!(
+                        "概念 {}  score={:.4}  hops={}  path={}",
+                        hit.concept.concept_id,
+                        hit.score,
+                        hit.hops,
+                        hit.path.join(" → ")
+                    );
+                }
+                for item in result.knowledge {
+                    println!(
+                        "关联知识 {}  score={:.4}  concepts={:?}  :: {}",
+                        item.doc.doc_id,
+                        item.score,
+                        item.matched_concepts,
+                        item.doc.text.replace('\n', " ⏎ ")
+                    );
+                }
+                Ok(0)
+            }
+        },
         Command::Remember {
             text,
             category,
@@ -851,6 +1126,7 @@ fn run(cli: Cli) -> CliResult {
             pinned,
             last_reinforced_at,
             doc_id,
+            concepts,
             source,
             provenance,
             verified,
@@ -890,6 +1166,9 @@ fn run(cli: Cli) -> CliResult {
             }
             for tag in tags {
                 request = request.tag(tag);
+            }
+            for concept in concepts {
+                request = request.concept(concept);
             }
             let result = hub.remember(request)?;
             if as_json {
@@ -1113,6 +1392,8 @@ fn run(cli: Cli) -> CliResult {
                 clear_confidence,
                 tags,
                 clear_tags,
+                concepts,
+                clear_concepts,
             } => {
                 let mut update = KnowledgeUpdate::new();
                 if let Some(category) = category {
@@ -1168,6 +1449,11 @@ fn run(cli: Cli) -> CliResult {
                     update = update.tags(Vec::<String>::new());
                 } else if !tags.is_empty() {
                     update = update.tags(tags);
+                }
+                if clear_concepts {
+                    update = update.clear_concepts();
+                } else if !concepts.is_empty() {
+                    update = update.concepts(concepts);
                 }
                 let doc = hub.update_knowledge_metadata(&doc_id, update)?;
                 if as_json {
@@ -1388,6 +1674,7 @@ fn run(cli: Cli) -> CliResult {
             println!("知识分类统计: {:?}", report.knowledge_category_stats);
             println!("事件记忆: {}", report.episodes);
             println!("全量记忆检查点: {}", report.memory_checkpoints);
+            println!("概念 / 关系: {} / {}", report.concepts, report.relations);
             println!(
                 "上下文: {}/{} tokens；快照数: {}",
                 report.context_info.current_tokens,
@@ -1414,6 +1701,7 @@ fn run(cli: Cli) -> CliResult {
                 "全量记忆检查点: {}；时间线分支: {}（当前 {}）",
                 stats.memory_checkpoints, stats.memory_branches, stats.memory_branch
             );
+            println!("概念 / 关系: {} / {}", stats.concepts, stats.relations);
             println!("行为模式: {}", stats.behaviors);
             println!(
                 "上下文: {}/{} tokens（{} 条）",

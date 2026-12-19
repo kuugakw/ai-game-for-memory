@@ -1,11 +1,12 @@
 //! `MemoryHub`：整个记忆引擎的统一入口。
 //!
-//! 它协调九个子系统：
+//! 它协调十个子系统：
 //! - [`StagingLog`] 临时流水
 //! - [`ArchivalStore`] 分类归档
 //! - [`SnapshotStore`] 精确状态快照
 //! - [`KnowledgeStore`] 知识库 + 本地检索
 //! - [`crate::episode::EpisodeStore`] 游戏事件记忆（Episode）
+//! - [`GraphStore`] 概念关系图与多跳知识联想
 //! - [`crate::checkpoint::MemoryCheckpointStore`] 全量记忆检查点与时间线分支
 //! - [`DecisionStore`] 决策审查
 //! - [`BehaviorStore`] 行为三态
@@ -34,6 +35,10 @@ use crate::decision::{DecisionRequest, DecisionReview, DecisionStore};
 use crate::doctor::DoctorReport;
 use crate::episode::{Episode, EpisodeHit, EpisodeRequest, EpisodeSearchOptions, EpisodeStore};
 use crate::error::{MemoryError, Result};
+use crate::graph::{
+    AssociatedKnowledge, AssociationOptions, AssociationResult, Concept, ConceptRequest,
+    GraphStore, Relation, RelationRequest,
+};
 use crate::knowledge::{
     KnowledgeDoc, KnowledgeStore, KnowledgeUpdate, KnowledgeView, RememberRequest, RememberResult,
     RememberStatus, SearchHit, SearchOptions,
@@ -51,7 +56,7 @@ use crate::util;
 
 /// 当前磁盘格式版本；出现在 `<workspace>/meta.json`。
 ///
-/// 未发布的版本 2 新增 `episodes/`、知识视角字段与 `checkpoints/`；旧版本二进制不识别它们。
+/// 未发布的版本 2 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`；旧版本二进制不识别它们。
 /// 打开版本 1 的 workspace 成功后会把 `meta.json` 升级到版本 2，从而阻止旧二进制继续写入同一个 workspace。
 pub const SCHEMA_VERSION: u64 = 2;
 /// 磁盘格式的标识名。
@@ -61,12 +66,13 @@ const CLEAR_TX_DIR: &str = ".agfm-clear-tx";
 const CLEAR_TX_FORMAT: &str = "agfm-clear-transaction";
 const CLEAR_TX_VERSION: u32 = 1;
 /// clear_all 纳入同一事务的路径（相对 workspace）。meta.json 与文件锁不在其中。
-const CLEAR_TARGETS: [&str; 10] = [
+const CLEAR_TARGETS: [&str; 11] = [
     "staging",
     "archival",
     "snapshots",
     "knowledge",
     "episodes",
+    "relations",
     "workflow/behaviors",
     "workflow/reviews",
     "workflow/transitions.log",
@@ -218,6 +224,10 @@ pub struct CleanupReport {
     pub snapshots: usize,
     /// 当前全量记忆检查点数量。
     pub memory_checkpoints: usize,
+    /// 当前概念节点数量。
+    pub concepts: usize,
+    /// 当前关系数量。
+    pub relations: usize,
 }
 
 /// `MemoryHub::stats` 的总体统计。
@@ -251,6 +261,10 @@ pub struct HubStats {
     pub memory_branches: usize,
     /// 当前活动记忆分支。
     pub memory_branch: String,
+    /// 知识图谱概念节点数量。
+    pub concepts: usize,
+    /// 知识图谱关系数量。
+    pub relations: usize,
 }
 
 /// 分层记忆引擎的统一入口。
@@ -263,6 +277,7 @@ pub struct MemoryHub {
     snapshots: SnapshotStore,
     knowledge: KnowledgeStore,
     episodes: EpisodeStore,
+    graph: GraphStore,
     checkpoints: MemoryCheckpointStore,
     decisions: DecisionStore,
     behaviors: BehaviorStore,
@@ -275,6 +290,7 @@ struct LoadedStores {
     snapshots: SnapshotStore,
     knowledge: KnowledgeStore,
     episodes: EpisodeStore,
+    graph: GraphStore,
     decisions: DecisionStore,
     behaviors: BehaviorStore,
     context: ContextWindow,
@@ -293,6 +309,7 @@ impl LoadedStores {
                 config.hybrid_vector_weight,
             )?,
             episodes: EpisodeStore::new(workspace)?,
+            graph: GraphStore::new(workspace)?,
             decisions: DecisionStore::new(workspace, config.review_high_risk_only)?,
             behaviors: BehaviorStore::new(workspace)?,
             context: ContextWindow::open(
@@ -380,6 +397,7 @@ impl MemoryHub {
             snapshots: loaded.snapshots,
             knowledge: loaded.knowledge,
             episodes: loaded.episodes,
+            graph: loaded.graph,
             checkpoints,
             decisions: loaded.decisions,
             behaviors: loaded.behaviors,
@@ -806,6 +824,115 @@ impl MemoryHub {
     }
 
     // ------------------------------------------------------------------
+    // 概念关系图与多跳知识联想
+    // ------------------------------------------------------------------
+
+    /// 创建或完整替换一个概念节点。
+    pub fn upsert_concept(&mut self, request: ConceptRequest) -> Result<Concept> {
+        self.graph.upsert_concept(request)
+    }
+
+    /// 按 ID 获取概念。
+    pub fn get_concept(&self, concept_id: &str) -> Option<&Concept> {
+        self.graph.get_concept(concept_id)
+    }
+
+    /// 列出全部概念，按 ID 排序。
+    pub fn list_concepts(&self) -> Vec<Concept> {
+        self.graph.list_concepts()
+    }
+
+    /// 删除概念并级联删除所有引用它的关系；知识卡片上的概念引用保留为不可达字符串。
+    pub fn remove_concept(&mut self, concept_id: &str) -> Result<bool> {
+        self.graph.remove_concept(concept_id)
+    }
+
+    /// 新增关系，或更新同一 `(from, kind, to)` 三元组的权重 / 备注。
+    pub fn relate_concepts(&mut self, request: RelationRequest) -> Result<Relation> {
+        self.graph.relate(request)
+    }
+
+    /// 按精确 relation_id 删除关系。
+    pub fn unrelate(&mut self, relation_id: &str) -> Result<bool> {
+        self.graph.unrelate(relation_id)
+    }
+
+    /// 列出全部关系，按 relation_id 排序。
+    pub fn list_relations(&self) -> Vec<Relation> {
+        self.graph.list_relations()
+    }
+
+    /// 从查询文本（匹配概念名 / 别名 / 描述）或显式种子出发，沿关系做有界多跳联想。
+    ///
+    /// 概念图本身是全局的；最终知识按可选 `KnowledgeView`、`as_of` 与 `include_archived`
+    /// 过滤。每条知识分数取其引用且已到达概念的最高路径分数，结果按分数降序、ID 升序。
+    pub fn associate(
+        &self,
+        query: &str,
+        options: &AssociationOptions,
+    ) -> Result<AssociationResult> {
+        let graph = self.graph.associate(query, options)?;
+        let mut knowledge = Vec::new();
+        for doc in self.knowledge.list(None) {
+            if !options.include_archived && doc.status != LifecycleStatus::Active {
+                continue;
+            }
+            if options
+                .as_of
+                .is_some_and(|game_time| !doc.is_valid_at(game_time))
+            {
+                continue;
+            }
+            if options
+                .view
+                .as_ref()
+                .is_some_and(|view| !view.matches(&doc))
+            {
+                continue;
+            }
+            let mut matched: Vec<(String, f64)> = doc
+                .concepts
+                .iter()
+                .filter_map(|concept_id| {
+                    graph
+                        .concepts
+                        .iter()
+                        .find(|hit| hit.concept.concept_id == *concept_id)
+                        .map(|hit| (concept_id.clone(), hit.score))
+                })
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            matched.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            let score = matched[0].1;
+            knowledge.push(AssociatedKnowledge {
+                doc,
+                score,
+                matched_concepts: matched.into_iter().map(|(id, _)| id).collect(),
+            });
+        }
+        knowledge.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.doc.doc_id.cmp(&right.doc.doc_id))
+        });
+        knowledge.truncate(options.top_k);
+        Ok(AssociationResult {
+            query: graph.query,
+            seed_concepts: graph.seed_concepts,
+            concepts: graph.concepts,
+            knowledge,
+        })
+    }
+
+    // ------------------------------------------------------------------
     // 游戏事件记忆（Episode）
     // ------------------------------------------------------------------
 
@@ -1115,6 +1242,8 @@ impl MemoryHub {
         let context_info = self.context_info();
         let snapshots = self.list_snapshots()?.len();
         let memory_checkpoints = self.checkpoints.len();
+        let concepts = self.graph.list_concepts().len();
+        let relations = self.graph.list_relations().len();
         Ok(CleanupReport {
             archival,
             expired_staging_removed,
@@ -1124,6 +1253,8 @@ impl MemoryHub {
             context_info,
             snapshots,
             memory_checkpoints,
+            concepts,
+            relations,
         })
     }
 
@@ -1220,6 +1351,7 @@ impl MemoryHub {
         self.archival.reset_after_clear();
         self.knowledge.reset_after_clear();
         self.episodes.reset_after_clear();
+        self.graph.reset_after_clear();
         self.checkpoints.reset_after_clear();
         self.behaviors.reset_after_clear();
         self.context.reset_after_clear();
@@ -1229,6 +1361,7 @@ impl MemoryHub {
             "snapshots",
             "knowledge",
             "episodes",
+            "relations",
             "checkpoints",
             "workflow/behaviors",
             "workflow/reviews",
@@ -1274,6 +1407,8 @@ impl MemoryHub {
             memory_checkpoints: self.checkpoints.len(),
             memory_branches: self.checkpoints.branches().len(),
             memory_branch: self.checkpoints.active_branch().to_string(),
+            concepts: self.graph.list_concepts().len(),
+            relations: self.graph.list_relations().len(),
         })
     }
 

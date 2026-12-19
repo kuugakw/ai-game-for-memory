@@ -15,7 +15,7 @@
 
 > 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 >
-> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、重要度生命周期与软归档、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
+> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、重要度生命周期与软归档、概念关系图与多跳联想、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
 
 ---
 
@@ -32,6 +32,7 @@ MemoryHub（Rust 库 / agfm CLI）
    ├── 分类归档 archival  按粗分类整理后的档案（幂等、可重放）
    ├── 快照 snapshots     宿主 state + 可选上下文；不覆盖知识 / 归档等其它层
    ├── 知识库 knowledge   世界事实、NPC 设定、角色信念……带 scope / holder，可检索、可审查、可更新
+   ├── 概念关系图 relations 概念节点 + 有类型 / 权重的边；知识引用概念，可做有界多跳联想
    ├── 事件 memory episodes 谁在何时何地做了什么：游戏时间、参与者、地点与重要度，可检索、可巩固为知识
    ├── 全量记忆检查点 checkpoints 全部业务层的一致存档；可回退或从旧存档开独立分支
    ├── 决策审查 decisions 高风险动作的正反合 + 可逆性 / 恢复路径闸门
@@ -54,7 +55,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 147 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 151 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -236,7 +237,7 @@ agfm -w save_001_memory doctor
 
 ---
 
-## 九层能力
+## 十层能力
 
 | 层 | 磁盘位置 | 作用 |
 |---|---|---|
@@ -245,6 +246,7 @@ agfm -w save_001_memory doctor
 | 快照 | `snapshots/<id>.json` | 调用方 JSON state + 可选上下文；只恢复这两项，**不是全量记忆回滚** |
 | 全量检查点 | `checkpoints/<checkpoint_id>/{manifest.json,data/...}` | 带逐文件 SHA-256 清单的完整业务副本 + 分支 / 父指针；可恢复与分叉 |
 | 知识库 | `knowledge/<stem>_<hash>.json` | 一条一句的结构化知识；JSON 是唯一事实来源 |
+| 概念关系图 | `relations/graph.json` | 概念节点、有类型 / 权重关系、别名词表；知识用 `concepts` 引用概念 |
 | 游戏事件 | `episodes/<stem>_<hash>.json` | 游戏时间、作用域、参与者、地点、重要度；可检索并可巩固为知识证据 |
 | 决策 | `workflow/reviews/<decision_id>.json` | 正反理由、可逆性声明、结论与审计 |
 | 行为三态 | `workflow/behaviors/<stem>_<hash>.json` | `in_progress / done / retired` + `transitions.log` |
@@ -296,7 +298,7 @@ assert_eq!(report.branch, "what-if");
 // report.safety_checkpoint 是自动保存在原分支的“恢复前状态”。
 ```
 
-- **与 `snapshot` 的区别**：`create_memory_checkpoint(name, message)` 复制 `staging/`、`archival/`、`snapshots/`、`knowledge/`、`episodes/`、`workflow/behaviors/`、`workflow/reviews/`、`workflow/transitions.log`、`context_state.json` 的全部文件；不包含 `checkpoints/` 自己、`meta.json`、文件锁和事务目录。它是显式全量存档，避免“HP 回来了但宝箱知识、行为、归档还在”的跨时间线泄漏。
+- **与 `snapshot` 的区别**：`create_memory_checkpoint(name, message)` 复制 `staging/`、`archival/`、`snapshots/`、`knowledge/`、`episodes/`、`relations/`、`workflow/behaviors/`、`workflow/reviews/`、`workflow/transitions.log`、`context_state.json` 的全部文件；不包含 `checkpoints/` 自己、`meta.json`、文件锁和事务目录。它是显式全量存档，避免“HP 回来了但宝箱知识、行为、归档还在”的跨时间线泄漏。
 - **不可变内容**：每次创建一个 `checkpoints/ckpt_<8位序号>_<16hex>/`，`data/` 是业务文件完整副本，`manifest.json` 记录名称、分支、父检查点、序号、时间、备注、文件数 / 字节数和每个文件的 SHA-256。创建先写隐藏临时目录再 rename；检查点不修改、不与旧快照共用目录。名称可以重复，按名称查找取最新序号；ID 唯一。**不做增量 / 去重 / 压缩**，每个检查点占完整状态大小的空间。
 - **自动保护**：`restore_memory_checkpoint` 默认先在当前分支保存 `before-restore-<目标名>`，然后恢复目标。返回 `MemoryRestoreReport { checkpoint_id, previous_branch, branch, safety_checkpoint, files_restored, bytes_restored }`。`MemoryRestoreOptions::new().save_current(false)` 可关闭自动保护，代价是当前状态不再有临时回退副本。
 - **回退 / 切换与分叉**：`MemoryRestoreOptions::new()`（`branch=None`）把目标检查点所属分支的头移回该目标并切换过去；同分支更晚的检查点仍保留，可按 ID 再恢复。`.branch("what-if")` 则从目标状态建立并切到**尚不存在**的新分支，原分支及后续检查点不动。要切回已有分支，就恢复该分支上的目标检查点。`list_memory_branches()` 返回 `{ name, active, head_checkpoint_id, forked_from_checkpoint_id, created_at }`；`current_memory_branch()` 查看活动分支。**没有合并 / rebase / cherry-pick**。
@@ -394,7 +396,7 @@ let at_five = hub.search("东门", &SearchOptions::default().as_of(5))?;
 
 正文没变但元数据要改时，用独立入口 `hub.update_knowledge_metadata(doc_id, KnowledgeUpdate::new()...)`：
 
-- 可更新 `category / scope / holder / valid_from / valid_until / importance / pinned / status / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；`.archive()` / `.activate()` 手动软归档 / 重新激活，`.importance(1..=5)` / `.pinned(bool)` 直接调整生命周期字段；
+- 可更新 `category / scope / holder / valid_from / valid_until / importance / pinned / status / concepts / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；`.archive()` / `.activate()` 手动软归档 / 重新激活，`.importance(1..=5)` / `.pinned(bool)` 直接调整生命周期字段；`.concepts([...])` 完整替换概念引用、`.clear_concepts()` 清空；
 - `clear_holder()` 把角色信念变为客观事实；`clear_confidence()`、`tags([])`、`evidence(vec![])`、`clear_vector()` 用于显式清空其它可选值；
 - `clear_valid_from()` / `clear_valid_until()` 清除单个时间端点；设置后仍要求开始不晚于结束；共享同一同文时间槽的移动也会拒绝；
 - 没有实际变化时原样返回且不增加 `revision`；有变化时原子写回、`revision + 1`、追加一条
@@ -513,7 +515,7 @@ hub.remember_from_episode(
 - **BM25**：IDF 使用整个语料（分类过滤只限制候选，不改变 IDF）；文档长度 = 所有索引 token 数（含标签 / 分类）；
 - **哈希向量**：128 维，token 的 CRC32 取模落到某一维，词频累加后 L2 归一化；本质是词袋哈希向量，**不是语义 embedding**。同一段文本在任何进程 / 平台都得到同一向量；
 - **防碰撞误命中**：哈希向量通道只给“与查询至少共享一个 token”的文档打非零分；没有共同词的查询在所有模式都返回空；
-- **可信度加权**：各通道原始得分排名后，最终 `score` 再乘 trust 权重；命中返回 `score / bm25_score / vector_score / bm25_rank / vector_rank / trust_weight / verified / provenance / category / scope / holder（若有）/ valid_from / valid_until / importance / pinned / status / snippet / text`。`SearchOptions::view(KnowledgeView)` 只限制参与候选的作用域与事实 / 信念持有者，`as_of` / `include_archived` 同样只筛候选，不改变索引内容与语料级 IDF；重要度也不自动加权；
+- **可信度加权**：各通道原始得分排名后，最终 `score` 再乘 trust 权重；命中返回 `score / bm25_score / vector_score / bm25_rank / vector_rank / trust_weight / verified / provenance / category / scope / holder（若有）/ valid_from / valid_until / importance / pinned / status / concepts / snippet / text`。`SearchOptions::view(KnowledgeView)` 只限制参与候选的作用域与事实 / 信念持有者，`as_of` / `include_archived` 同样只筛候选，不改变索引内容与语料级 IDF；重要度也不自动加权；
 - **摘要片段**：`snippet` 是围绕最佳命中 token 的约 160 字符窗口（超长加 `…`），全文仍在 `text`；
 - **外部 embedding**：`RememberRequest::vector(vec![...])` 存的向量只与 `SearchOptions::query_vector(...)` 的查询在向量通道比较；没有 `query_vector` 时这些文档不参与向量通道。一个知识库只接受一种外部向量维度：写入维度不一致的第二个向量会返回 `InvalidInput`；查询向量也必须是同维度的非空有限数字列表（不比较部分维度）。同一空间内仍请使用同一模型；
 - 结果只保留分数 > 0 的文档，按 `score` 降序（同分按 `doc_id`）；空 / 纯标点查询返回空；`top_k` 默认取 `rag_top_k`，显式传 0 返回 `InvalidInput`；
@@ -590,6 +592,17 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **CLI**：`lifecycle <game_time> --stale-after N [--archive-at-or-below N] [--keep-expired]`；`remember --importance N [--pinned] [--last-reinforced-at T]`；`recall --include-archived`；`knowledge update --importance N --pinned true|false --archive|--activate`；`knowledge reinforce <doc_id> --game-time T`。新增 `examples/game_lifecycle.rs`。
 - **边界**：这是宿主驱动的“保留 / 衰减 / 不破坏性归档”；没有后台定时任务、自动删除、自动摘要 / 自动把 Episode 巩固为知识、跨 Store 的批量事务或动态 BM25 加权。一次清理按单个文档原子写盘，若中途 I/O 失败可能已有部分条目归档（已写的各自完整，重试幂等：已归档不再处理）。
 
+### 12. 概念关系图与多跳联想（游戏线新增）
+
+- **概念节点**：`Concept { concept_id, name, aliases, description, created_at, updated_at }`。`ConceptRequest::new(id, name).alias(...).description(...)` 经 `upsert_concept` 创建或完整替换；同一 ID 保留 `created_at`，别名按规范形式去重。`get_concept / list_concepts / remove_concept` 可读 / 删。
+- **有类型、有方向、有权重的关系**：`Relation { relation_id, from, to, kind, weight, note, ... }`。`RelationRequest::new(from, to, kind).weight(0.8).note(...)` 经 `relate_concepts` 写入；`kind` 是宿主自定义非空类型（如 `holds / unlocks / located_in / rival_of`），`weight` 为 `(0, 1]` 默认 1。相同 `(from, kind, to)` 的 ID 稳定并更新权重 / 备注，不会重复建边。未知端点返回 `NotFound`，自环 / 空类型 / 非法权重返回 `InvalidInput`；`unrelate(relation_id)` 精确删除。
+- **知识——概念引用**：`KnowledgeDoc.concepts: Vec<String>`（旧卡片缺省为空）；`RememberRequest::new(...).concept("alice")` 或 `.concepts([...])`，`KnowledgeUpdate::new().concepts([...])` 完整替换、`.clear_concepts()` 清空；搜索命中 `SearchHit.concepts` 同样返回。引用不要求概念已存在，未知引用不参与联想。删除概念会级联删除相关**关系**，但不会改写知识卡片上的字符串引用（它们只是变为不可达）。
+- **多跳联想**：`hub.associate(query, &AssociationOptions::new())`。查询文本匹配概念 ID、名称、别名、描述的规范相等 / 包含，或词元全包含；`.seed("concept_id")` 可直接给种子（分数 1.0，未知种子返回 `NotFound`）。遍历从种子出发，对允许 `relation_kinds` 的边**按方向可用于双向关联**（`from` 或 `to` 都能走向另一端），最多 `max_hops`（1..=8，默认 2）；每跳乘 `weight × hop_decay`（默认 0.5）并剪掉低于 `min_score`（默认 0.05）的分支，环不会无限扩展也不重复更新更差路径。
+- **可解释结果**：`AssociationResult { query, seed_concepts, concepts, knowledge }`。`ConceptHit` 带最佳 `score / hops / path`（路径含种子到目标）；`AssociatedKnowledge` 用最高命中概念分数给知识打分，带 `matched_concepts`。知识按分数降序、ID 升序，`top_k` 默认 10。默认只返回 Active、未过期的关联知识；支持 `.as_of(game_time)`、`.include_archived(true)`、`.view(KnowledgeView)` 复用既有作用域 / 持有者视角。概念图本身是全局的，视角只过滤最终知识，不是 ACL。
+- **持久化与一致性**：所有概念 / 关系在 `relations/graph.json`（含 format/version），整个图一次原子替换；写入失败不改内存。它在 `clear_all` 与全量 Memory checkpoint 中（checkpoint 的 `data/` 会带 `relations/graph.json`）；`doctor()` 的 `relations` 层校验格式、概念 ID / 名称及每条关系的端点 / 权重 / 类型。损坏图文件在打开时返回 `Corrupt`，不会当作空图覆盖。`stats / full_cleanup` 报告概念 / 关系数。
+- **CLI 与示例**：`agfm graph concept add <id> <name> [--alias ...] [--description ...]`、`concept remove <id>`、`concepts`、`relations`、`relate <from> <to> <kind> [--weight W] [--note ...]`、`unrelate <relation_id>`、`associate <query> [--max-hops N] [--top-k N] [--hop-decay X] [--min-score X] [--relation-kind K]... [--seed ID]... [--as-of T] [--include-archived] [--scope S]... [--facts] [--holder H]...`。`remember / knowledge update` 新增可重复 `--concept`，update 有 `--clear-concepts`。新增 `examples/game_graph.rs`。
+- **边界**：这是显式写入的轻量图，不做 LLM / 规则自动抽概念或自动建边，不做向量图上检索、关系类型推理（例如不自动从 `holds` 推出“有权使用”）、负权重 / 抑制边或跨工作区同步。联想返回知识而不直接返回 Episode；多跳是图路径发现，不是生成式推理。
+
 ---
 
 ## 配置
@@ -643,6 +656,8 @@ my_workspace/
 │   └── k_921036f3a1b2_3f6a1c2d.json
 ├── episodes/
 │   └── evt_tavern_promise_<hash>.json
+├── relations/
+│   └── graph.json                 # 概念节点 + 有类型/权重关系（含 format/version）
 ├── checkpoints/
 │   ├── registry.json             # 活动分支 / 各分支头 / 下一个序号
 │   └── ckpt_00000001_<16hex>/
@@ -656,15 +671,15 @@ my_workspace/
 
 **保证**
 
-- 所有整文件 JSON 状态（meta / context / 知识 / 事件 / 快照 / 行为 / 决策审查 / 检查点 manifest 与分支注册表）通过临时文件 + `sync_all` + rename 原子替换；检查点数据文件也逐个原子写入临时目录后再整体 rename 为正式检查点；
+- 所有整文件 JSON 状态（meta / context / 知识 / 事件 / 概念图 / 快照 / 行为 / 决策审查 / 检查点 manifest 与分支注册表）通过临时文件 + `sync_all` + rename 原子替换；检查点数据文件也逐个原子写入临时目录后再整体 rename 为正式检查点；
 - 内存状态在写盘失败时回滚：`ContextWindow` 的 `add / clear / restore_*` 失败不留下幽灵条目；`remove_knowledge` 删除失败时保持内存与磁盘一致；`clear_context` 清空失败时会回滚本次自动快照；行为状态变化先把 pending 迁移意图写入行为 JSON，再追加带同一 `transition_id` 的 `transitions.log` 行，最后清除 pending；普通失败会撤销刚发布的状态，进程中断则由下次打开补齐或清理日志；
 - 同一个 workspace 只能被一个 `MemoryHub` 实例打开（同进程 / 跨进程）：打开时对 `.agfm.lock` 取操作系统级独占锁，拿不到返回 `MemoryError::Locked`；进程崩溃由操作系统自动释放锁；
 - 流水与归档的 JSONL 追加是“写入 + flush”；单行坏数据被读取时跳过，`doctor()` 可查；重新打开会修复被截断的行尾；
 - `full_cleanup()` 先归档；本次归档有 `failed` 条目（包括无法解析的坏行）时跳过过期文件清理；当前正在写的文件永不清理；
 - `restore_memory_checkpoint()` 先校验目标副本，再在 `.agfm-restore-tx/` 中保留当前业务文件与分支注册表备份，安装目标副本并重建全部内存 Store 后才提交。普通失败恢复旧文件 / 旧注册表 / 旧内存；进程中断时下次打开会回滚未提交事务，已提交则只清理备份并保留新状态。
-- `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
+- `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、relations、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
 
-**格式版本**：当前 `SCHEMA_VERSION = 2`（未发布增量：新增 `episodes/`、知识视角字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 检查点层。更高版本仍一律拒绝。
+**格式版本**：当前 `SCHEMA_VERSION = 2`（未发布增量：新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
 
 **不保证**
 
@@ -680,7 +695,7 @@ agfm -w save_001_memory doctor
 ```
 
 `diagnose_workspace(path)` 与 `MemoryHub::doctor()` 只读扫描 meta、context、staging、archival、snapshots、
-knowledge、episodes、workflow 下的 JSON / JSONL 与 transitions 日志，并校验 `checkpoints/` 的注册表、
+knowledge、episodes、relations、workflow 下的 JSON / JSONL 与 transitions 日志，并校验 `checkpoints/` 的注册表、
 manifest 与副本摘要，返回
 `DoctorReport { healthy, busy, checked_files, issues }`；每条 issue 带 `layer / path / line / message`。
 诊断不构造 `MemoryHub`、不创建目录或文件，也不会写文件内容，因此在 `meta.json` 或 `context_state.json` 已损坏时
@@ -716,9 +731,10 @@ cargo run --example game_beliefs
 cargo run --example game_checkpoint
 cargo run --example game_timeline
 cargo run --example game_lifecycle
+cargo run --example game_graph
 ```
 
-测试共 **147** 项：41 个单元测试 + 105 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **151** 项：41 个单元测试 + 109 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -727,6 +743,7 @@ cargo run --example game_lifecycle
 - 知识新建 / 重复 / 相似冲突 / 显式 ID 覆盖 / 历史记录 / 确认升级 / 元数据更新（设置、清空、无变化、非法输入、索引重建与持久化）/ 删除 / 可信度降权 / 外部向量 / 摘要；世界事实与各 NPC 信念分域、旧卡片缺省、视角联合过滤、移动视角 / 覆盖时的目标域同文唯一性；
 - 知识游戏内有效期：闭区间边界、`as_of` 检索 / 视角列表、旧文档无界缺省、同正文不同时间槽并存、有效期不相交的相似事实不冲突、元数据移动时间槽的冲突回滚；损坏知识文件写保护、`doctor` 报告与显式清空后重建；
 - 生命周期：低重要度上下文先于高重要度被淘汰（同重要度仍最旧优先）、`StageOptions::context_importance` 原子校验；知识与 Episode 的衰减级数 / 有效重要度、pinned 跳过、过期归档、软归档后默认检索隐藏而 include_archived 可见、强化升级 / 刷新锚点 / 重新激活、时间回退拒绝、重启持久化与手动 archive / activate；
+- 知识图谱：概念 upsert / 别名去重 / 关系稳定 ID 更新 / 未知端点与非法权重校验 / 持久化 / 删除概念级联删边、知识概念引用与元数据替换；别名种子、双向多跳路径分数 / 跳数 / 路径解释、max_hops / relation-kind / min_score / top_k、显式种子反向遍历、as_of / view / include_archived 过滤；损坏图 doctor 报告；CLI concept / relate / associate；
 - Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
@@ -752,6 +769,7 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 8. 全量内存检查点是完整副本，没有增量 / 去重 / 压缩；分支只有独立检查点链，没有合并、rebase、选择性回滚或跨 workspace 迁移；检查点数据与业务数据一样明文保存。
 9. 知识有效期是宿主显式提供的游戏内整数闭区间，只影响查询候选；不自动让旧文档过期、不做时间调度或时间旅行式写入，默认检索仍能看到历史 / 未来文档。`as_of` 只作用于知识检索 / 列表，不改变 Episode、上下文或 checkpoint 路径。
 10. 生命周期由宿主显式策略 / 游戏时间触发，不跑后台定时任务、不自动删除、不自动摘要或自动把 Episode 巩固为知识；重要度不参与现有 BM25 打分（命中带字段，宿主可再排序）。一次清理逐文档原子写盘，不是跨 Store 的单一事务，I/O 失败时可能已归档一部分（重试幂等）。
+11. 概念图只包含宿主显式写入的概念与关系，不自动抽概念 / 建边，不做关系类型推理、向量图检索、负权重 / 抑制边或跨工作区同步；`associate` 返回概念路径与知识，不直接返回 Episode，也不是生成式推理。概念图全局可见，知识视角只过滤最终知识。
 
 **后续可做（按价值排序）**
 
@@ -762,7 +780,8 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [x] 知识游戏内有效期与 `as_of` 历史检索 / 视角列表：闭区间、旧数据无界兼容、不同时间槽并存与冲突隔离；
 - [x] 重要度驱动的上下文保留优先级、知识 / Episode 强化、显式衰减与过期软归档；
 - [ ] 后台调度 / 自动摘要 / 自动巩固、自动抽取重要度以及动态检索加权；
-- [ ] 知识关系图（概念 + 有类型关系 + 多跳联想）——插件已验证有价值，但要面向游戏场景简化；
+- [x] 知识关系图：显式概念节点、有类型 / 权重关系、知识概念引用、有界多跳可解释联想与视角 / 有效期 / 生命周期过滤；
+- [ ] 自动实体 / 关系抽取、关系类型推理、图嵌入或更大规模图索引；
 - [ ] 更结构化的决策理由（不是长度，而是引用证据 / 关联快照），以及可恢复操作自动校验前置快照存在；
 - [ ] 长文档分块与 chunk 级评分、可选真实 embedding / reranker trait；
 - [ ] 可选 HTTP / MCP 适配层（独立 opt-in crate，不进入核心依赖）；

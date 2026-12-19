@@ -120,6 +120,9 @@ pub struct KnowledgeDoc {
     /// 标签（也参与检索）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// 关联的概念 ID（供 `MemoryHub::associate` 做多跳知识联想）；未知概念引用被忽略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concepts: Vec<String>,
     /// 证据链。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<Evidence>,
@@ -252,6 +255,8 @@ pub struct RememberRequest {
     pub confidence: Option<f64>,
     /// 标签。
     pub tags: Vec<String>,
+    /// 关联的概念 ID；概念节点由 [`crate::graph::GraphStore`] / `MemoryHub::upsert_concept` 单独维护。
+    pub concepts: Vec<String>,
     /// 证据链。
     pub evidence: Vec<Evidence>,
     /// 可选外部 embedding；提供后该文档的向量通道只与传入 `query_vector` 的查询比较。
@@ -279,6 +284,7 @@ impl RememberRequest {
             verified: false,
             confidence: None,
             tags: Vec::new(),
+            concepts: Vec::new(),
             evidence: Vec::new(),
             vector: None,
             confirm: false,
@@ -363,6 +369,22 @@ impl RememberRequest {
         self
     }
 
+    /// 关联一个概念 ID。
+    pub fn concept(mut self, concept_id: impl Into<String>) -> Self {
+        self.concepts.push(concept_id.into());
+        self
+    }
+
+    /// 关联多个概念 ID。
+    pub fn concepts<I, S>(mut self, concepts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.concepts.extend(concepts.into_iter().map(Into::into));
+        self
+    }
+
     /// 追加一条证据引用。
     pub fn evidence(mut self, evidence: Evidence) -> Self {
         self.evidence.push(evidence);
@@ -425,6 +447,8 @@ pub struct KnowledgeUpdate {
     pub confidence: Option<Option<f64>>,
     /// 完整替换标签列表；`Some(vec![])` 清空。
     pub tags: Option<Vec<String>>,
+    /// 完整替换关联概念列表；`Some(vec![])` 清空。
+    pub concepts: Option<Vec<String>>,
     /// 完整替换证据链；`Some(vec![])` 清空。
     pub evidence: Option<Vec<Evidence>>,
     /// 外部向量更新；`Some(None)` 清空已有向量。
@@ -546,6 +570,22 @@ impl KnowledgeUpdate {
         S: Into<String>,
     {
         self.tags = Some(tags.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// 完整替换关联概念列表。
+    pub fn concepts<I, S>(mut self, concepts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.concepts = Some(concepts.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// 清空关联概念引用（不删除概念节点）。
+    pub fn clear_concepts(mut self) -> Self {
+        self.concepts = Some(Vec::new());
         self
     }
 
@@ -685,7 +725,7 @@ impl KnowledgeView {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.scopes.iter().any(|scope| scope.trim().is_empty()) {
             return Err(MemoryError::InvalidInput(
                 "视角的 scope 必须为非空字符串".into(),
@@ -838,6 +878,9 @@ pub struct SearchHit {
     pub pinned: bool,
     /// 当前生命周期状态。
     pub status: LifecycleStatus,
+    /// 关联概念 ID。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub concepts: Vec<String>,
     /// 围绕命中词的摘要片段。
     pub snippet: String,
     /// 完整正文。
@@ -1199,6 +1242,7 @@ impl KnowledgeStore {
             verified: req.verified,
             confidence: req.confidence,
             tags: clean_tags(req.tags.clone()),
+            concepts: clean_tags(req.concepts.clone()),
             evidence: req.evidence.clone(),
             revision: 1,
             created_at: now.clone(),
@@ -1460,6 +1504,13 @@ impl KnowledgeStore {
             let tags = clean_tags(tags);
             if tags != doc.tags {
                 doc.tags = tags;
+                changed = true;
+            }
+        }
+        if let Some(concepts) = update.concepts {
+            let concepts = clean_tags(concepts);
+            if concepts != doc.concepts {
+                doc.concepts = concepts;
                 changed = true;
             }
         }
@@ -1978,6 +2029,7 @@ impl KnowledgeStore {
             importance: doc.importance,
             pinned: doc.pinned,
             status: doc.status,
+            concepts: doc.concepts.clone(),
             snippet: text::snippet(&doc.text, query_tokens, SNIPPET_MAX_CHARS),
             text: doc.text.clone(),
             verified: doc.verified,
@@ -2082,6 +2134,7 @@ fn updated_doc(
     doc.verified = req.verified;
     doc.confidence = req.confidence;
     doc.tags = clean_tags(req.tags.clone());
+    doc.concepts = clean_tags(req.concepts.clone());
     doc.evidence = req.evidence.clone();
     doc.vector = req.vector.clone();
     doc.revision = existing.revision.saturating_add(1);
@@ -2137,6 +2190,7 @@ mod tests {
             verified,
             confidence: None,
             tags: vec![],
+            concepts: vec![],
             evidence: vec![],
             revision: 1,
             created_at: "t".to_string(),

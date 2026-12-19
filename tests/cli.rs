@@ -1004,3 +1004,188 @@ fn cli_lifecycle_archives_softly_and_reinforcement_reactivates() {
     let after = stdout_json(&agfm(&["-w", w, "--json", "knowledge", "list"]));
     assert_eq!(before, after);
 }
+
+#[test]
+fn cli_graph_concepts_relations_and_multi_hop_association() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().to_string_lossy().into_owned();
+    let w = w.as_str();
+    for args in [
+        vec![
+            "-w",
+            w,
+            "--json",
+            "graph",
+            "concept",
+            "add",
+            "alice",
+            "Alice",
+            "--alias",
+            "the courier",
+        ],
+        vec![
+            "-w",
+            w,
+            "--json",
+            "graph",
+            "concept",
+            "add",
+            "key",
+            "Silver Key",
+        ],
+        vec![
+            "-w",
+            w,
+            "--json",
+            "graph",
+            "concept",
+            "add",
+            "tower",
+            "Eastern Tower",
+        ],
+    ] {
+        let out = agfm(&args);
+        assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    }
+    let out = agfm(&["-w", w, "--json", "graph", "concepts"]);
+    assert!(out.status.success());
+    assert_eq!(stdout_json(&out).as_array().unwrap().len(), 3);
+    let out = agfm(&[
+        "-w", w, "--json", "graph", "relate", "alice", "key", "holds", "--weight", "0.9",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let holds = stdout_json(&out);
+    assert_eq!(holds["from"], "alice");
+    assert_eq!(holds["to"], "key");
+    assert_eq!(holds["kind"], "holds");
+    assert_eq!(holds["weight"], 0.9);
+    let out = agfm(&[
+        "-w", w, "--json", "graph", "relate", "key", "tower", "unlocks", "--weight", "0.8",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert!(
+        !agfm(&["-w", w, "graph", "relate", "alice", "alice", "knows",])
+            .status
+            .success()
+    );
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "remember",
+        "Alice holds the silver key",
+        "--category",
+        "lore",
+        "--doc-id",
+        "plan",
+        "--concept",
+        "alice",
+        "--concept",
+        "key",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_json(&out)["doc"]["concepts"][0], "alice");
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "remember",
+        "Blue banners hang from the tower",
+        "--category",
+        "lore",
+        "--doc-id",
+        "banners",
+        "--concept",
+        "tower",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "graph",
+        "associate",
+        "who is the courier",
+        "--max-hops",
+        "2",
+        "--as-of",
+        "10",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let result = stdout_json(&out);
+    assert_eq!(result["seed_concepts"], serde_json::json!(["alice"]));
+    assert_eq!(result["concepts"][0]["concept"]["concept_id"], "alice");
+    assert_eq!(result["concepts"][1]["concept"]["concept_id"], "key");
+    assert_eq!(result["concepts"][2]["concept"]["concept_id"], "tower");
+    assert_eq!(result["concepts"][2]["hops"], 2);
+    assert_eq!(
+        result["concepts"][2]["path"],
+        serde_json::json!(["alice", "key", "tower"])
+    );
+    let knowledge_ids: Vec<&str> = result["knowledge"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["doc"]["doc_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(knowledge_ids, vec!["plan", "banners"]);
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "graph",
+        "associate",
+        "courier",
+        "--relation-kind",
+        "unlocks",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let filtered = stdout_json(&out);
+    assert_eq!(filtered["concepts"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["knowledge"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["knowledge"][0]["doc"]["doc_id"], "plan");
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "update",
+        "plan",
+        "--clear-concepts",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert!(stdout_json(&out).get("concepts").is_none());
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "graph",
+        "associate",
+        "courier",
+        "--top-k",
+        "10",
+    ]);
+    let after_clear = stdout_json(&out);
+    assert_eq!(after_clear["knowledge"].as_array().unwrap().len(), 1);
+    assert_eq!(after_clear["knowledge"][0]["doc"]["doc_id"], "banners");
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "graph",
+        "unrelate",
+        holds["relation_id"].as_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let out = agfm(&["-w", w, "--json", "graph", "relations"]);
+    assert_eq!(stdout_json(&out).as_array().unwrap().len(), 1);
+    let out = agfm(&["-w", w, "--json", "graph", "concept", "remove", "key"]);
+    assert!(out.status.success());
+    let out = agfm(&["-w", w, "--json", "graph", "relations"]);
+    assert!(stdout_json(&out).as_array().unwrap().is_empty());
+}

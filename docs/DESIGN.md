@@ -41,6 +41,7 @@
   └──────────┘ 自动加入    │        │ create_snapshot / restore       │
                           │        ▼                                  │
   remember / search ──────► KnowledgeStore（docs JSON + 内存索引）    │
+  graph_* / associate ────► GraphStore（概念 + 有类型关系 JSON）     │
   record / search_episode ► EpisodeStore（events JSON + BM25 索引）   │
   review_decision ────────► DecisionStore（reviews/<id>.json）       │
   behavior_* ─────────────► BehaviorStore（behaviors/ + transitions） │
@@ -50,9 +51,9 @@
 ```
 
 `MemoryHub` 打开 workspace 时按固定顺序做：校验配置 → 创建目录 → 取独占文件锁 → 检查 / 写入
-`meta.json`（`schema_version`）→ 初始化九个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
+`meta.json`（`schema_version`）→ 初始化十个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
 （快照包含上下文、清上下文前打快照、归档消耗 staging 等）。
-生命周期不是第十个目录：共享策略 / 状态类型在 `lifecycle.rs`，上下文优先级由 ContextWindow 使用，
+生命周期不是单独存储层：共享策略 / 状态类型在 `lifecycle.rs`，上下文优先级由 ContextWindow 使用，
 知识 / Episode 字段在各自 JSON 中，`MemoryHub` 编排显式清理；它天然随全量 checkpoint 一起保存 / 恢复。
 
 源码模块：
@@ -66,6 +67,7 @@
 | `src/checkpoint.rs` | 全量记忆检查点、完整性 manifest、时间线分支、恢复事务与崩溃恢复 |
 | `src/knowledge.rs` | 知识卡片、治理闸门、内存索引、BM25 / 向量 / RRF 检索 |
 | `src/episode.rs` | 游戏事件记忆：作用域 / 游戏时间过滤、BM25 检索、持久化与损坏保护 |
+| `src/graph.rs` | 概念节点 / 有类型权重关系、稳定 ID、多跳联想与路径解释 |
 | `src/lifecycle.rs` | 重要度 / 强化 / 衰减 / 软归档的共享策略、状态与报告类型 |
 | `src/decision.rs` | 决策请求 / 审查记录 / 结构闸门 / 审计统计 |
 | `src/behavior.rs` | 行为三态与切换日志 |
@@ -303,7 +305,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **为什么另建一层**：`SnapshotStore` 只保存调用方 JSON state 与可选上下文，恢复时不会还原知识、事件、
   归档、行为与决策。真正读档需要覆盖全部业务文件；为避免破坏已发布的普通快照 API / 目录，新层用
   `checkpoints/`、`create_memory_checkpoint / restore_memory_checkpoint` 等独立名称，旧快照语义不变。
-- **完整边界**：`MEMORY_DATA_TARGETS` 包括 staging、archival、snapshots、knowledge、episodes、
+- **完整边界**：`MEMORY_DATA_TARGETS` 包括 staging、archival、snapshots、knowledge、episodes、relations、
   workflow/behaviors、workflow/reviews、workflow/transitions.log、context_state.json。排除 checkpoints
   自己、meta、锁、clear / restore 事务目录。每个检查点是一个不可变完整副本，不做增量去重或压缩。
 - **manifest 与诊断**：`manifest.json` 写 `format/version/checkpoint/files`，每个文件记录相对路径、大小、
@@ -325,8 +327,8 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **中断恢复**：打开 workspace 在建 Store 前扫描恢复事务。`preparing` 用 manifest 的 `had_original`
   删除可能已安装的新文件并移回备份，恢复旧注册表；`committed` 只清备份并保留已安装的新状态。
   旧版 clear 事务仍独立恢复；两种事务都属于单写者串行操作，不会正常并发。
-- **清空 / 统计**：`clear_all` 把 `checkpoints/` 也纳入原 rename 事务，提交后内存注册表回到空 main。
-  `HubStats` 增加检查点数 / 分支数 / 活动分支，`CleanupReport` 增加检查点数；CLI `checkpoint`
+- **清空 / 统计**：`clear_all` 把 `checkpoints/` 与 `relations/` 也纳入原 rename 事务，提交后内存注册表回到空 main、概念图清空。
+  `HubStats` 增加检查点数 / 分支数 / 活动分支 / 概念数 / 关系数，`CleanupReport` 增加检查点数 / 概念数 / 关系数；CLI `checkpoint`
   提供 create / list / restore / branches / delete。
 - **边界**：单 workspace 内使用，不是迁移包或备份压缩格式；副本与源数据同样明文，包含完整副本空间成本；
   恢复会替换活动状态，没有选择性层回滚、跨分支合并或真实并发写入。
@@ -366,12 +368,47 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   可能已归档一部分，重试幂等。没有自动摘要 / 自动巩固、自动重要度推断、动态 BM25 重要度权重、后台调度、
   硬删除或 TTL 秒表。上下文有保留优先级但没有“reinforce 单条上下文”的独立 API。
 
-### 3.13 错误与体检
+### 3.13 知识关系图：显式概念、有类型边与可解释多跳联想
+
+- **独立概念节点而不是只连文档**：概念有稳定 `concept_id / name / aliases / description / 时间戳`，
+  `upsert_concept` 完整替换同 ID 内容并保留 `created_at`；别名按规范文本去重。知识卡片通过
+  `KnowledgeDoc.concepts: Vec<String>` 引用概念（RememberRequest / KnowledgeUpdate 可设置，旧卡片缺省空），
+  不把图关系塞进正文或 tags。未知引用只是无法遍历，不阻止知识写入；删除概念级联删关系但不改知识正文。
+- **关系模型**：`Relation { relation_id, from, to, kind, weight, note, created_at, updated_at }`。
+  `kind` 是宿主自定义非空标签，不把游戏领域穷举成固定枚举；`weight ∈ (0,1]` 默认 1。`from == to` 拒绝。
+  两个端点必须是已存在概念（`NotFound`）。`relation_id = rel_<sha256(from\\nkind\\nto) 前24hex>`，
+  同一三元组再次写入更新 weight / note 并保留 `created_at`，不会重复建边。边有语义方向（如 Alice holds key），
+  但联想按关联遍历可双向走边。
+- **持久化与一致性**：`relations/graph.json` 是单文件 `{format, version, concepts, relations}`；整图一次
+  `write_json_atomic` 成功后替换内存，写失败不改。概念 / 关系均是公开 `BTreeMap` 对应的 JSON 对象。
+  旧 workspace 无文件即空图；坏 JSON / 未知 format/version / 关系指向不存在概念在打开时返回 `Corrupt`，
+  不静默当空图覆盖。`doctor` 的 `relations` 层另外核对概念 ID 一致 / 名称非空、关系端点 / 类型 / 权重。
+- **种子匹配**：`associate(query, options)` 把 query 规范文本与每个概念的 ID / name / alias / description
+  比较：完全相等 1.0；query 包含长度 ≥2 的完整词项 0.9；query 的 token 集合全部包含于词项 token 0.75。
+  显式 `options.seeds` 分数 1.0；未知 ID 报 `NotFound`。文本匹配是词面和可控的，不做 embedding / LLM 扩展。
+- **遍历与分数**：默认 `max_hops=2`（允许 1..=8）、`hop_decay=0.5 ∈ (0,1]`、`min_score=0.05 ∈ [0,1]`。
+  从种子 `(score, depth=0)` 出发；每个前沿节点对允许的关系（空 kinds 即全部，按规范文本比较）向另一端走一步，
+  `next = current_score × weight × hop_decay`，低于 min_score 剪枝；只有严格更高分才更新该概念最佳路径，
+  因此环不会无限循环 / 降低已有路径。每个 `ConceptHit` 返回完整节点、四舍五入 4 位的 score、hops、最佳 path。
+  这是 best-score frontier relaxation，不是枚举所有路径 / 最短边数搜索。
+- **知识归并**：对每篇知识，只考虑它引用且已经到达的概念，取最高概念路径分作为文档 score，
+  `matched_concepts` 按分数降序 / ID 升序列出所有命中。按 score 降序 / doc_id 升序，截到 `top_k`（默认10）。
+  默认跳过非 Active 与不在 `as_of` 有效期内的知识；`include_archived` / `view(KnowledgeView)` 可调。
+  概念图全局，view 只过滤最终知识，不是 ACL。结果 `{query, seed_concepts, concepts, knowledge}` 完整可解释。
+- **系统整合**：`GraphStore` 是 MemoryHub 的第十个子系统；`MEMORY_DATA_TARGETS` 加入 `relations`，全量
+  checkpoint / restore 天然覆盖概念与关系，`clear_all` 的 rename 事务包含并清空它们，`stats` 报告
+  concepts / relations。CLI 提供 graph concept add/remove、concepts、relations、relate/unrelate、associate；
+  remember / knowledge update 有 `--concept`，update 可 `--clear-concepts`。
+- **边界**：没有自动实体 / 关系抽取、关系类型推理 / 规则闭包、负权重 / 抑制、向量或异构图上检索、
+  多跳路径枚举 / 概率推理、跨 workspace 合并，也不直接返回 Episode。只给显式图和显式 knowledge 引用做
+  有界、可解释的关联候选发现。
+
+### 3.14 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（未发布增量：新增 episodes、知识视角、生命周期字段与 checkpoints）；版本 1 仍可打开，所有 Store
+  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（未发布增量：新增 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints）；版本 1 仍可打开，所有 Store
   成功加载后把标记原子升级为 2，此后不支持版本 2 的旧二进制会拒绝打开，避免它忽略事件层或用旧的
   `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
@@ -410,6 +447,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 14. 上下文超限先淘汰更低重要度，再淘汰同重要度中更旧者；合法重要度只能是 1..=5。生命周期清理
     只软归档 Active 且非 pinned 的条目，不删除文件、不改写衰减后的重要度；pinned 跳过，强化时间不能
     早于锚点，强化解除归档并刷新锚点；无效策略不得改动任何状态。
+15. 概念 ID 与关系 `(from, kind, to)` 稳定；关系端点必须存在、无自环、kind 非空、weight ∈ (0,1]。
+    删除概念级联删除相关关系但不改写知识引用。图联想最多 `max_hops` 跳，分数按边权和每跳衰减相乘、
+    只保留更优路径，不无限遍历环；默认输出只包含 Active / 有效期内的知识。
 
 ## 5. 借鉴自 DSH 插件 vs 刻意不搬
 
@@ -421,7 +461,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 | RRF 融合 | BM25 + 向量 + 时间序通道 | 只保留 BM25 + 向量两通道；时间序 / 追问补词等对话特性不做 |
 | 长文档切块、渐进披露、缓存 | 为万级知识库优化 | v0.1 全量内存索引 + 摘要片段；无 LRU / chunk 评分 |
 | 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 部分实现：`importance`、`pinned`、显式强化、按游戏时间计算的衰减、知识过期与不破坏性软归档；不按真实时间 TTL 自动调度，不自动推断重要度，不自动摘要 / 巩固，也不把重要度混入 BM25 打分 |
-| 知识关系图 | 概念 + 8 种关系 + 多跳 | 未做，列为后续 |
+| 知识关系图 | 概念 + 8 种关系 + 多跳 | 显式概念节点与知识引用；保留插件的关系类型思想但 `kind` 由宿主自定义，边带权重；做有界、带每跳衰减与路径解释的最佳分数联想，不自动抽边 / 不做图推理 / 向量图检索 |
 | 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权与嵌套信念未做 |
 | 面板 / MCP / HTTP / SQLite / 本地模型 / 同步 / 修复 | DSH 平台能力 | 全部不做 |
 | 细节经验 | 大小写文件名冲突、索引去重、标签 / 分类入索引、内容归一化、删除不留幽灵命中、路径脱敏、原子写、锁、体检、“模型自述”测试 | 全部吸收并写入测试 |
@@ -432,7 +472,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（105）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（109）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -449,6 +489,10 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   StageOptions 重要度原子校验、知识 / Episode 衰减周期与有效重要度、pinned 跳过、过期归档、
   默认检索隐藏 Archived / include_archived 可见、强化升级 / 锚点重置 / 解除归档 / 时间回退拒绝、
   重启持久化与手动 archive / activate；CLI 测试覆盖 lifecycle、reinforce 与生命周期 flags。
+  `tests/knowledge_graph.rs` 覆盖概念 upsert / 别名去重 / 关系稳定 ID 更新与校验、删除概念级联边、
+  知识 concepts 字段与元数据替换、持久化 / clear_all、别名与显式种子多跳分数 / 路径 / 双向遍历、
+  relation-kind / min_score / max_hops / top_k、as_of / view / include_archived 过滤、损坏图 doctor 层；
+  CLI 测试覆盖 graph concept / relate / unrelate / associate 与知识概念引用 flags。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。
@@ -461,7 +505,8 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 1. **身份、授权与更深认知模型**：知识已有 scope / holder 与 KnowledgeView，Episode 有 scope 标签，
    但都是调用方负责的过滤。真正的调用者身份 / ACL、作用域所有权、跨存档合并策略、嵌套信念与
    不确定度 / 自动时间演化尚未实现；当前不把标签当安全边界。
-2. **关系图**：面向游戏的轻量概念 / 关系，是否需要以及最小 API；不能照搬插件的 400 行关系发现。
+2. **关系图进阶**：显式概念 / 类型权重边 / 多跳关联已落地；尚未做自动实体关系抽取、规则化的关系类型推理、
+   图嵌入 / 向量图检索、负权重 / 抑制和更大规模图索引；不照搬插件的 400 行自动关系发现。
 3. **自动生命周期**：如何自动推断重要度、后台调度、自动摘要 / 巩固？当前提供显式 primitives 与策略，
    不替宿主决定哪些记忆值得保留。
 4. **更强的冲突判定**：按槽位 / 属性检测（“HP 上限 = 100 → 200”）而不仅靠 Jaccard；需要领域结构。

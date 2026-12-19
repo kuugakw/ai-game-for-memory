@@ -18,12 +18,13 @@ use crate::error::{MemoryError, Result};
 use crate::util;
 
 /// 组成“完整记忆”的业务路径；不包含 `checkpoints/`、事务目录、锁和 `meta.json`。
-pub(crate) const MEMORY_DATA_TARGETS: [&str; 9] = [
+pub(crate) const MEMORY_DATA_TARGETS: [&str; 10] = [
     "staging",
     "archival",
     "snapshots",
     "knowledge",
     "episodes",
+    "relations",
     "workflow/behaviors",
     "workflow/reviews",
     "workflow/transitions.log",

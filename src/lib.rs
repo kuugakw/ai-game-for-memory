@@ -7,6 +7,7 @@
 //! - 知识卡片支持 `scope` 与 `holder`，可用 [`KnowledgeView`] 区分客观事实和角色信念；
 //! - 知识卡片可带游戏内 `valid_from / valid_until`，检索用 `SearchOptions::as_of` 回查历史；
 //! - 上下文可设置保留优先级；知识与 Episode 支持显式强化、衰减计算与不破坏性软归档；
+//! - 概念关系图支持有类型 / 权重的关系与可解释多跳关联，并按知识视角 / 有效期 / 归档状态筛选结果；
 //! - 全量 Memory checkpoint 可恢复全部业务层，并支持保留旧检查点的命名时间线分支；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
@@ -37,6 +38,7 @@ pub mod decision;
 pub mod doctor;
 pub mod episode;
 pub mod error;
+pub mod graph;
 pub mod hub;
 pub mod knowledge;
 pub mod lifecycle;
@@ -62,6 +64,10 @@ pub use episode::{
     MAX_EPISODE_IMPORTANCE, MIN_EPISODE_IMPORTANCE,
 };
 pub use error::{MemoryError, Result};
+pub use graph::{
+    AssociatedKnowledge, AssociationOptions, AssociationResult, Concept, ConceptHit,
+    ConceptRequest, GraphAssociation, GraphStore, Relation, RelationRequest,
+};
 pub use hub::{CleanupReport, HubStats, MemoryHub, FORMAT_NAME, SCHEMA_VERSION};
 pub use knowledge::{
     ConflictReason, Evidence, KnowledgeChange, KnowledgeDoc, KnowledgeStore, KnowledgeUpdate,

@@ -519,6 +519,11 @@ fn diagnose_workspace_unlocked(workspace: impl AsRef<Path>) -> DoctorReport {
             message,
         );
     }
+    let (graph_checked, graph_issues) = crate::graph::diagnose(root);
+    checked += graph_checked;
+    for (path, message) in graph_issues {
+        push_issue(&mut issues, root, "relations", &path, None, message);
+    }
 
     DoctorReport {
         healthy: issues.is_empty(),
