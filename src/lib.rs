@@ -5,6 +5,7 @@
 //! - 入口是 [`MemoryHub`]；
 //! - 游戏线新增 [`EpisodeStore`]：带游戏时间、作用域、参与者、地点、重要度的事件记忆；
 //! - 知识卡片支持 `scope` 与 `holder`，可用 [`KnowledgeView`] 区分客观事实和角色信念；
+//! - 知识卡片可带游戏内 `valid_from / valid_until`，检索用 `SearchOptions::as_of` 回查历史；
 //! - 全量 Memory checkpoint 可恢复全部业务层，并支持保留旧检查点的命名时间线分支；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!

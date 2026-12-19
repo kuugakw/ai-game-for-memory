@@ -80,6 +80,12 @@ pub struct KnowledgeDoc {
     /// 这是认知归属而不是读取权限；权限仍由宿主控制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// 有效期开始（含），使用宿主定义的游戏内整数时间；`None` 表示无下界。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    /// 有效期结束（含），与 `valid_from` 同一时间尺度；`None` 表示无上界。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<i64>,
     /// 来源标识；缺失时归为 `unknown`。
     #[serde(default = "default_source")]
     pub source: String,
@@ -127,6 +133,18 @@ impl KnowledgeDoc {
         self.holder.is_some()
     }
 
+    /// 在宿主给出的游戏时间 `game_time` 上，这条知识是否处于有效期内（两端均含）。
+    pub fn is_valid_at(&self, game_time: i64) -> bool {
+        self.valid_from.is_none_or(|from| from <= game_time)
+            && self.valid_until.is_none_or(|until| game_time <= until)
+    }
+
+    /// 此条目的有效期是否与 `[from, until]` 有交集；`None` 端表示无界。
+    pub fn overlaps_validity(&self, from: Option<i64>, until: Option<i64>) -> bool {
+        !matches!((self.valid_until, from), (Some(end), Some(start)) if end < start)
+            && !matches!((until, self.valid_from), (Some(end), Some(start)) if end < start)
+    }
+
     /// 检索时使用的可信度权重（1.0 为最高）。
     ///
     /// 已确认 = 1.0；未确认时 `user > authored > model`。
@@ -149,7 +167,7 @@ impl KnowledgeDoc {
 /// 宿主应用确认过的事实时请显式调用 `.verified(true).provenance(Provenance::User)`，
 /// 或之后用 `MemoryHub::confirm_knowledge(doc_id)`。
 ///
-/// 注意：同分类已有规范化后完全相同的正文时，`remember` 返回 `Unchanged`，只保留已有文档，
+/// 注意：同一视角、同一有效期已有规范化后完全相同的正文时，`remember` 返回 `Unchanged`，只保留已有文档，
 /// 不会应用本请求里的 `verified / provenance / source / tags / evidence` 等元数据修改。
 /// 已有条目的元数据请用 [`KnowledgeStore::update_metadata`] / [`KnowledgeUpdate`] 更新；
 /// 只升级确认状态也可以用 `confirm_knowledge`。
@@ -165,6 +183,10 @@ pub struct RememberRequest {
     pub scope: String,
     /// 信念持有者；默认 `None`（客观事实）。
     pub holder: Option<String>,
+    /// 有效期开始（含，游戏内整数时间）；默认无下界。
+    pub valid_from: Option<i64>,
+    /// 有效期结束（含，游戏内整数时间）；默认无上界。
+    pub valid_until: Option<i64>,
     /// 来源标识；空字符串会被归一为 `unknown`。
     pub source: String,
     /// 来源可信层级。
@@ -192,6 +214,8 @@ impl RememberRequest {
             category: category.into(),
             scope: DEFAULT_KNOWLEDGE_SCOPE.to_string(),
             holder: None,
+            valid_from: None,
+            valid_until: None,
             source: "unknown".to_string(),
             provenance: Provenance::Model,
             verified: false,
@@ -218,6 +242,18 @@ impl RememberRequest {
     /// 将这条知识设为某位角色持有的信念；不调用时是客观事实。
     pub fn holder(mut self, holder: impl Into<String>) -> Self {
         self.holder = Some(holder.into());
+        self
+    }
+
+    /// 设置有效期开始（含）。
+    pub fn valid_from(mut self, game_time: i64) -> Self {
+        self.valid_from = Some(game_time);
+        self
+    }
+
+    /// 设置有效期结束（含）。
+    pub fn valid_until(mut self, game_time: i64) -> Self {
+        self.valid_until = Some(game_time);
         self
     }
 
@@ -281,6 +317,8 @@ impl RememberRequest {
 /// - `vector: None` 保持原值；`Some(None)` 清空；使用 [`Self::clear_vector`]。
 /// - `holder: None` 保持原值；`Some(Some("alice"))` 设为 Alice 的信念；`Some(None)` 清空为
 ///   客观事实，使用 [`Self::holder`] / [`Self::clear_holder`]。
+/// - `valid_from / valid_until: None` 保持原值；`Some(Some(t))` 设置端点；`Some(None)` 清空，
+///   分别使用 [`Self::valid_from`] / [`Self::clear_valid_from`] 等。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KnowledgeUpdate {
     /// 新分类；必须非空，且不能把同文条目移入已有同文条目的分类。
@@ -289,6 +327,10 @@ pub struct KnowledgeUpdate {
     pub scope: Option<String>,
     /// 信念持有者更新；`Some(None)` 清空（变为客观事实）。
     pub holder: Option<Option<String>>,
+    /// 有效期开始更新；`Some(None)` 清空下界。
+    pub valid_from: Option<Option<i64>>,
+    /// 有效期结束更新；`Some(None)` 清空上界。
+    pub valid_until: Option<Option<i64>>,
     /// 新来源标识；空字符串会归一为 `unknown`。
     pub source: Option<String>,
     /// 新来源可信层级。
@@ -332,6 +374,30 @@ impl KnowledgeUpdate {
     /// 清除持有者，把条目变为客观事实。
     pub fn clear_holder(mut self) -> Self {
         self.holder = Some(None);
+        self
+    }
+
+    /// 设置有效期开始（含）。
+    pub fn valid_from(mut self, game_time: i64) -> Self {
+        self.valid_from = Some(Some(game_time));
+        self
+    }
+
+    /// 清除有效期开始（变为无下界）。
+    pub fn clear_valid_from(mut self) -> Self {
+        self.valid_from = Some(None);
+        self
+    }
+
+    /// 设置有效期结束（含）。
+    pub fn valid_until(mut self, game_time: i64) -> Self {
+        self.valid_until = Some(Some(game_time));
+        self
+    }
+
+    /// 清除有效期结束（变为无上界）。
+    pub fn clear_valid_until(mut self) -> Self {
+        self.valid_until = Some(None);
         self
     }
 
@@ -564,6 +630,8 @@ pub struct SearchOptions {
     pub query_vector: Option<Vec<f32>>,
     /// 可选读取视角；`None` 不限制作用域 / 持有者，保持旧调用的全局检索行为。
     pub view: Option<KnowledgeView>,
+    /// 可选游戏内时间点；设置后只让该时刻处于有效期内的文档参与检索。
+    pub as_of: Option<i64>,
 }
 
 impl Default for SearchOptions {
@@ -574,6 +642,7 @@ impl Default for SearchOptions {
             mode: SearchMode::Hybrid,
             query_vector: None,
             view: None,
+            as_of: None,
         }
     }
 }
@@ -608,6 +677,12 @@ impl SearchOptions {
         self.view = Some(view);
         self
     }
+
+    /// 只检索在给定游戏时间点上有效的知识（两端含）。不调用时包含全部历史 / 未来文档。
+    pub fn as_of(mut self, game_time: i64) -> Self {
+        self.as_of = Some(game_time);
+        self
+    }
 }
 
 /// 一条检索命中。
@@ -634,6 +709,12 @@ pub struct SearchHit {
     /// 信念持有者；`None` 表示客观事实。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// 有效期开始（含）；`None` 表示无下界。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    /// 有效期结束（含）；`None` 表示无上界。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<i64>,
     /// 围绕命中词的摘要片段。
     pub snippet: String,
     /// 完整正文。
@@ -661,6 +742,7 @@ pub struct KnowledgeStore {
     hybrid_vector_weight: f64,
     docs: BTreeMap<String, KnowledgeDoc>,
     index: HashMap<String, DocIndex>,
+    protected_paths: HashSet<PathBuf>,
 }
 
 impl KnowledgeStore {
@@ -693,6 +775,7 @@ impl KnowledgeStore {
             hybrid_vector_weight,
             docs: BTreeMap::new(),
             index: HashMap::new(),
+            protected_paths: HashSet::new(),
         };
         store.load()?;
         Ok(store)
@@ -711,6 +794,7 @@ impl KnowledgeStore {
     fn load(&mut self) -> Result<()> {
         self.docs.clear();
         self.index.clear();
+        self.protected_paths.clear();
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -725,9 +809,15 @@ impl KnowledgeStore {
             let bytes = fs::read(&path)?;
             // 单篇损坏不影响其它知识；doctor() 会报告具体的坏文件
             let Ok(doc) = serde_json::from_slice::<KnowledgeDoc>(&bytes) else {
+                self.protected_paths.insert(path);
                 continue;
             };
-            if doc.doc_id.is_empty() {
+            if doc.doc_id.is_empty()
+                || self.doc_path(&doc.doc_id) != path
+                || self.docs.contains_key(&doc.doc_id)
+            {
+                // 文件名与内嵌 doc_id 不匹配或重复时，不能把它当作可安全覆盖的正常文档。
+                self.protected_paths.insert(path);
                 continue;
             }
             let index = build_index(&doc);
@@ -738,7 +828,14 @@ impl KnowledgeStore {
     }
 
     fn upsert_doc(&mut self, doc: KnowledgeDoc) -> Result<()> {
-        util::write_json_atomic(&self.doc_path(&doc.doc_id), &doc)?;
+        let path = self.doc_path(&doc.doc_id);
+        if self.protected_paths.contains(&path) {
+            return Err(MemoryError::Corrupt(format!(
+                "知识文件 {} 无法作为正常文档加载（JSON 损坏、doc_id / 文件名不匹配或重复）；拒绝覆盖，请先体检并备份后手动修复或清理",
+                path.display()
+            )));
+        }
+        util::write_json_atomic(&path, &doc)?;
         let index = build_index(&doc);
         self.index.insert(doc.doc_id.clone(), index);
         self.docs.insert(doc.doc_id.clone(), doc);
@@ -766,6 +863,7 @@ impl KnowledgeStore {
                 "holder 必须为非空字符串；客观事实不要设置 holder".into(),
             ));
         }
+        validate_validity(req.valid_from, req.valid_until)?;
         if let Some(id) = &req.doc_id {
             if id.trim().is_empty() {
                 return Err(MemoryError::InvalidInput("doc_id 必须为非空字符串".into()));
@@ -789,8 +887,8 @@ impl KnowledgeStore {
     /// 规则：
     /// 1. 显式 `doc_id` 指向已有条目且文本不同：未 `confirm` 返回 `needs_confirmation`
     ///    （`existing_doc_id`）；`confirm = true` 覆盖该条目，`revision + 1` 并记录旧正文；
-    /// 2. `doc_id` 是新的、但同视角存在 Jaccard 相似度 ≥ `conflict_threshold` 的条目：
-    ///    - 文本规范化后完全相同 → `unchanged`；
+    /// 2. `doc_id` 是新的、但同视角且**有效期重叠**存在 Jaccard 相似度 ≥ `conflict_threshold` 的条目：
+    ///    - 文本规范化后完全相同且有效期端点也相同 → `unchanged`；
     ///    - 未 `confirm` → 返回 `needs_confirmation`（`similar_text`）；
     ///    - `confirm = true`：没有显式新 `doc_id` 时，把高度相似的已有条目视为更新目标覆盖之；
     ///      若显式指定了一个新的 `doc_id`，则按调用方意图新建一条独立文档；
@@ -799,6 +897,8 @@ impl KnowledgeStore {
     /// “同视角”指分类精确相同，且 `scope` / `holder` 规范化后相同：世界事实与某角色相信同一句
     /// 命题是两条独立知识，不同角色各自相信同一命题也不会互相去重或冲突。作用域与持有者比较忽略
     /// NFKC / 大小写 / 额外空白；`holder = None`（事实）与 `Some(..)`（信念）永不混为一条。
+    /// 有效期两端均含（`None` 为无界）：不同有效期区间可并存同一正文以表达历史 / 未来事实，
+    /// 相似冲突只比较有效期有交集的条目；相同标题的不同有效期不算重复。
     pub fn remember(&mut self, req: RememberRequest) -> Result<RememberResult> {
         self.validate_request(&req)?;
         if let Some(vector) = &req.vector {
@@ -809,6 +909,8 @@ impl KnowledgeStore {
         let category = req.category.trim().to_string();
         let scope = req.scope.trim().to_string();
         let holder = req.holder.as_deref().map(str::trim).map(str::to_string);
+        let valid_from = req.valid_from;
+        let valid_until = req.valid_until;
         let source = normalize_source(&req.source);
 
         // 1) 显式 doc_id 已存在
@@ -836,6 +938,7 @@ impl KnowledgeStore {
                 if let Some(other) = self.docs.values().find(|doc| {
                     doc.doc_id != existing.doc_id
                         && same_perspective(doc, &category, &scope, holder.as_deref())
+                        && same_validity(doc, valid_from, valid_until)
                         && text::canonical_text(&doc.text) == canonical
                 }) {
                     return Err(MemoryError::InvalidInput(format!(
@@ -850,6 +953,8 @@ impl KnowledgeStore {
                     &category,
                     &scope,
                     holder.as_deref(),
+                    valid_from,
+                    valid_until,
                     &source,
                     &now,
                     "overwrite_confirmed",
@@ -869,6 +974,7 @@ impl KnowledgeStore {
         let canonical = text::canonical_text(&text);
         if let Some(existing) = self.docs.values().find(|doc| {
             same_perspective(doc, &category, &scope, holder.as_deref())
+                && same_validity(doc, valid_from, valid_until)
                 && text::canonical_text(&doc.text) == canonical
         }) {
             return Ok(RememberResult {
@@ -885,6 +991,9 @@ impl KnowledgeStore {
             let mut best: Option<(String, f64)> = None;
             for doc in self.docs.values() {
                 if !same_perspective(doc, &category, &scope, holder.as_deref()) {
+                    continue;
+                }
+                if !doc.overlaps_validity(valid_from, valid_until) {
                     continue;
                 }
                 let similarity = text::jaccard(&new_set, &text::token_set(&doc.text));
@@ -919,6 +1028,8 @@ impl KnowledgeStore {
                         &category,
                         &scope,
                         holder.as_deref(),
+                        valid_from,
+                        valid_until,
                         &source,
                         &now,
                         "similar_text_confirmed",
@@ -937,7 +1048,14 @@ impl KnowledgeStore {
         // 3) 新建
         let doc_id = match &req.doc_id {
             Some(id) => id.clone(),
-            None => self.generate_doc_id(&category, &scope, holder.as_deref(), &text),
+            None => self.generate_doc_id(
+                &category,
+                &scope,
+                holder.as_deref(),
+                valid_from,
+                valid_until,
+                &text,
+            ),
         };
         let doc = KnowledgeDoc {
             doc_id,
@@ -945,6 +1063,8 @@ impl KnowledgeStore {
             category,
             scope,
             holder,
+            valid_from,
+            valid_until,
             source,
             provenance: req.provenance,
             verified: req.verified,
@@ -971,12 +1091,14 @@ impl KnowledgeStore {
         category: &str,
         scope: &str,
         holder: Option<&str>,
+        valid_from: Option<i64>,
+        valid_until: Option<i64>,
         text: &str,
     ) -> String {
         let canonical = text::canonical_text(text);
-        // 保持旧 world/事实文档的确定性 ID 不变；带视角的条目把视角纳入种子，避免共用
-        // 默认 ID 生成路径时与旧命题混淆。
-        let seed = if scope == DEFAULT_KNOWLEDGE_SCOPE && holder.is_none() {
+        let has_validity = valid_from.is_some() || valid_until.is_some();
+        // 保持旧 world/事实/无有效期文档的确定性 ID 不变；带视角或有效期的条目把它们纳入种子。
+        let mut seed = if scope == DEFAULT_KNOWLEDGE_SCOPE && holder.is_none() && !has_validity {
             format!("{category}\n{canonical}")
         } else {
             let holder_key = holder
@@ -984,6 +1106,11 @@ impl KnowledgeStore {
                 .unwrap_or_else(|| "fact".to_string());
             format!("{scope}\n{holder_key}\n{category}\n{canonical}")
         };
+        if has_validity {
+            seed.push_str(&format!(
+                "\nvalid_from={valid_from:?};valid_until={valid_until:?}"
+            ));
+        }
         let digest = util::sha256_hex(seed);
         let base = format!("k_{}", &digest[..12]);
         let mut candidate = base.clone();
@@ -1067,6 +1194,7 @@ impl KnowledgeStore {
         let mut doc = existing.clone();
         let mut changed = false;
         let mut perspective_changed = false;
+        let mut validity_changed = false;
 
         if let Some(category) = update.category {
             let category = category.trim();
@@ -1111,18 +1239,38 @@ impl KnowledgeStore {
                 perspective_changed = true;
             }
         }
-        if perspective_changed {
+        if let Some(valid_from) = update.valid_from {
+            if valid_from != doc.valid_from {
+                doc.valid_from = valid_from;
+                changed = true;
+                validity_changed = true;
+            }
+        }
+        if let Some(valid_until) = update.valid_until {
+            if valid_until != doc.valid_until {
+                doc.valid_until = valid_until;
+                changed = true;
+                validity_changed = true;
+            }
+        }
+        if validity_changed {
+            validate_validity(doc.valid_from, doc.valid_until)?;
+        }
+        if perspective_changed || validity_changed {
             let canonical = text::canonical_text(&existing.text);
             if let Some(other) = self.docs.values().find(|other| {
                 other.doc_id != existing.doc_id
                     && same_perspective(other, &doc.category, &doc.scope, doc.holder.as_deref())
+                    && same_validity(other, doc.valid_from, doc.valid_until)
                     && text::canonical_text(&other.text) == canonical
             }) {
                 return Err(MemoryError::InvalidInput(format!(
-                    "目标视角（category={} / scope={} / holder={}）已有同文条目 {}，不能把 {} 移入同一视角",
+                    "目标视角 / 有效期（category={} / scope={} / holder={} / valid_from={:?} / valid_until={:?}）已有同文条目 {}，不能把 {} 移入同一槽位",
                     doc.category,
                     doc.scope,
                     doc.holder.as_deref().unwrap_or("fact"),
+                    doc.valid_from,
+                    doc.valid_until,
                     other.doc_id,
                     existing.doc_id
                 )));
@@ -1244,6 +1392,26 @@ impl KnowledgeStore {
             .collect())
     }
 
+    /// 列出某读取视角内、在给定游戏时间点有效的知识；有效期两端均含。
+    pub fn list_in_view_at(
+        &self,
+        category: Option<&str>,
+        view: &KnowledgeView,
+        game_time: i64,
+    ) -> Result<Vec<KnowledgeDoc>> {
+        view.validate()?;
+        Ok(self
+            .docs
+            .values()
+            .filter(|doc| {
+                category.is_none_or(|wanted| doc.category == wanted)
+                    && view.matches(doc)
+                    && doc.is_valid_at(game_time)
+            })
+            .cloned()
+            .collect())
+    }
+
     /// 各分类的文档数量。
     pub fn category_stats(&self) -> BTreeMap<String, usize> {
         let mut stats = BTreeMap::new();
@@ -1260,6 +1428,7 @@ impl KnowledgeStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.docs.clear();
                 self.index.clear();
+                self.protected_paths.clear();
                 return Ok(0);
             }
             Err(err) => return Err(err.into()),
@@ -1285,6 +1454,7 @@ impl KnowledgeStore {
         }
         self.docs.clear();
         self.index.clear();
+        self.protected_paths.clear();
         Ok(removed)
     }
 
@@ -1292,6 +1462,7 @@ impl KnowledgeStore {
     pub(crate) fn reset_after_clear(&mut self) {
         self.docs.clear();
         self.index.clear();
+        self.protected_paths.clear();
     }
 
     /// 检索知识。
@@ -1325,6 +1496,9 @@ impl KnowledgeStore {
                     .as_deref()
                     .is_none_or(|wanted| doc.category == wanted)
                     && options.view.as_ref().is_none_or(|view| view.matches(doc))
+                    && options
+                        .as_of
+                        .is_none_or(|game_time| doc.is_valid_at(game_time))
             })
             .map(|(id, _)| id)
             .collect();
@@ -1554,6 +1728,8 @@ impl KnowledgeStore {
             category: doc.category.clone(),
             scope: doc.scope.clone(),
             holder: doc.holder.clone(),
+            valid_from: doc.valid_from,
+            valid_until: doc.valid_until,
             snippet: text::snippet(&doc.text, query_tokens, SNIPPET_MAX_CHARS),
             text: doc.text.clone(),
             verified: doc.verified,
@@ -1600,6 +1776,15 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
+fn validate_validity(valid_from: Option<i64>, valid_until: Option<i64>) -> Result<()> {
+    if matches!((valid_from, valid_until), (Some(from), Some(until)) if from > until) {
+        return Err(MemoryError::InvalidInput(
+            "valid_from 不能晚于 valid_until（两端均为游戏内闭区间）".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn same_identifier(left: &str, right: &str) -> bool {
     text::canonical_text(left) == text::canonical_text(right)
 }
@@ -1614,6 +1799,10 @@ fn same_perspective(doc: &KnowledgeDoc, category: &str, scope: &str, holder: Opt
         }
 }
 
+fn same_validity(doc: &KnowledgeDoc, valid_from: Option<i64>, valid_until: Option<i64>) -> bool {
+    doc.valid_from == valid_from && doc.valid_until == valid_until
+}
+
 #[allow(clippy::too_many_arguments)]
 fn updated_doc(
     existing: &KnowledgeDoc,
@@ -1622,6 +1811,8 @@ fn updated_doc(
     category: &str,
     scope: &str,
     holder: Option<&str>,
+    valid_from: Option<i64>,
+    valid_until: Option<i64>,
     source: &str,
     now: &str,
     reason: &str,
@@ -1631,6 +1822,8 @@ fn updated_doc(
     doc.category = category.to_string();
     doc.scope = scope.to_string();
     doc.holder = holder.map(str::to_string);
+    doc.valid_from = valid_from;
+    doc.valid_until = valid_until;
     doc.source = source.to_string();
     doc.provenance = req.provenance;
     doc.verified = req.verified;
@@ -1679,6 +1872,8 @@ mod tests {
             category: "c".to_string(),
             scope: DEFAULT_KNOWLEDGE_SCOPE.to_string(),
             holder: None,
+            valid_from: None,
+            valid_until: None,
             source: "unknown".to_string(),
             provenance,
             verified,

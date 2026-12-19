@@ -94,6 +94,12 @@ enum Command {
         /// 信念持有者；不传表示客观事实
         #[arg(long)]
         holder: Option<String>,
+        /// 有效期开始（含，游戏内整数时间）
+        #[arg(long)]
+        valid_from: Option<i64>,
+        /// 有效期结束（含，游戏内整数时间）
+        #[arg(long)]
+        valid_until: Option<i64>,
         /// 显式 doc_id
         #[arg(long)]
         doc_id: Option<String>,
@@ -138,6 +144,9 @@ enum Command {
         /// 检索模式
         #[arg(long, default_value = "hybrid")]
         mode: SearchMode,
+        /// 只返回该游戏时间点有效的知识（有效期两端含）
+        #[arg(long)]
+        as_of: Option<i64>,
     },
     /// 查看 / 确认 / 删除知识
     Knowledge {
@@ -258,6 +267,9 @@ enum KnowledgeCommand {
         /// 包含指定角色的信念，可重复
         #[arg(long = "holder", value_name = "HOLDER")]
         holders: Vec<String>,
+        /// 只列出该游戏时间点有效的知识
+        #[arg(long)]
+        as_of: Option<i64>,
     },
     /// 查看一条知识
     Get { doc_id: String },
@@ -278,6 +290,18 @@ enum KnowledgeCommand {
         /// 清除持有者，把条目变为客观事实
         #[arg(long, conflicts_with = "holder")]
         clear_holder: bool,
+        /// 新有效期开始（含，游戏内整数时间）
+        #[arg(long)]
+        valid_from: Option<i64>,
+        /// 新有效期结束（含，游戏内整数时间）
+        #[arg(long)]
+        valid_until: Option<i64>,
+        /// 清除有效期下界
+        #[arg(long, conflicts_with = "valid_from")]
+        clear_valid_from: bool,
+        /// 清除有效期上界
+        #[arg(long, conflicts_with = "valid_until")]
+        clear_valid_until: bool,
         /// 新来源标识
         #[arg(long)]
         source: Option<String>,
@@ -733,6 +757,8 @@ fn run(cli: Cli) -> CliResult {
             category,
             scope,
             holder,
+            valid_from,
+            valid_until,
             doc_id,
             source,
             provenance,
@@ -747,6 +773,12 @@ fn run(cli: Cli) -> CliResult {
                 .confirm(confirm);
             if let Some(holder) = holder {
                 request = request.holder(holder);
+            }
+            if let Some(valid_from) = valid_from {
+                request = request.valid_from(valid_from);
+            }
+            if let Some(valid_until) = valid_until {
+                request = request.valid_until(valid_until);
             }
             if let Some(doc_id) = doc_id {
                 request = request.doc_id(doc_id);
@@ -830,6 +862,7 @@ fn run(cli: Cli) -> CliResult {
             facts,
             holders,
             mode,
+            as_of,
         } => {
             let mut options = SearchOptions::default().mode(mode);
             if let Some(top_k) = top_k {
@@ -837,6 +870,9 @@ fn run(cli: Cli) -> CliResult {
             }
             if let Some(category) = category {
                 options = options.category(category);
+            }
+            if let Some(as_of) = as_of {
+                options = options.as_of(as_of);
             }
             let has_view = !scopes.is_empty() || facts || !holders.is_empty();
             if has_view {
@@ -879,19 +915,22 @@ fn run(cli: Cli) -> CliResult {
                 scopes,
                 facts,
                 holders,
+                as_of,
             } => {
                 let has_view = !scopes.is_empty() || facts || !holders.is_empty();
-                let docs = if has_view {
-                    let mut view = KnowledgeView::new();
-                    if !scopes.is_empty() {
-                        view = view.scopes(scopes);
-                    }
-                    if facts {
-                        view = view.facts();
-                    }
-                    for holder in holders {
-                        view = view.holder(holder);
-                    }
+                let mut view = KnowledgeView::new();
+                if !scopes.is_empty() {
+                    view = view.scopes(scopes);
+                }
+                if facts {
+                    view = view.facts();
+                }
+                for holder in holders {
+                    view = view.holder(holder);
+                }
+                let docs = if let Some(as_of) = as_of {
+                    hub.list_knowledge_in_view_at(category.as_deref(), &view, as_of)?
+                } else if has_view {
                     hub.list_knowledge_in_view(category.as_deref(), &view)?
                 } else {
                     hub.list_knowledge(category.as_deref())
@@ -944,6 +983,10 @@ fn run(cli: Cli) -> CliResult {
                 scope,
                 holder,
                 clear_holder,
+                valid_from,
+                valid_until,
+                clear_valid_from,
+                clear_valid_until,
                 source,
                 provenance,
                 verified,
@@ -963,6 +1006,18 @@ fn run(cli: Cli) -> CliResult {
                     update = update.clear_holder();
                 } else if let Some(holder) = holder {
                     update = update.holder(holder);
+                }
+                if let Some(valid_from) = valid_from {
+                    update = update.valid_from(valid_from);
+                }
+                if let Some(valid_until) = valid_until {
+                    update = update.valid_until(valid_until);
+                }
+                if clear_valid_from {
+                    update = update.clear_valid_from();
+                }
+                if clear_valid_until {
+                    update = update.clear_valid_until();
                 }
                 if let Some(source) = source {
                     update = update.source(source);

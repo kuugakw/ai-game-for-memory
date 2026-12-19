@@ -453,6 +453,44 @@ fn snapshot_latest_uses_embedded_time_not_file_mtime() {
 }
 
 #[test]
+fn snapshot_recency_keeps_milliseconds_and_timezone_instant() {
+    let dir = temp_workspace();
+    let mut hub = open_hub(&dir);
+    let earlier = hub
+        .create_snapshot("zeta", Some(serde_json::json!({"n": 1})), false, None)
+        .unwrap();
+    let later = hub
+        .create_snapshot("alpha", Some(serde_json::json!({"n": 2})), false, None)
+        .unwrap();
+
+    // 同一 UTC 秒内，zeta 的本地钟面反而更大（+08）；旧实现截断到秒并按 ID 字典序，
+    // 会把后创建的 alpha 排到前面。排序必须用带偏移的绝对时刻与毫秒精度。
+    for (meta, timestamp) in [
+        (&earlier, "2026-12-20T08:30:00.100+08:00"),
+        (&later, "2026-12-20T00:30:00.900+00:00"),
+    ] {
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta.file_path).unwrap()).unwrap();
+        snapshot["timestamp"] = serde_json::json!(timestamp);
+        fs::write(&meta.file_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+
+    let listed = hub.list_snapshots().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|meta| meta.snapshot_id.as_str())
+            .collect::<Vec<_>>(),
+        [earlier.snapshot_id.as_str(), later.snapshot_id.as_str()]
+    );
+    assert_eq!(listed.last().unwrap().snapshot_id, later.snapshot_id);
+    assert_eq!(
+        hub.load_snapshot("alpha").unwrap().unwrap().snapshot_id,
+        later.snapshot_id
+    );
+}
+
+#[test]
 fn corrupt_newest_named_snapshot_is_an_error_not_an_old_fallback() {
     let dir = temp_workspace();
     let mut hub = open_hub(&dir);

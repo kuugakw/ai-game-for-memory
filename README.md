@@ -15,7 +15,7 @@
 
 > 最新发布版本 **0.1.2**（[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.1.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.1.2)）。`main` 分支是 Rust 实现；Python 原型保留在 `prototype` 分支，只作参考、不再更新。
 >
-> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
+> `main` 当前另有**未发布**的游戏线增量：Episode 事件记忆、知识卡片作用域 / 角色信念（`holder`）/ 游戏内有效期与 `as_of`、全量 Memory checkpoint / 分支与新格式版本 2；尚未升包版本、未发 crates.io / GitHub Release。
 
 ---
 
@@ -54,7 +54,7 @@ DSH 插件在真实使用中把不少设计打磨成熟。这次重写只吸收*
 
 | 原型 | Rust 版 | 来自哪里的经验 |
 |---|---|---|
-| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 137 个测试 + CI | 工程化 |
+| 单文件复制运行的 Python 包 | 带类型、`Result` 错误、配置校验的 Rust crate + `agfm` CLI + 142 个测试 + CI | 工程化 |
 | 状态直接用 `open(..., "w")` 写 | 所有 JSON 状态 **原子写**（临时文件 + `sync_all` + rename） | 崩溃安全 |
 | 无并发保护 | 每个 workspace 打开时获取**操作系统级独占文件锁** | 单写者是硬约束 |
 | 错误打印一行然后吞掉 | 库返回 [`MemoryError`](src/error.rs)，读取坏行时跳过但 `doctor()` 可查 | 诚实报错 |
@@ -273,7 +273,7 @@ agfm -w save_001_memory doctor
 
 - `create_snapshot(name, state, include_context, metadata)`：`state` 必须是 JSON 对象；`state=None` 记录当前上下文统计；
 - 快照 ID = `safe_stem(name) + "_" + 本地时间(YYYYMMDD_HHMMSS)`，同一秒同名自动 `_2`、`_3`… 不覆盖；
-- `name` 只影响文件名（脱敏 + 哈希），原始名称保存在内容里；查找支持精确 ID → 名称（取最新）→ ID 前缀（取最新），“最新”按快照内嵌创建时间与同秒数值序号判断，不依赖文件 mtime；若损坏候选按 ID 时间/序号可能比当前最佳有效快照更新则返回错误，不会静默回退；较旧的损坏文件或仅共享名称前缀的其它快照不会阻断查询；
+- `name` 只影响文件名（脱敏 + 哈希），原始名称保存在内容里；查找支持精确 ID → 名称（取最新）→ ID 前缀（取最新），“最新”按内嵌时间戳的绝对秒（保留时区偏移）、同秒数值序号、毫秒与 ID 比较，**不截断到本地钟面秒**，也不依赖文件 mtime；若损坏候选只有 ID 可用，则以 ID 本地时间的保守秒内上界估算，可能比当前最佳有效快照更新就返回错误，不会静默回退；较旧的损坏文件或仅共享名称前缀的其它快照不会阻断查询；
 - `restore_snapshot` 返回保存的 `state`；若快照带上下文，则**精确替换**当前上下文窗口；保存的“空上下文”也会把当前窗口清空；
 - `delete_snapshot` 只接受精确且安全的 `snapshot_id`，路径穿越字符串返回 `false`；
 - 快照的 `context` 字段新版是结构化 [`ContextState`]，同时能读取 Python 原型写出的纯文本 `context`。
@@ -333,9 +333,10 @@ assert_eq!(report.branch, "what-if");
 - `scope` 是分区标签，默认 `world`，例如存档 `save:slot-1`；`holder` 是认知归属，缺省 / `null`
   表示客观事实，`Some("alice")` 表示“Alice 相信这条命题”。`KnowledgeDoc::is_belief()` 等价于
   `holder.is_some()`。`verified` 仍只表示宿主是否确认了这张卡片，不代表角色信念符合世界真相。
-- 同样一句“钥匙在东塔”可以同时是世界事实和 Alice 的误信：**分类精确相同，且 scope / holder
-  规范化后相同才是同一冲突域**。跨作用域或跨持有者不精确去重、不触发相似冲突；同一持有者改写自己的信念
-  仍走原来的确认闸门。旧卡片没有这两个字段，加载后自动为 `scope="world", holder=None`，仍参与旧视角去重。
+- 同样一句“钥匙在东塔”可以同时是世界事实和 Alice 的误信：**分类精确相同、scope / holder
+  规范化后相同、且有效期端点也相同才是同一精确时间槽**。跨作用域、跨持有者或不同有效期不精确去重；
+  相似冲突只比较同视角且有效期有交集的条目，所以同一持有者写不同时代的信念不会误撞，
+  同一时代的近似改写仍走确认闸门。旧卡片没有这些字段，加载后自动为 `scope="world", holder=None, valid_from/valid_until=None`。
 - 用 `KnowledgeView` 选择候选并集：`KnowledgeView::new().scopes(["world", "save:slot-1"]).facts().holder("alice")`
   表示“这些作用域内的客观事实，加上 Alice 的信念”。`scopes([])` / `holders([])` 分别是不限制作用域 /
   不限制持有者；`.facts()` 表示 `holder=None`，`.holder(name)` 表示 `Some(name)`。作用域和持有者按
@@ -356,6 +357,32 @@ let readable = hub.list_knowledge_in_view(Some("lore"), &view)?;
   保持旧 API 行为；`get_knowledge(doc_id)` 也按 ID 全局可见。NPC 只能看到什么由宿主选择 `KnowledgeView`
   并决定是否调用全局入口，库内没有认证。只是第一阶的“谁相信什么”，没有嵌套信念 / 可能世界语义。
 
+**游戏内有效期与 `as_of` 历史查询**
+
+- `valid_from` / `valid_until` 是可选 `i64`，与 Episode 的 `game_time` 同一宿主自定义游戏内时间尺度，**两端均含**；
+  `None` 表示该端无界，旧卡片两端缺省即“始终有效”。`valid_from > valid_until` 返回 `InvalidInput`。
+  `KnowledgeDoc::is_valid_at(t)` 判断某个游戏时间点是否有效，`overlaps_validity(...)` 判断时间交集。
+- `RememberRequest::new(...).valid_from(0).valid_until(10)` 写入一段有效期；同一正文 / 视角可以在另一段有效期再写一条，
+  用历史记录表达“旧桥完好 → 新桥完好”或“门开着 → 门封了”。只改正文仍沿用原冲突确认机制；不设置 `as_of` 的检索
+  保留历史与未来全部文档，不会自动删除过期知识。
+- `SearchOptions::default().as_of(5)` 只在候选过滤阶段保留 `valid_from <= 5 <= valid_until` 的文档；`SearchHit`
+  带回 `valid_from / valid_until`（无界时省略）。按视角列历史用 `list_knowledge_in_view_at(category, view, game_time)`。
+  有效期不参与全文索引；状态检索、Episode 的游戏时间过滤、Memory checkpoint 各管各的维度，checkpoint 会连同有效期一起保存。
+
+```rust
+hub.remember(
+    RememberRequest::new("东门完好", "world_facts")
+        .valid_from(0)
+        .valid_until(10),
+)?;
+hub.remember(
+    RememberRequest::new("东门已封死", "world_facts")
+        .valid_from(11)
+        .valid_until(20),
+)?;
+let at_five = hub.search("东门", &SearchOptions::default().as_of(5))?;
+```
+
 **来源与确认**
 
 - `RememberRequest::new(...)` 的默认值：`provenance = model`、`verified = false`、`source = unknown`；
@@ -367,40 +394,42 @@ let readable = hub.list_knowledge_in_view(Some("lore"), &view)?;
 
 正文没变但元数据要改时，用独立入口 `hub.update_knowledge_metadata(doc_id, KnowledgeUpdate::new()...)`：
 
-- 可更新 `category / scope / holder / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；
+- 可更新 `category / scope / holder / valid_from / valid_until / source / provenance / verified / confidence / tags / evidence / vector`；未设置的字段保持原值；
 - `clear_holder()` 把角色信念变为客观事实；`clear_confidence()`、`tags([])`、`evidence(vec![])`、`clear_vector()` 用于显式清空其它可选值；
+- `clear_valid_from()` / `clear_valid_until()` 清除单个时间端点；设置后仍要求开始不晚于结束；共享同一同文时间槽的移动也会拒绝；
 - 没有实际变化时原样返回且不增加 `revision`；有变化时原子写回、`revision + 1`、追加一条
   `changes.reason = "metadata_updated"`，并重建分类 / 标签 / 向量索引；
-- 校验全部在写盘前完成：空分类 / 作用域 / 持有者、越界置信度、空 / 非有限 / 错维外部向量、无此 `doc_id` 都返回错误且不改内存；
-  把条目移入已有规范化同文条目的**目标视角**（分类 / 作用域 / 持有者三者一起判断）也会被拒绝；
+- 校验全部在写盘前完成：空分类 / 作用域 / 持有者、反向有效期、越界置信度、空 / 非有限 / 错维外部向量、无此 `doc_id` 都返回错误且不改内存；
+  把条目移入已有规范化同文条目的**目标时间槽**（分类 / 作用域 / 持有者 / 有效期端点一起判断）也会被拒绝；
 - 正文、`doc_id`、`created_at` 不变；改正文仍走 `remember` 的冲突确认 / 覆盖路径。
 
-**冲突与更新闸门**（默认 `conflict_threshold = 0.6`，按同一视角 token 集合的 Jaccard 相似度）
+**冲突与更新闸门**（默认 `conflict_threshold = 0.6`，按同一视角且有效期有交集的 token 集合 Jaccard 相似度）
 
 | 情况 | 未 `confirm` | `confirm = true` |
 |---|---|---|
 | 显式 `doc_id` 已存在，文本不同 | `needs_confirmation`（`existing_doc_id`），不改盘 | 覆盖该条：`revision+1`，旧正文写入 `changes`，`previous_text` 保留 |
 | 显式 `doc_id` 已存在，规范化后文本相同 | `unchanged` | 同左 |
-| 新 `doc_id` / 无 `doc_id`，同视角存在相似度 ≥ 阈值且文本不完全相同的条目 | `needs_confirmation`（`similar_text`），不改盘 | 无显式新 `doc_id`：更新那条相似条目；**显式给了新的 `doc_id`：按调用方意图新建独立条目** |
-| 同视角文本规范化后完全相同 | `unchanged` | 同左 |
-| 不同分类 / 作用域 / 持有者文本相同 | 不冲突，正常新建 | 正常新建 |
+| 新 `doc_id` / 无 `doc_id`，同视角且有效期重叠，存在相似度 ≥ 阈值、文本不完全相同且有效期端点不完全相同的条目 | `needs_confirmation`（`similar_text`），不改盘 | 无显式新 `doc_id`：更新那条相似条目（采用本次有效期）；**显式给了新的 `doc_id`：按调用方意图新建独立条目** |
+| 同视角、有效期端点相同且文本规范化后完全相同 | `unchanged` | 同左 |
+| 不同分类 / 作用域 / 持有者 / 有效期端点，或仅有效期不重叠而文本相同 | 不冲突，正常新建 | 正常新建 |
 
 规范化比较使用 NFKC + 小写 + 压缩空白；相似度只管“像到需要问一下”，被拦下的写入不会留任何痕迹。
-`conflict_threshold = 0` 只关闭“相似但不相同”的拦截，同视角规范化完全相同仍然去重。
-`Unchanged` 只按正文判断：它不会应用本次请求里的 `verified / provenance / source / tags / evidence` 等元数据修改。
+`conflict_threshold = 0` 只关闭“相似但不相同”的拦截，同一时间槽内规范化完全相同仍然去重。
+通用去重只把同一时间槽的规范化同文视为重复；显式 `doc_id` 已存在且正文规范化相同仍按旧约定返回 `Unchanged`，即使请求里的有效期 / 视角 / `verified / provenance / source / tags / evidence` 不同，也不会移动或应用这些元数据。
 已有条目要升级确认状态可用 `confirm_knowledge`（只改验证状态与确认来源），或通过上面的
 `update_knowledge_metadata` 显式更新任意受支持的元数据。
 `confirm` 的语义是“批准覆盖冲突报告里返回的那条已有知识”，不是跳过所有校验：空文本、空分类、越界
 `confidence`、空 / 非有限 `vector` 依然返回错误。`RememberResult` 的 `doc` 字段在四种状态下都会返回
 对应文档（新建的、更新后的、或冲突 / 未变更时磁盘上已有的）。
-显式 `doc_id` 覆盖时，目标 `scope / holder` 取自**本次请求**（未设置即 `world` / 事实）；要保留原视角，
-确认重试时必须重新传 `.scope(...)` / `.holder(...)`。若目标视角已有同文条目，即使 `confirm=true`
+显式 `doc_id` 覆盖时，目标 `scope / holder / valid_from / valid_until` 取自**本次请求**（未设置即 `world` / 事实 / 无界有效期）；要保留原视角与有效期，
+确认重试时必须重新传 `.scope(...)` / `.holder(...)` / `.valid_from(...)` / `.valid_until(...)`。若目标时间槽已有同文条目，即使 `confirm=true`
 也返回 `InvalidInput`，不会制造重复。`unchanged` 仍只比较正文并保留已有卡片及其视角。
 
 **其它**
 
 - `remove_knowledge(doc_id)` 删除知识并同步移除内存索引，不会留下“幽灵命中”；
 - `list_knowledge(Some(category))`、`knowledge_stats()` 查看全局内容；按视角读取用 `list_knowledge_in_view`；
+- 加载时无法解析、`doc_id` 与文件名不匹配或重复的文件不会被当作正常知识；这些路径受写保护，`remember / update / confirm` 不会覆盖它们。`doctor()` 报告损坏；只有显式 `clear_all()` 或人工备份后修复 / 清理才能解除，普通新知识仍可继续写入。
 - 文件名用 `hashed_stem`（ASCII 脱敏 + 8 位哈希）**总是带哈希**，因此 `Foo` 与 `foo` 在大小写不敏感文件系统上也不会互相覆盖。
 
 ### 6. 游戏事件记忆 Episode（游戏线新增）
@@ -672,14 +701,17 @@ cargo run --example demo
 cargo run --example game_episode
 cargo run --example game_beliefs
 cargo run --example game_checkpoint
+cargo run --example game_timeline
 ```
 
-测试共 **137** 项：41 个单元测试 + 95 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **142** 项：41 个单元测试 + 100 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / Episode / 全量检查点 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
 - 快照命名冲突、名称与前缀查找、路径穿越防护、空上下文恢复、上下界淘汰与截断；
+- 快照最新选择使用内嵌时间戳的绝对秒、同秒数值序号与毫秒（保留时区偏移），不依赖 mtime；旧、新损坏候选不会错误阻断或静默回退；
 - 知识新建 / 重复 / 相似冲突 / 显式 ID 覆盖 / 历史记录 / 确认升级 / 元数据更新（设置、清空、无变化、非法输入、索引重建与持久化）/ 删除 / 可信度降权 / 外部向量 / 摘要；世界事实与各 NPC 信念分域、旧卡片缺省、视角联合过滤、移动视角 / 覆盖时的目标域同文唯一性；
+- 知识游戏内有效期：闭区间边界、`as_of` 检索 / 视角列表、旧文档无界缺省、同正文不同时间槽并存、有效期不相交的相似事实不冲突、元数据移动时间槽的冲突回滚；损坏知识文件写保护、`doctor` 报告与显式清空后重建；
 - Episode 记录 / 作用域与游戏时间过滤 / BM25 / 重启恢复 / 损坏文件不覆盖 / 删除与清空事务 / 事件证据巩固，以及 CLI 的 `--scope / --holder / --facts`；
 - 全量 Memory checkpoint：所有业务层保存与恢复、索引重建、自动保护检查点、main / what-if 独立分支与切换、父链删除保护、损坏副本在改线上数据前被拒绝、`clear_all` 清空注册表；单元测试模拟未提交恢复中断回滚（含分支注册表）与已提交清理后重开，CLI `checkpoint create/list/restore/branches`；
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
@@ -701,8 +733,9 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 4. 决策审查是流程而不是安全边界；风险标签与可逆性声明由调用方负责；
 5. 没有多写者 / 分布式 / 加密 / 事务 WAL / 大规模（百万级文档）性能验证；
 6. token 是启发式估算，不是任何模型的真实 tokenizer。
-7. `scope / holder` 与 `KnowledgeView` 是宿主声明的标签 / 候选过滤器，不是身份、权限或安全边界；也没有嵌套信念、不确定度与信念随时间演化。Episode 的 `scope` 同理。
+7. `scope / holder` 与 `KnowledgeView` 是宿主声明的标签 / 候选过滤器，不是身份、权限或安全边界；也没有嵌套信念或不确定度，也不会自动修正信念。Episode 的 `scope` 同理。
 8. 全量内存检查点是完整副本，没有增量 / 去重 / 压缩；分支只有独立检查点链，没有合并、rebase、选择性回滚或跨 workspace 迁移；检查点数据与业务数据一样明文保存。
+9. 知识有效期是宿主显式提供的游戏内整数闭区间，只影响查询候选；不自动让旧文档过期、不做时间调度或时间旅行式写入，默认检索仍能看到历史 / 未来文档。`as_of` 只作用于知识检索 / 列表，不改变 Episode、上下文或 checkpoint 路径。
 
 **后续可做（按价值排序）**
 
@@ -710,7 +743,8 @@ CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
 - [x] 知识卡片的 `scope / holder` 与 `KnowledgeView`：区分世界事实与各角色相信的命题，联合读取多个允许的作用域；
 - [ ] 真正的身份认证 / ACL、所有权与嵌套信念 / 不确定度模型（当前 `scope / holder` 是宿主声明的标签，不是权限系统）；
 - [x] 全量 Memory checkpoint / branch：保存 / 恢复全部业务记忆层，自动保护旧状态，可从旧检查点开独立时间线；
-- [ ] 知识有效期 / as_of 历史视图，以及重要度驱动的上下文保留、强化、衰减与自动巩固；
+- [x] 知识游戏内有效期与 `as_of` 历史检索 / 视角列表：闭区间、旧数据无界兼容、不同时间槽并存与冲突隔离；
+- [ ] 重要度驱动的上下文保留、强化、衰减、自动巩固与过期知识生命周期；
 - [ ] 知识关系图（概念 + 有类型关系 + 多跳联想）——插件已验证有价值，但要面向游戏场景简化；
 - [ ] 更结构化的决策理由（不是长度，而是引用证据 / 关联快照），以及可恢复操作自动校验前置快照存在；
 - [ ] 长文档分块与 chunk 级评分、可选真实 embedding / reranker trait；

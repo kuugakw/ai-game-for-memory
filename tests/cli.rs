@@ -773,3 +773,100 @@ fn cli_memory_checkpoints_restore_full_state_and_fork_branches() {
             && branch["forked_from_checkpoint_id"] == checkpoints[0]["checkpoint_id"]
     }));
 }
+
+#[test]
+fn cli_temporal_validity_filters_recall_and_lists_as_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().to_string_lossy().into_owned();
+    let w = w.as_str();
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "remember",
+        "ancient gate open",
+        "--category",
+        "lore",
+        "--doc-id",
+        "old",
+        "--valid-from",
+        "0",
+        "--valid-until",
+        "10",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let old = stdout_json(&out);
+    assert_eq!(old["doc"]["valid_from"], 0);
+    assert_eq!(old["doc"]["valid_until"], 10);
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "remember",
+        "modern gate sealed",
+        "--category",
+        "lore",
+        "--doc-id",
+        "new",
+        "--valid-from",
+        "11",
+        "--valid-until",
+        "20",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+
+    let recall = |at: &str| {
+        let out = agfm(&["-w", w, "--json", "recall", "gate", "--as-of", at]);
+        assert!(out.status.success(), "stderr={}", stderr_text(&out));
+        stdout_json(&out)
+    };
+    assert_eq!(recall("10")[0]["doc_id"], "old");
+    assert_eq!(recall("11")[0]["doc_id"], "new");
+    assert!(recall("21").as_array().unwrap().is_empty());
+
+    let out = agfm(&["-w", w, "--json", "recall", "gate"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_json(&out).as_array().unwrap().len(), 2);
+    let out = agfm(&["-w", w, "--json", "knowledge", "list", "--as-of", "5"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let listed = stdout_json(&out);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["doc_id"], "old");
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "update",
+        "new",
+        "--clear-valid-from",
+        "--valid-until",
+        "30",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let updated = stdout_json(&out);
+    assert!(updated.get("valid_from").is_none());
+    assert_eq!(updated["valid_until"], 30);
+    assert_eq!(updated["revision"], 2);
+    assert_eq!(recall("25")[0]["doc_id"], "new");
+    assert!(recall("31").as_array().unwrap().is_empty());
+
+    let out = agfm(&[
+        "-w",
+        w,
+        "--json",
+        "knowledge",
+        "update",
+        "old",
+        "--valid-from",
+        "20",
+    ]);
+    assert!(!out.status.success());
+    let out = agfm(&["-w", w, "--json", "knowledge", "get", "old"]);
+    assert!(out.status.success());
+    let unchanged = stdout_json(&out);
+    assert_eq!(unchanged["valid_from"], 0);
+    assert_eq!(unchanged["valid_until"], 10);
+    assert_eq!(unchanged["revision"], 1);
+}

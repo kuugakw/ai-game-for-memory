@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Timelike};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -192,10 +192,10 @@ impl SnapshotStore {
         }
         let ids = self.ids()?;
         let name_stem = util::safe_stem(id_or_name, "snapshot");
-        let mut by_name: Option<(String, u32, String)> = None;
-        let mut by_prefix: Option<(String, u32, String)> = None;
-        let mut blocked_name: Option<((String, u32, String), String)> = None;
-        let mut blocked_prefix: Option<((String, u32, String), String)> = None;
+        let mut by_name: Option<RecencyKey> = None;
+        let mut by_prefix: Option<RecencyKey> = None;
+        let mut blocked_name: Option<(RecencyKey, String)> = None;
+        let mut blocked_prefix: Option<(RecencyKey, String)> = None;
         for id in &ids {
             let prefix_match = id.starts_with(id_or_name);
             let family_match =
@@ -233,8 +233,8 @@ impl SnapshotStore {
                 by_prefix = Some(key);
             }
         }
-        if let Some((wall_time, ordinal, id)) = by_name {
-            let best_key = (wall_time, ordinal, id.clone());
+        if let Some((seconds, ordinal, millis, id)) = by_name {
+            let best_key = (seconds, ordinal, millis, id.clone());
             if let Some((blocked_key, message)) = blocked_name {
                 if blocked_key > best_key {
                     return Err(MemoryError::Corrupt(message));
@@ -242,8 +242,8 @@ impl SnapshotStore {
             }
             return Ok(Some(id));
         }
-        if let Some((wall_time, ordinal, id)) = by_prefix {
-            let best_key = (wall_time, ordinal, id.clone());
+        if let Some((seconds, ordinal, millis, id)) = by_prefix {
+            let best_key = (seconds, ordinal, millis, id.clone());
             if let Some((blocked_key, message)) = blocked_prefix {
                 if blocked_key > best_key {
                     return Err(MemoryError::Corrupt(message));
@@ -332,15 +332,34 @@ impl SnapshotStore {
     }
 }
 
-fn recency_key(snapshot: &Snapshot, id: &str) -> (String, u32, String) {
+type RecencyKey = (i64, u32, u32, String);
+
+fn recency_key(snapshot: &Snapshot, id: &str) -> RecencyKey {
     let info = snapshot_id_info(id);
     let ordinal = info.as_ref().map_or(1, |info| info.2);
-    let wall_time = DateTime::parse_from_rfc3339(&snapshot.timestamp)
-        .map(|time| time.naive_local().format("%Y%m%d%H%M%S").to_string())
-        .ok()
-        .or_else(|| info.map(|info| info.1))
-        .unwrap_or_default();
-    (wall_time, ordinal, id.to_string())
+    if let Ok(time) = DateTime::parse_from_rfc3339(&snapshot.timestamp) {
+        return (
+            time.timestamp(),
+            ordinal,
+            time.timestamp_subsec_millis(),
+            id.to_string(),
+        );
+    }
+    if let Some(seconds) = info.as_ref().and_then(|info| local_wall_seconds(&info.1)) {
+        // ID-only 候选没有毫秒 / 偏移。秒内取最晚毫秒，同秒同序号时排到有效快照之后；
+        // 宁可多报损坏，也不静默选到更旧的有效快照。
+        return (seconds, ordinal, 999, id.to_string());
+    }
+    (i64::MIN, ordinal, 0, id.to_string())
+}
+
+fn local_wall_seconds(wall: &str) -> Option<i64> {
+    let naive = NaiveDateTime::parse_from_str(wall, "%Y%m%d%H%M%S").ok()?;
+    // ID-only 损坏候选没有偏移；DST 回拨的模糊本地时间取较晚实例，宁可多报损坏也不静默回退。
+    Local
+        .from_local_datetime(&naive)
+        .latest()
+        .map(|time| time.timestamp())
 }
 
 /// 从 `stem_YYYYMMDD_HHMMSS[_N]` 形式的快照 ID 解析名称主干、本地时间与数值序号。
@@ -373,10 +392,15 @@ fn snapshot_id_info(id: &str) -> Option<(&str, String, u32)> {
     None
 }
 
-fn recency_key_from_id(id: &str) -> Option<(String, u32, String)> {
+fn recency_key_from_id(id: &str) -> Option<RecencyKey> {
     let (_, wall_time, ordinal) = snapshot_id_info(id)?;
-    // 与有效快照的 recency_key 使用同一排序空间：创建时的本地墙上时间 + 数值序号 + id。
-    Some((wall_time, ordinal, id.to_string()))
+    // 与有效快照的 recency_key 使用同一排序空间：绝对秒 + 序号 + 保守的秒内毫秒。
+    Some((
+        local_wall_seconds(&wall_time)?,
+        ordinal,
+        999,
+        id.to_string(),
+    ))
 }
 
 fn is_safe_snapshot_id(id: &str) -> bool {

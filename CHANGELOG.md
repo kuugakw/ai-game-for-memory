@@ -1,6 +1,6 @@
 # 更新记录
 
-## Unreleased — 游戏记忆：Episode、作用域信念与全量检查点
+## Unreleased — 游戏记忆：Episode、作用域信念、时间与全量检查点
 
 ### 新增
 
@@ -17,16 +17,19 @@
 - **带自动保护的全量恢复**：新增 `MemoryRestoreOptions`、`MemoryRestoreReport` 与 `MemoryHub::restore_memory_checkpoint`。默认先在原分支保存 `before-restore-<目标名>`；恢复前校验全部副本摘要，通过 `.agfm-restore-tx` 备份旧业务路径、安装 incoming、重建全部 Store、写分支注册表与提交标记。普通失败回滚旧文件 / 注册表 / 内存视图；进程中断后 `preparing` 回滚、`committed` 保留新状态并清理备份。损坏检查点在动 live 前返回 `Corrupt`，`doctor()` 新增 `memory_checkpoints` 层核对摘要。
 - **时间线分支**：`MemoryRestoreOptions::branch("what-if")` 从目标状态创建并切换到一个尚不存在的新分支；不指定则回到目标所属分支 / 检查点。注册表记录各分支头、分叉起点、活动分支与父链；原分支后续检查点保留且不串写。`list_memory_branches` / `current_memory_branch` 可读；删除拒绝分支头或其它检查点的父节点。没有 merge / rebase / cherry-pick。
 - **检查点持久化与 CLI**：`checkpoints/registry.json` + 不可变 manifest / 完整副本；`clear_all` 将检查点与分支一起清空并回到空 `main`，`stats` 报告检查点 / 分支数量与当前分支。新增 `agfm checkpoint create / list / restore [--branch ...] [--no-save] / branches / delete`。新增 `examples/game_checkpoint.rs`、5 项 `tests/memory_checkpoints.rs` 集成测试、2 项恢复事务单元测试与 1 项 CLI checkpoint 测试。
+- **知识游戏内有效期**：`KnowledgeDoc` / `RememberRequest` 新增 `valid_from: Option<i64>` 与 `valid_until: Option<i64>`（与 Episode `game_time` 同一宿主尺度，两端均含，`None` 为无界）；新增 `is_valid_at`、`overlaps_validity` 与 `.valid_from(...) / .valid_until(...)`。旧卡片缺字段自动无界兼容；反向区间返回 `InvalidInput`。`KnowledgeUpdate` 可设置 / 清除单个端点；精确去重 / 同文冲突槽位包含有效期端点，相似冲突只比较有效期有交集的事实，因此同一正文可在不同时代并存。
+- **`as_of` 历史读取**：`SearchOptions::as_of(t)` 在候选过滤阶段只保留有效期含 `t` 的文档；`SearchHit` 带回有效期端点；新增 `MemoryHub::list_knowledge_in_view_at` / `KnowledgeStore::list_in_view_at`。不设置时仍返回全部历史 / 未来文档，旧检索行为不变。CLI `remember` 支持 `--valid-from / --valid-until`，`recall` 与 `knowledge list` 支持 `--as-of`，`knowledge update` 支持设置、清除有效期端点。新增 `examples/game_timeline.rs`、2 项 `tests/knowledge_temporal.rs` 与 1 项 CLI 时间测试。
+- **审计一致性修复**：快照“最新”键不再截断到本地秒；它用内嵌 RFC3339 的绝对秒 + 同秒数值序号 + 毫秒 + ID，保留时区偏移与毫秒精度，ID-only 损坏候选以保守秒内上界比较，避免同秒不同名选错及损坏文件静默回退。知识加载把无法解析、空 ID、文件名与内嵌 `doc_id` 不匹配或重复的路径记入写保护；`upsert` 对这些路径返回 `Corrupt`，`remember / update / confirm` 不会覆盖取证文件，其它知识仍可写，只有 `clear_all` 或人工修复后重开解除保护。新增 `tests/knowledge_resilience.rs` 与快照毫秒 / 时区回归。
 
 ### 格式 / API 变化
 
 - `SCHEMA_VERSION` 升级为 `2`。未发布版本 2 现包含 episodes、知识视角字段与 checkpoints；新 workspace 写版本 2，已有版本 1 workspace 自动升级标记，之后不认识这些层的旧二进制会被 `UnsupportedFormat` 拒绝。正式发版时需按新增字段、格式升级与这些行为变化选择合适版本号。
-- `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch`，`CleanupReport` 新增 `episodes / memory_checkpoints`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型，`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit 的公开字段相应增加。`clear_all` 现在也删除检查点与分支并重置 `main`，删除文件计数包含检查点副本文件。
-- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；没有身份认证、嵌套信念、不确定度或信念时间演化。检查点也没有增量去重、压缩、加密、合并或选择性回滚；游戏时间有效期与生命周期自动化仍未实现。
+- `HubStats` 新增 `episodes / episodes_by_scope / memory_checkpoints / memory_branches / memory_branch`，`CleanupReport` 新增 `episodes / memory_checkpoints`（序列化输出增加字段；Rust 结构体字面量会受影响）。公开导出 Episode、检查点与分支类型，`KnowledgeView`、`DEFAULT_KNOWLEDGE_SCOPE`；`KnowledgeDoc` / RememberRequest / KnowledgeUpdate / SearchOptions / SearchHit 的公开字段相应增加（知识有效期字段、检索命中端点）。`clear_all` 现在也删除检查点与分支并重置 `main`，删除文件计数包含检查点副本文件。
+- `scope / holder` 是调用方负责的分区与认知标签，不是权限 / ACL；有效期是显式游戏内整数闭区间、`as_of` 是候选过滤，不做自动过期 / 自动修正。没有身份认证、嵌套信念或不确定度。检查点也没有增量去重、压缩、加密、合并或选择性回滚；重要度驱动的保留 / 强化 / 衰减 / 自动巩固仍未实现。
 
 ### 验证（开发分支）
 
-- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **137 项测试（41 单元 + 95 集成 + 1 文档）** 通过；`cargo run --example game_episode`、`game_beliefs`、`game_checkpoint` 通过。此时未发版。
+- WSL Debian 与 Windows MSVC Rust 1.85.1：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、全量 **142 项测试（41 单元 + 100 集成 + 1 文档）** 通过；`cargo run --example game_episode`、`game_beliefs`、`game_checkpoint`、`game_timeline` 通过。此时未发版。
 
 ## 0.1.2 — 2026-12-18 · 元数据更新、清理事务与诊断协调
 

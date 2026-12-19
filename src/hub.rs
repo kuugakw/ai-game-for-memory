@@ -757,6 +757,16 @@ impl MemoryHub {
         self.knowledge.list_in_view(category, view)
     }
 
+    /// 列出某读取视角内、在给定游戏时间点有效的知识（有效期两端均含）。
+    pub fn list_knowledge_in_view_at(
+        &self,
+        category: Option<&str>,
+        view: &KnowledgeView,
+        game_time: i64,
+    ) -> Result<Vec<KnowledgeDoc>> {
+        self.knowledge.list_in_view_at(category, view, game_time)
+    }
+
     /// 确认一条知识（`verified = true`、`provenance = user`、`source = user-confirmed`）。
     pub fn confirm_knowledge(&mut self, doc_id: &str) -> Result<KnowledgeDoc> {
         self.knowledge.confirm(doc_id)
