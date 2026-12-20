@@ -26,6 +26,7 @@
 ## 版本
 
 - [更新记录](../CHANGELOG.md)
+- [v0.3.2 发布说明](release-notes-v0.3.2.md)：快照 / Episode 时间排序、长文件名与刷盘错误传播修复
 - [v0.3.1 发布说明](release-notes-v0.3.1.md)：按 `dsh-ai-for-memory` 实战默认校准检索 / 上下文参数
 - [v0.3.0 发布说明](release-notes-v0.3.0.md)：`GameMemory` 游戏接入层
 - 历史版本：[v0.2.1](release-notes-v0.2.1.md) · [v0.2.0](release-notes-v0.2.0.md) · [v0.1.2](release-notes-v0.1.2.md) · [v0.1.1](release-notes-v0.1.1.md) · [v0.1.0](release-notes-v0.1.0.md)

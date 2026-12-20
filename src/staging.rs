@@ -223,8 +223,8 @@ impl StagingLog {
                 return Ok(());
             }
         }
-        // 跨过滚动边界：先刷盘并关闭旧文件
-        self.close();
+        // 跨过滚动边界：先刷盘并关闭旧文件；刷盘失败不能静默开始写新文件
+        self.close()?;
 
         let path = self.file_path_for(&hour_key);
         fs::create_dir_all(&self.staging_dir)?;
@@ -303,7 +303,7 @@ impl StagingLog {
         if let Err(err) = write_result {
             // 失败后不能再沿用一个可能已经写了半行的句柄；关闭并丢弃行数缓存，
             // 下次 append 会重新补换行并从字节行数恢复序号。
-            self.close();
+            let _ = self.close();
             self.counted_lines.remove(&path);
             return Err(MemoryError::Io(std::io::Error::new(
                 err.kind(),
@@ -331,7 +331,10 @@ impl StagingLog {
         let Some(last) = self.last_append.take() else {
             return Err(MemoryError::InvalidInput("没有可回滚的临时流水追加".into()));
         };
-        self.close();
+        if let Err(err) = self.close() {
+            self.last_append = Some(last);
+            return Err(err);
+        }
         let file = OpenOptions::new().write(true).open(&last.path)?;
         file.set_len(last.start_len)?;
         // set_len 已经成功后，无论 sync_all 是否成功，物理行数都回到了 entry_index；
@@ -401,23 +404,42 @@ impl StagingLog {
         Ok(self.scan()?.records)
     }
 
-    /// 关闭当前文件句柄（实例仍可继续使用，下次写入会重新打开）。
-    pub fn close(&mut self) {
+    /// 刷新并关闭当前文件句柄（实例仍可继续使用，下次写入会重新打开）。
+    ///
+    /// 底层 `flush` 失败会作为 [`MemoryError::Io`] 返回；失败时句柄已被丢弃，下次
+    /// `append` / `close` 会从磁盘重新打开或直接视为已关闭，不会把错误报告成成功。
+    pub fn close(&mut self) -> Result<()> {
+        self.close_with(|file| file.flush())
+    }
+
+    fn close_with<F>(&mut self, flush: F) -> Result<()>
+    where
+        F: FnOnce(&mut File) -> std::io::Result<()>,
+    {
+        let mut flush_error = None;
         if let Some(mut open) = self.current.take() {
-            let _ = open.file.flush();
+            if let Err(err) = flush(&mut open.file) {
+                flush_error = Some(MemoryError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!("刷新临时流水失败 {}: {err}", open.path.display()),
+                )));
+            }
         }
-        self.last_append = None;
+        if flush_error.is_none() {
+            self.last_append = None;
+        }
+        flush_error.map_or(Ok(()), Err)
     }
 
     /// 仅在磁盘数据已由外部事务移走后重置内存；不触碰文件。
     pub(crate) fn reset_after_clear(&mut self) {
-        self.close();
+        let _ = self.close();
         self.counted_lines.clear();
     }
 
     /// 删除所有临时流水文件并重置内存状态；返回删除的文件数。
     pub fn clear_all(&mut self) -> Result<usize> {
-        self.close();
+        self.close()?;
         self.counted_lines.clear();
         let entries = match fs::read_dir(&self.staging_dir) {
             Ok(entries) => entries,
@@ -542,7 +564,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            log.close();
+            log.close().unwrap();
         }
         let mut log = StagingLog::new(dir.path(), 1).unwrap();
         // 同一个小时键（本地时间）重新打开同一个文件
@@ -615,5 +637,42 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, MemoryError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn close_surfaces_flush_failure_and_discards_the_failed_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = StagingLog::new(dir.path(), 1).unwrap();
+        log.append(
+            "before close",
+            CoarseType::Action,
+            "",
+            VerifyStatus::Pending,
+            RiskLevel::Low,
+            None,
+        )
+        .unwrap();
+        let err = log
+            .close_with(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected flush failure",
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(&err, MemoryError::Io(io) if io.to_string().contains("刷新临时流水失败")));
+        assert!(log.current_file_path().is_none());
+        // 句柄已丢弃，重试 close 是幂等成功；后续写入会重新打开文件。
+        log.close().unwrap();
+        log.append(
+            "after close",
+            CoarseType::Action,
+            "",
+            VerifyStatus::Pending,
+            RiskLevel::Low,
+            None,
+        )
+        .unwrap();
+        assert_eq!(log.read_all().unwrap().len(), 2);
     }
 }

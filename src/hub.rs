@@ -617,7 +617,7 @@ impl MemoryHub {
         name: &str,
         message: Option<&str>,
     ) -> Result<MemoryCheckpoint> {
-        self.staging.close();
+        self.staging.close()?;
         self.checkpoints.create(&self.workspace, name, message)
     }
 
@@ -664,7 +664,7 @@ impl MemoryHub {
         self.checkpoints
             .plan_restore(&target, options.branch.as_deref())?;
         let previous_branch = self.checkpoints.active_branch().to_string();
-        self.staging.close();
+        self.staging.close()?;
         let safety_checkpoint = if options.save_current {
             Some(self.checkpoints.create(
                 &self.workspace,
@@ -1432,7 +1432,12 @@ impl MemoryHub {
         util::write_json_atomic(&manifest_path, &manifest)?;
 
         // staging 可能持有当前文件句柄；Windows 上重命名目录前必须先关闭。
-        self.staging.close();
+        if let Err(err) = self.staging.close() {
+            // 此时尚未移动任何业务路径；清掉刚建的事务壳，避免留下无备份的 Preparing 事务。
+            let _ = fs::remove_dir_all(&tx_dir);
+            let _ = fs::remove_dir(&tx_root);
+            return Err(err);
+        }
         let backup_dir = tx_dir.join("backup");
         for (index, original) in entries.iter().enumerate() {
             let source = self.workspace.join(original);
@@ -1550,8 +1555,7 @@ impl MemoryHub {
 
     /// 显式关闭：刷新流水文件句柄。之后可继续使用该实例（会自动重新打开）。
     pub fn close(&mut self) -> Result<()> {
-        self.staging.close();
-        Ok(())
+        self.staging.close()
     }
 }
 

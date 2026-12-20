@@ -6,10 +6,12 @@
 //!
 //! 这一层不替代归档流水：归档保留原始过程，Episode 是宿主明确记录的可检索剧情事件。
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -681,7 +683,7 @@ impl EpisodeStore {
         episodes.sort_by(|a, b| {
             a.game_time
                 .cmp(&b.game_time)
-                .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+                .then_with(|| compare_recorded_at(&a.recorded_at, &b.recorded_at))
                 .then_with(|| a.episode_id.cmp(&b.episode_id))
         });
         episodes
@@ -872,7 +874,7 @@ impl EpisodeStore {
                     .then_with(|| b.episode.game_time.cmp(&a.episode.game_time))
             };
             relevance
-                .then_with(|| b.episode.recorded_at.cmp(&a.episode.recorded_at))
+                .then_with(|| compare_recorded_at(&b.episode.recorded_at, &a.episode.recorded_at))
                 .then_with(|| a.episode.episode_id.cmp(&b.episode.episode_id))
         });
         let top_k = options.top_k.unwrap_or(DEFAULT_EPISODE_TOP_K);
@@ -946,6 +948,26 @@ fn normalized_list(values: Vec<String>, field: &str) -> Result<Vec<String>> {
 
 fn canonical_equals(left: &str, right: &str) -> bool {
     text::canonical_text(left) == text::canonical_text(right)
+}
+
+/// 保存时间是带时区偏移的 RFC 3339 字符串；必须比较绝对时刻，不能比较字面字典序。
+///
+/// 同一绝对时刻不同写法用原字符串打破平局；无效旧时间戳统一早于可解析时间戳，二者都无效时
+/// 保留确定的字典序，避免旧数据在列表中随机漂移。
+fn compare_recorded_at(left: &str, right: &str) -> Ordering {
+    let instant = |value: &str| {
+        DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|time| (time.timestamp(), time.timestamp_subsec_nanos()))
+    };
+    match (instant(left), instant(right)) {
+        (Some(left_instant), Some(right_instant)) => left_instant
+            .cmp(&right_instant)
+            .then_with(|| left.cmp(right)),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => left.cmp(right),
+    }
 }
 
 fn build_index(episode: &Episode) -> EpisodeIndex {

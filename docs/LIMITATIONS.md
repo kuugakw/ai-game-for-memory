@@ -36,4 +36,4 @@
 - [ ] 基准数据（延迟、召回、体积）与规模压测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](DESIGN.md)；版本变化见 [`CHANGELOG.md`](../CHANGELOG.md)；
-本版摘要与升级注意见 [`docs/release-notes-v0.3.1.md`](release-notes-v0.3.1.md)；v0.3.0 见 [`docs/release-notes-v0.3.0.md`](release-notes-v0.3.0.md)，更早版本见 [`docs/release-notes-v0.1.2.md`](release-notes-v0.1.2.md)。
+本版摘要与升级注意见 [`docs/release-notes-v0.3.2.md`](release-notes-v0.3.2.md)；更早版本见 [更新记录](../CHANGELOG.md) 与 [文档索引](README.md)。

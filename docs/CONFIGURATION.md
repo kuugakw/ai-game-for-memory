@@ -70,10 +70,10 @@ my_workspace/
 
 **保证**
 
-- 所有整文件 JSON 状态（meta / context / 知识 / 事件 / 概念图 / 快照 / 行为 / 决策审查 / 检查点 manifest 与分支注册表）通过临时文件 + `sync_all` + rename 原子替换；检查点数据文件也逐个原子写入临时目录后再整体 rename 为正式检查点；
+- 所有整文件 JSON 状态（meta / context / 知识 / 事件 / 概念图 / 快照 / 行为 / 决策审查 / 检查点 manifest 与分支注册表）通过同目录短临时名 `.agfm-tmp-{pid}-{counter}` + `sync_all` + rename 原子替换；检查点数据文件也逐个原子写入临时目录后再整体 rename 为正式检查点。`hashed_stem` 结果最多 250 字节（加 `.json` 后不超过常见 255 字节单组件），超长显式 ID / 快照名的安全前缀截断并保留原始哈希；只约束单个文件名，不保证旧 Windows `MAX_PATH` 整路径；
 - 内存状态在写盘失败时回滚：`ContextWindow` 的 `add / clear / restore_*` 失败不留下幽灵条目；`remove_knowledge` 删除失败时保持内存与磁盘一致；`clear_context` 清空失败时会回滚本次自动快照；行为状态变化先把 pending 迁移意图写入行为 JSON，再追加带同一 `transition_id` 的 `transitions.log` 行，最后清除 pending；普通失败会撤销刚发布的状态，进程中断则由下次打开补齐或清理日志；
 - 同一个 workspace 只能被一个 `MemoryHub` 实例打开（同进程 / 跨进程）：打开时对 `.agfm.lock` 取操作系统级独占锁，拿不到返回 `MemoryError::Locked`；进程崩溃由操作系统自动释放锁；
-- 流水与归档的 JSONL 追加是“写入 + flush”；单行坏数据被读取时跳过，`doctor()` 可查；重新打开会修复被截断的行尾；
+- 流水与归档的 JSONL 追加是“写入 + flush”；单行坏数据被读取时跳过，`doctor()` 可查；重新打开会修复被截断的行尾。v0.3.2 起 `StagingLog::close -> Result<()>`，显式 `MemoryHub::close`、建 / 恢复检查点、滚动换文件与清空都会传播 `flush` 失败并丢弃失败句柄；
 - `full_cleanup()` 先归档；本次归档有 `failed` 条目（包括无法解析的坏行）时跳过过期文件清理；当前正在写的文件永不清理；
 - `restore_memory_checkpoint()` 先校验目标副本，再在 `.agfm-restore-tx/` 中保留当前业务文件与分支注册表备份，安装目标副本并重建全部内存 Store 后才提交。普通失败恢复旧文件 / 旧注册表 / 旧内存；进程中断时下次打开会回滚未提交事务，已提交则只清理备份并保留新状态。
 - `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、relations、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。

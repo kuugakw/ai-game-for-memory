@@ -233,19 +233,19 @@ impl SnapshotStore {
                 by_prefix = Some(key);
             }
         }
-        if let Some((seconds, ordinal, millis, id)) = by_name {
-            let best_key = (seconds, ordinal, millis, id.clone());
+        if let Some((seconds, nanos, ordinal, id)) = by_name {
+            let best_key = (seconds, nanos, ordinal, id.clone());
             if let Some((blocked_key, message)) = blocked_name {
-                if blocked_key > best_key {
+                if blocked_may_be_newer(&blocked_key, &best_key) {
                     return Err(MemoryError::Corrupt(message));
                 }
             }
             return Ok(Some(id));
         }
-        if let Some((seconds, ordinal, millis, id)) = by_prefix {
-            let best_key = (seconds, ordinal, millis, id.clone());
+        if let Some((seconds, nanos, ordinal, id)) = by_prefix {
+            let best_key = (seconds, nanos, ordinal, id.clone());
             if let Some((blocked_key, message)) = blocked_prefix {
-                if blocked_key > best_key {
+                if blocked_may_be_newer(&blocked_key, &best_key) {
                     return Err(MemoryError::Corrupt(message));
                 }
             }
@@ -332,6 +332,10 @@ impl SnapshotStore {
     }
 }
 
+/// 排序依次使用：绝对时刻的秒、绝对时刻的纳秒、同一名称族内的冲突序号、ID。
+///
+/// 文件名冲突序号只属于名称族内部，不能压过真实内嵌时间；否则同秒内较旧的 `_2`
+/// 会排在毫秒更晚的无后缀快照之前，ID 前缀 / 全量列表都会选错“最新”。
 type RecencyKey = (i64, u32, u32, String);
 
 fn recency_key(snapshot: &Snapshot, id: &str) -> RecencyKey {
@@ -340,17 +344,17 @@ fn recency_key(snapshot: &Snapshot, id: &str) -> RecencyKey {
     if let Ok(time) = DateTime::parse_from_rfc3339(&snapshot.timestamp) {
         return (
             time.timestamp(),
+            time.timestamp_subsec_nanos(),
             ordinal,
-            time.timestamp_subsec_millis(),
             id.to_string(),
         );
     }
     if let Some(seconds) = info.as_ref().and_then(|info| local_wall_seconds(&info.1)) {
-        // ID-only 候选没有毫秒 / 偏移。秒内取最晚毫秒，同秒同序号时排到有效快照之后；
+        // ID-only 候选没有小数秒 / 偏移。秒内取最大的纳秒占位，排到有效快照之后；
         // 宁可多报损坏，也不静默选到更旧的有效快照。
-        return (seconds, ordinal, 999, id.to_string());
+        return (seconds, u32::MAX, ordinal, id.to_string());
     }
-    (i64::MIN, ordinal, 0, id.to_string())
+    (i64::MIN, 0, ordinal, id.to_string())
 }
 
 fn local_wall_seconds(wall: &str) -> Option<i64> {
@@ -394,13 +398,32 @@ fn snapshot_id_info(id: &str) -> Option<(&str, String, u32)> {
 
 fn recency_key_from_id(id: &str) -> Option<RecencyKey> {
     let (_, wall_time, ordinal) = snapshot_id_info(id)?;
-    // 与有效快照的 recency_key 使用同一排序空间：绝对秒 + 序号 + 保守的秒内毫秒。
+    // 与有效快照的 recency_key 使用同一排序空间：绝对秒 + 保守的秒内纳秒 + 名称冲突序号。
     Some((
         local_wall_seconds(&wall_time)?,
+        u32::MAX,
         ordinal,
-        999,
         id.to_string(),
     ))
+}
+
+/// 损坏候选只有 ID 的秒级本地钟面，没有内嵌小数秒。不同名称族的序号不能拿来证明
+/// “更旧”；同一秒只能保守地视为可能更新。同一名称族内序号就是名称冲突创建次序，
+/// 较低序号可确定为旧，避免较旧的同名坏文件阻断较新的有效快照。
+fn blocked_may_be_newer(blocked: &RecencyKey, best: &RecencyKey) -> bool {
+    if blocked.0 != best.0 {
+        return blocked.0 > best.0;
+    }
+    let (Some(blocked_info), Some(best_info)) =
+        (snapshot_id_info(&blocked.3), snapshot_id_info(&best.3))
+    else {
+        return true;
+    };
+    if blocked_info.0 == best_info.0 {
+        blocked.2 > best.2
+    } else {
+        true
+    }
 }
 
 fn is_safe_snapshot_id(id: &str) -> bool {

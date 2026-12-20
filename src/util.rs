@@ -90,36 +90,32 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// 把任意标识符转换为稳定、安全、可跨平台的文件名主干。
 ///
 /// 只保留 ASCII 字母、数字、`_`、`-`；发生替换时追加原始字符串的 8 位哈希，
-/// 避免不同的 ID 落到同一个文件名。对于简单 ID（例如 `save_1`）原样返回。
+/// 避免不同的 ID 落到同一个文件名。对于不超长的简单 ID（例如 `save_1`）原样返回。
+/// 超长输入会截断并追加哈希；结果最多 223 字节，给快照时间 / 冲突序号 / `.json`
+/// 后缀留出单路径组件（常见文件系统 255 字节）以内的余量。这里只约束单个文件名，
+/// 不保证完整路径永远低于旧 Windows `MAX_PATH`。
 pub fn safe_stem(name: &str, fallback: &str) -> String {
-    let safe: String = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = safe.trim_matches('_');
-    if !safe.is_empty() && safe == name {
+    const MAX_SAFE_STEM_BYTES: usize = 223;
+    let safe = sanitize_stem(name);
+    if !safe.is_empty() && safe == name && safe.len() <= MAX_SAFE_STEM_BYTES {
         return safe.to_string();
     }
-    let digest = &sha256_hex(name)[..8];
-    if safe.is_empty() {
-        format!("{fallback}_{digest}")
-    } else {
-        format!("{safe}_{digest}")
-    }
+    hashed_with_limit(&safe, name, fallback, MAX_SAFE_STEM_BYTES)
 }
 
 /// 为需要按 ID 稳定寻址的文件生成带哈希后缀的文件名主干（不含扩展名）。
 ///
 /// 总是追加 8 位哈希：即使 ID 大小写不同（`Foo` / `foo`），在 Windows 这类
-/// 大小写不敏感的文件系统上也不会互相覆盖。
+/// 大小写不敏感的文件系统上也不会互相覆盖。安全前缀最多保留 241 字节，结果最多
+/// 250 字节，加 `.json` 后不超过常见文件系统 255 字节单组件上限。
 pub fn hashed_stem(id: &str, fallback: &str) -> String {
-    let safe: String = id
+    const MAX_HASHED_STEM_BYTES: usize = 250;
+    let safe = sanitize_stem(id);
+    hashed_with_limit(&safe, id, fallback, MAX_HASHED_STEM_BYTES)
+}
+
+fn sanitize_stem(value: &str) -> String {
+    value
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -128,14 +124,28 @@ pub fn hashed_stem(id: &str, fallback: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    let safe = safe.trim_matches('_');
-    let digest = &sha256_hex(id)[..8];
-    if safe.is_empty() {
-        format!("{fallback}_{digest}")
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string()
+}
+
+fn hashed_with_limit(safe: &str, original: &str, fallback: &str, max_bytes: usize) -> String {
+    let digest = &sha256_hex(original)[..8];
+    let suffix = format!("_{digest}");
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut base = if safe.is_empty() {
+        sanitize_stem(fallback)
     } else {
-        format!("{safe}_{digest}")
+        safe.to_string()
+    };
+    if base.len() > budget {
+        base.truncate(budget);
+        base = base.trim_end_matches('_').to_string();
     }
+    if base.is_empty() {
+        base.push_str("item");
+    }
+    format!("{base}{suffix}")
 }
 
 /// 用于拒绝覆盖的路径身份：Windows / 默认 macOS 文件系统大小写不敏感。
@@ -176,15 +186,13 @@ pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
 
     let mut last_err: Option<std::io::Error> = None;
     for _ in 0..8 {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
+        // 临时名不拼接目标文件名：否则接近文件系统上限的长目标名在原子写临时文件阶段
+        // 仍会 ENAMETOOLONG。PID + 进程内单调计数器足以在目标目录中区分并发写入。
+        let tmp = parent.join(format!(".agfm-tmp-{}-{counter}", std::process::id()));
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -345,6 +353,27 @@ mod tests {
         assert_ne!(hashed_stem("Foo", "doc"), hashed_stem("foo", "doc"));
         assert!(!hashed_stem("a/b", "doc").contains('/'));
         assert!(hashed_stem("k_1", "doc").starts_with("k_1_"));
+    }
+
+    #[test]
+    fn stems_are_bounded_and_long_ascii_ids_stay_distinct() {
+        let long = "a".repeat(250);
+        let safe = safe_stem(&long, "snapshot");
+        assert!(safe.len() <= 223);
+        assert!(safe.ends_with(&sha256_hex(&long)[..8]));
+        assert_eq!(safe, safe_stem(&long, "snapshot"));
+        assert!(safe.contains("_"));
+        assert_ne!(
+            safe_stem(&"a".repeat(250), "snapshot"),
+            safe_stem(&"a".repeat(249), "snapshot")
+        );
+        let hashed = hashed_stem(&long, "doc");
+        assert!(hashed.len() <= 250);
+        assert!(hashed.len() + ".json".len() <= 255);
+        assert!(hashed.ends_with(&sha256_hex(&long)[..8]));
+        let fallback_only = hashed_stem("", &"f".repeat(300));
+        assert!(fallback_only.len() <= 250);
+        assert!(hashed_stem(&"f".repeat(300), "doc").len() <= 250);
     }
 
     #[test]

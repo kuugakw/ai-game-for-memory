@@ -56,4 +56,4 @@ assert!(prompt.estimated_tokens <= 480);
 ## 验证
 
 - `Config::default()` 单测锁定：`context_max_tokens=60000`、`conflict_threshold=0.55`、`hybrid_vector_weight=0.1`、`rag_top_k=5`。
-- 既有 186 项测试在 WSL Debian 与 Windows MSVC（Rust 1.85.1）通过；9 个示例、rustdoc `-D warnings`、package / publish dry-run 通过。参数默认变化没有改变 schema 或 API。
+- 既有 191 项测试在 WSL Debian 与 Windows MSVC（Rust 1.85.1）通过；9 个示例、rustdoc `-D warnings`、package / publish dry-run 通过。参数默认变化没有改变 schema 或 API。
