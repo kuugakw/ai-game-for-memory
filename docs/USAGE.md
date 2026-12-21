@@ -11,10 +11,10 @@
 ```toml
 # Cargo.toml
 [dependencies]
-ai-game-for-memory = "0.3.2"
+ai-game-for-memory = "0.4.0"
 
 # 或直接依赖 GitHub tag / 本地仓库：
-# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.3.2" }
+# ai-game-for-memory = { git = "https://github.com/kuugakw/ai-game-for-memory", tag = "v0.4.0" }
 # ai-game-for-memory = { path = "../ai-game-for-memory" }
 ```
 
@@ -109,8 +109,8 @@ cargo run --example demo
 ### 作为命令行工具使用
 
 ```bash
-# 从 crates.io 安装 v0.3.2（仓库根目录也可用 cargo install --path .）
-cargo install ai-game-for-memory --version 0.3.2 --locked
+# 从 crates.io 安装 v0.4.0（仓库根目录也可用 cargo install --path .）
+cargo install ai-game-for-memory --version 0.4.0 --locked
 
 agfm -w save_001_memory stage action "进入酒馆" --source game_loop
 agfm -w save_001_memory archive

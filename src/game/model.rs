@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::consolidation::{ConsolidationPolicy, ConsolidationReport};
-use crate::episode::EpisodeHit;
+use crate::episode::{EpisodeHit, EpisodeRequest};
 use crate::knowledge::{ConflictReason, SearchHit};
 use crate::lifecycle::{LifecyclePolicy, LifecycleReport};
 
@@ -108,8 +108,25 @@ pub struct RecallOptions {
     pub max_commitments: usize,
     /// 最多返回关系数。
     pub max_relationships: usize,
+    /// 最多返回章节 / 任务摘要数。
+    #[serde(default = "default_max_summaries")]
+    pub max_summaries: usize,
     /// 是否纳入生命周期 / 承诺已归档或关闭的项。
     pub include_closed: bool,
+    /// 是否把该角色的主动观察纳入 Episode 召回（即便事件 scope 不授予该角色）。
+    #[serde(default = "default_true")]
+    pub include_observations: bool,
+    /// 只返回该角色有 Active 观察的 Episode；不混入仅凭 scope 可见的记录。
+    #[serde(default)]
+    pub observed_only: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_summaries() -> usize {
+    2
 }
 
 impl Default for RecallOptions {
@@ -122,7 +139,10 @@ impl Default for RecallOptions {
             max_episodes: 5,
             max_commitments: 5,
             max_relationships: 10,
+            max_summaries: 2,
             include_closed: false,
+            include_observations: true,
+            observed_only: false,
         }
     }
 }
@@ -172,6 +192,24 @@ impl RecallOptions {
         self
     }
 
+    /// 设置摘要上限。
+    pub fn max_summaries(mut self, max: usize) -> Self {
+        self.max_summaries = max;
+        self
+    }
+
+    /// 是否纳入角色观察（默认为 true）。
+    pub fn include_observations(mut self, include: bool) -> Self {
+        self.include_observations = include;
+        self
+    }
+
+    /// 只返回该角色明确观察过的 Episode。
+    pub fn observed_only(mut self, only: bool) -> Self {
+        self.observed_only = only;
+        self
+    }
+
     /// 纳入已归档知识 / Episode 与已关闭承诺。
     pub fn include_closed(mut self, include: bool) -> Self {
         self.include_closed = include;
@@ -191,6 +229,8 @@ pub enum RecallSource {
     Commitment,
     /// 角色态度。
     Relationship,
+    /// 可追溯的章节 / 任务摘要。
+    Summary,
 }
 
 /// 为什么一条记忆被纳入候选集合。
@@ -227,6 +267,10 @@ pub struct RecallBundle {
     pub commitments: Vec<Commitment>,
     /// 以该角色为起点的关系态度。
     pub relationships: Vec<Relationship>,
+    /// 可追溯的章节 / 任务 / 会话摘要。
+    pub summaries: Vec<StorySummary>,
+    /// 已返回 Episode 对应的该角色 Active 观察，不包含其他角色的观察。
+    pub observations: BTreeMap<String, Observation>,
     /// 每条选中记忆的来源与理由。
     pub explanations: Vec<RecallExplanation>,
 }
@@ -320,6 +364,24 @@ pub struct GameInfo {
     pub open_commitment_count: usize,
     /// 关系态度总数。
     pub relationship_count: usize,
+    /// 观察记录总数（含已撤回）。
+    pub observation_count: usize,
+    /// Active 观察数。
+    pub active_observation_count: usize,
+    /// 叙事摘要总数（含已失效）。
+    pub summary_count: usize,
+    /// Active 叙事摘要数。
+    pub active_summary_count: usize,
+    /// 承诺计划步骤总数。
+    pub commitment_step_count: usize,
+    /// 关系事件历史条数。
+    pub relationship_event_count: usize,
+    /// 承诺事件历史条数。
+    pub commitment_event_count: usize,
+    /// 幂等事件回执数。
+    pub event_receipt_count: usize,
+    /// 按角色使用的记忆强度记录数。
+    pub memory_usage_count: usize,
 }
 
 /// 未提交回合摘要。
@@ -335,6 +397,14 @@ pub struct PendingTurnInfo {
     pub commitment_changes: usize,
     /// 缓冲的关系新增 / 更新数。
     pub relationship_changes: usize,
+    /// 缓冲的观察新增 / 撤回数。
+    pub observation_changes: usize,
+    /// 缓冲的叙事摘要新增 / 修改 / 失效数。
+    pub summary_changes: usize,
+    /// 缓冲的记忆使用计数更新数。
+    pub usage_changes: usize,
+    /// 缓冲的幂等事件回执数。
+    pub event_changes: usize,
     /// 是否已开始向 MemoryHub 应用（开始后不能直接丢弃，只能重试提交到幂等收敛）。
     pub commit_started: bool,
 }
@@ -369,6 +439,93 @@ pub enum CommitmentStatus {
     Expired,
 }
 
+/// 计划步骤状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitmentStepStatus {
+    /// 尚未完成。
+    Pending,
+    /// 已完成。
+    Done,
+    /// 已跳过（可选步骤或不再适用）。
+    Skipped,
+    /// 受阻，仍需宿主处理。
+    Blocked,
+}
+
+/// 新增计划步骤的请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitmentStepRequest {
+    /// 可选显式 ID；无则由游戏层稳定生成。
+    pub step_id: Option<String>,
+    /// 步骤内容。
+    pub description: String,
+    /// 可选完成条件。
+    pub condition: Option<String>,
+    /// 是否可跳过而不影响承诺完成度。
+    pub optional: bool,
+    /// 可选步骤截止游戏时间。
+    pub due_at: Option<i64>,
+}
+
+impl CommitmentStepRequest {
+    /// 创建待办步骤。
+    pub fn new(description: impl Into<String>) -> Self {
+        Self {
+            step_id: None,
+            description: description.into(),
+            condition: None,
+            optional: false,
+            due_at: None,
+        }
+    }
+
+    /// 指定显式步骤 ID。
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.step_id = Some(id.into());
+        self
+    }
+
+    /// 设置完成条件。
+    pub fn condition(mut self, condition: impl Into<String>) -> Self {
+        self.condition = Some(condition.into());
+        self
+    }
+
+    /// 标记为可选步骤。
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    /// 设置步骤截止游戏时间。
+    pub fn due_at(mut self, game_time: i64) -> Self {
+        self.due_at = Some(game_time);
+        self
+    }
+}
+
+/// 已持久化的计划步骤。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitmentStep {
+    /// 稳定步骤 ID（在同一承诺内唯一）。
+    pub step_id: String,
+    /// 步骤内容。
+    pub description: String,
+    /// 完成条件。
+    pub condition: Option<String>,
+    /// 是否可跳过。
+    pub optional: bool,
+    /// 步骤截止游戏时间。
+    pub due_at: Option<i64>,
+    /// 当前状态。
+    pub status: CommitmentStepStatus,
+    /// 最近一次状态变更回合。
+    pub updated_turn: Option<u64>,
+    /// 最近一次变更的说明 / 证据。
+    pub note: Option<String>,
+}
+
 /// 新增承诺请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitmentRequest {
@@ -388,6 +545,9 @@ pub struct CommitmentRequest {
     pub made_at: Option<i64>,
     /// 到期游戏时间（含）；`None` 为无期限。
     pub due_at: Option<i64>,
+    /// 计划步骤；初始均 Pending，同一承诺内 step_id 必须唯一。
+    #[serde(default)]
+    pub steps: Vec<CommitmentStepRequest>,
 }
 
 impl CommitmentRequest {
@@ -402,6 +562,7 @@ impl CommitmentRequest {
             scope: WORLD_SCOPE.to_string(),
             made_at: None,
             due_at: None,
+            steps: Vec::new(),
         }
     }
 
@@ -434,6 +595,21 @@ impl CommitmentRequest {
         self.due_at = Some(game_time);
         self
     }
+
+    /// 追加一个计划步骤。
+    pub fn step(mut self, step: CommitmentStepRequest) -> Self {
+        self.steps.push(step);
+        self
+    }
+
+    /// 追加多个计划步骤。
+    pub fn steps<I>(mut self, steps: I) -> Self
+    where
+        I: IntoIterator<Item = CommitmentStepRequest>,
+    {
+        self.steps.extend(steps);
+        self
+    }
 }
 
 /// 对未完成承诺的再协商更新；`None` 字段保持原值。
@@ -445,6 +621,8 @@ pub struct CommitmentUpdate {
     pub counterparty: Option<Option<String>>,
     /// `Some(Some(time))` 延期 / 提前，`Some(None)` 改为无期限。
     pub due_at: Option<Option<i64>>,
+    /// 重谈原因 / 证据说明。
+    pub reason: Option<String>,
 }
 
 impl CommitmentUpdate {
@@ -482,6 +660,12 @@ impl CommitmentUpdate {
         self.due_at = Some(None);
         self
     }
+
+    /// 设置本次重谈的原因。
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
 }
 
 /// 持久承诺 / 计划。
@@ -509,6 +693,9 @@ pub struct Commitment {
     pub created_turn: u64,
     /// 最近变更回合。
     pub updated_turn: u64,
+    /// 有序计划步骤；旧数据缺省为空。
+    #[serde(default)]
+    pub steps: Vec<CommitmentStep>,
 }
 
 /// 角色对另一角色的三维态度。
@@ -627,6 +814,111 @@ pub struct Relationship {
     pub attitude: Attitude,
     /// 最近更新回合。
     pub updated_turn: u64,
+    /// 最近一次变化的原因（由宿主提供，不是模型推断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<String>,
+}
+
+/// 关系写入的因果上下文。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationshipContext {
+    /// 变化原因。
+    pub reason: Option<String>,
+    /// 支撑这次变化的已提交 / 本回合已缓冲 Episode。
+    pub episode_id: Option<String>,
+}
+
+impl RelationshipContext {
+    /// 空上下文。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置原因。
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// 关联一条事件证据。
+    pub fn episode(mut self, episode_id: impl Into<String>) -> Self {
+        self.episode_id = Some(episode_id.into());
+        self
+    }
+}
+
+/// 关系变化类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationshipEventKind {
+    /// 完整设置。
+    Set,
+    /// 增量调整。
+    Adjusted,
+    /// 移除态度。
+    Removed,
+}
+
+/// 只追加的关系变化历史。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationshipEvent {
+    /// 稳定事件 ID。
+    pub event_id: String,
+    /// 态度持有者。
+    pub from: String,
+    /// 态度对象。
+    pub to: String,
+    /// 变化类别。
+    pub kind: RelationshipEventKind,
+    /// 变化前态度；此前不存在时为 None。
+    pub before: Option<Attitude>,
+    /// 变化后态度；移除时为 None。
+    pub after: Option<Attitude>,
+    /// 原因。
+    pub reason: Option<String>,
+    /// 证据 Episode ID。
+    pub episode_id: Option<String>,
+    /// 发生回合。
+    pub turn: u64,
+    /// 发生游戏时间。
+    pub game_time: i64,
+}
+
+/// 承诺 / 计划历史事件类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitmentEventKind {
+    /// 新建。
+    Created,
+    /// 摘要 / 对方 / 到期时间重谈。
+    Updated,
+    /// 状态变化。
+    StatusChanged,
+    /// 计划步骤新增或状态变化。
+    StepChanged,
+}
+
+/// 只追加的承诺 / 计划历史。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitmentEvent {
+    /// 稳定事件 ID。
+    pub event_id: String,
+    /// 所属承诺。
+    pub commitment_id: String,
+    /// 类别。
+    pub kind: CommitmentEventKind,
+    /// 变化前状态。
+    pub from_status: Option<CommitmentStatus>,
+    /// 变化后状态。
+    pub to_status: CommitmentStatus,
+    /// 原因。
+    pub reason: Option<String>,
+    /// 变更细节（例如步骤 ID / 新到期时间）。
+    pub detail: Option<String>,
+    /// 发生回合。
+    pub turn: u64,
+    /// 发生游戏时间。
+    pub game_time: i64,
 }
 
 /// 回合内知识写入的结果类别。
@@ -675,6 +967,24 @@ pub struct TurnCommitReport {
     pub commitments_applied: usize,
     /// 应用的关系态度变更数。
     pub relationships_applied: usize,
+    /// 应用的观察新增 / 撤回数。
+    #[serde(default)]
+    pub observations_applied: usize,
+    /// 应用 / 修订 / 失效的摘要数。
+    #[serde(default)]
+    pub summaries_applied: usize,
+    /// 追加的关系历史事件数。
+    #[serde(default)]
+    pub relationship_events_applied: usize,
+    /// 追加的承诺历史事件数。
+    #[serde(default)]
+    pub commitment_events_applied: usize,
+    /// 更新的角色记忆使用记录数。
+    #[serde(default)]
+    pub usage_updates_applied: usize,
+    /// 新增的幂等事件回执数。
+    #[serde(default)]
+    pub event_receipts_applied: usize,
 }
 
 /// 由宿主显式触发的游戏时间整理策略。
@@ -717,6 +1027,528 @@ pub struct MaintenanceReport {
     pub consolidation: Option<ConsolidationReport>,
 }
 
+/// 角色获知一条事件的渠道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationChannel {
+    /// 亲历。
+    Witnessed,
+    /// 听他人说（可能是谣言 / 谎言）。
+    Heard,
+    /// 阅读到。
+    Read,
+    /// 由已知信息推断。
+    Inferred,
+}
+
+impl ObservationChannel {
+    /// 面向提示与解释的中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Witnessed => "亲历",
+            Self::Heard => "听说",
+            Self::Read => "读到",
+            Self::Inferred => "推断",
+        }
+    }
+
+    fn default_confidence(self) -> f32 {
+        match self {
+            Self::Witnessed => 1.0,
+            Self::Read => 0.9,
+            Self::Heard => 0.7,
+            Self::Inferred => 0.5,
+        }
+    }
+
+    pub(super) fn boost_weight(self) -> f64 {
+        match self {
+            Self::Witnessed => 0.15,
+            Self::Read => 0.10,
+            Self::Heard => 0.05,
+            Self::Inferred => 0.02,
+        }
+    }
+}
+
+/// 角色观察的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationStatus {
+    /// 当前仍生效。
+    Active,
+    /// 已撤回，不再参与默认召回，但记录仍保留供审计。
+    Retracted,
+}
+
+/// 新增一条角色观察的请求。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservationRequest {
+    /// 可选显式 ID；无则由游戏层生成。
+    pub observation_id: Option<String>,
+    /// 获知者角色 ID。
+    pub actor_id: String,
+    /// 被观察到的事件 ID；可引用本回合已经缓冲的 Episode。
+    pub episode_id: String,
+    /// 获知渠道。
+    pub channel: ObservationChannel,
+    /// 来源角色（例如告诉该角色的人）。
+    pub source_actor_id: Option<String>,
+    /// 自由来源说明（书、物件、流言等）。
+    pub source_note: Option<String>,
+    /// 置信度 `[0,1]`。
+    pub confidence: f32,
+    /// 获知游戏时间；默认当前回合时间。
+    pub learned_at: Option<i64>,
+}
+
+impl ObservationRequest {
+    /// 创建观察请求；默认置信度按渠道取值（亲历 1.0 / 读到 0.9 / 听说 0.7 / 推断 0.5）。
+    pub fn new(
+        actor_id: impl Into<String>,
+        episode_id: impl Into<String>,
+        channel: ObservationChannel,
+    ) -> Self {
+        Self {
+            observation_id: None,
+            actor_id: actor_id.into(),
+            episode_id: episode_id.into(),
+            channel,
+            source_actor_id: None,
+            source_note: None,
+            confidence: channel.default_confidence(),
+            learned_at: None,
+        }
+    }
+
+    /// 指定显式 ID。
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.observation_id = Some(id.into());
+        self
+    }
+
+    /// 指定来源角色。
+    pub fn source_actor(mut self, actor_id: impl Into<String>) -> Self {
+        self.source_actor_id = Some(actor_id.into());
+        self
+    }
+
+    /// 指定自由来源说明。
+    pub fn source_note(mut self, note: impl Into<String>) -> Self {
+        self.source_note = Some(note.into());
+        self
+    }
+
+    /// 设置置信度。
+    pub fn confidence(mut self, confidence: f32) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
+    /// 设置获知游戏时间。
+    pub fn learned_at(mut self, game_time: i64) -> Self {
+        self.learned_at = Some(game_time);
+        self
+    }
+}
+
+/// 一个角色对一条事件的具体获知记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Observation {
+    /// 稳定观察 ID。
+    pub observation_id: String,
+    /// 获知者。
+    pub actor_id: String,
+    /// 被获知的事件。
+    pub episode_id: String,
+    /// 获知渠道。
+    pub channel: ObservationChannel,
+    /// 来源角色。
+    pub source_actor_id: Option<String>,
+    /// 自由来源说明。
+    pub source_note: Option<String>,
+    /// 置信度 `[0,1]`。
+    pub confidence: f32,
+    /// 获知游戏时间。
+    pub learned_at: i64,
+    /// 当前状态。
+    pub status: ObservationStatus,
+    /// 创建回合。
+    pub created_turn: u64,
+    /// 最近更新回合。
+    pub updated_turn: u64,
+    /// 撤回回合。
+    pub retracted_turn: Option<u64>,
+    /// 撤回原因。
+    pub retraction_reason: Option<String>,
+}
+
+/// 叙事摘要种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorySummaryKind {
+    /// 章节摘要。
+    Chapter,
+    /// 任务摘要。
+    Quest,
+    /// 会话摘要。
+    Session,
+    /// 故事弧摘要。
+    Arc,
+}
+
+impl StorySummaryKind {
+    /// 面向提示与解释的中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chapter => "章节",
+            Self::Quest => "任务",
+            Self::Session => "会话",
+            Self::Arc => "故事弧",
+        }
+    }
+}
+
+/// 叙事摘要状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorySummaryStatus {
+    /// 当前有效。
+    Active,
+    /// 已显式失效（被更正 / 替代）。
+    Invalidated,
+}
+
+/// 新建或修订一条叙事摘要的请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorySummaryRequest {
+    /// 可选显式 ID；指定已存在的 Active ID 表示修订并增加 revision。
+    pub summary_id: Option<String>,
+    /// 摘要种类。
+    pub kind: StorySummaryKind,
+    /// 标题。
+    pub title: String,
+    /// 摘要正文。
+    pub summary: String,
+    /// 可见 scope。
+    pub scope: String,
+    /// 可追溯的 Episode 证据 ID，至少一条且必须已存在或本回合已缓冲。
+    pub episode_ids: Vec<String>,
+    /// 重要度 `1..=5`。
+    pub importance: u8,
+    /// 标签。
+    pub tags: Vec<String>,
+    /// 摘要有效开始游戏时间（含）。
+    pub valid_from: Option<i64>,
+    /// 摘要有效结束游戏时间（含）。
+    pub valid_until: Option<i64>,
+}
+
+impl StorySummaryRequest {
+    /// 创建需要证据的摘要请求。
+    pub fn new(
+        kind: StorySummaryKind,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        episode_ids: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            summary_id: None,
+            kind,
+            title: title.into(),
+            summary: summary.into(),
+            scope: WORLD_SCOPE.to_string(),
+            episode_ids: episode_ids.into_iter().map(Into::into).collect(),
+            importance: 3,
+            tags: Vec::new(),
+            valid_from: None,
+            valid_until: None,
+        }
+    }
+
+    /// 指定显式 ID（也用于修订已有 Active 摘要）。
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.summary_id = Some(id.into());
+        self
+    }
+
+    /// 设置 scope。
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = scope.into();
+        self
+    }
+
+    /// 设置重要度。
+    pub fn importance(mut self, importance: u8) -> Self {
+        self.importance = importance;
+        self
+    }
+
+    /// 追加标签。
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.tags.push(tag.into());
+        self
+    }
+
+    /// 设置有效时间范围。
+    pub fn valid_range(mut self, from: Option<i64>, until: Option<i64>) -> Self {
+        self.valid_from = from;
+        self.valid_until = until;
+        self
+    }
+}
+
+/// 可追溯、可修订、可失效的章节 / 任务摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorySummary {
+    /// 稳定摘要 ID。
+    pub summary_id: String,
+    /// 种类。
+    pub kind: StorySummaryKind,
+    /// 标题。
+    pub title: String,
+    /// 摘要正文。
+    pub summary: String,
+    /// 可见 scope。
+    pub scope: String,
+    /// 证据 Episode ID。
+    pub episode_ids: Vec<String>,
+    /// 重要度 `1..=5`。
+    pub importance: u8,
+    /// 标签。
+    pub tags: Vec<String>,
+    /// 有效开始游戏时间（含）。
+    pub valid_from: Option<i64>,
+    /// 有效结束游戏时间（含）。
+    pub valid_until: Option<i64>,
+    /// 当前状态。
+    pub status: StorySummaryStatus,
+    /// 替代它的新摘要 ID。
+    pub superseded_by: Option<String>,
+    /// 失效原因。
+    pub invalidation_reason: Option<String>,
+    /// 修订号，从 1 起。
+    pub revision: u32,
+    /// 创建回合。
+    pub created_turn: u64,
+    /// 最近更新回合。
+    pub updated_turn: u64,
+    /// 创建时游戏时间。
+    pub created_game_time: i64,
+    /// 最近更新游戏时间。
+    pub updated_game_time: i64,
+}
+
+impl StorySummary {
+    /// 当前游戏时间下是否可作为有效记忆召回（Active 且在有效时间窗内）。
+    pub fn is_effective(&self, game_time: i64) -> bool {
+        self.status == StorySummaryStatus::Active
+            && self.valid_from.is_none_or(|from| from <= game_time)
+            && self.valid_until.is_none_or(|until| game_time <= until)
+    }
+}
+
+/// 一条角色对某类记忆的累计使用情况。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUsage {
+    /// 使用记忆的角色。
+    pub actor_id: String,
+    /// 记忆来源类型。
+    pub source: RecallSource,
+    /// 记忆对象 ID（关系为 `from->to`）。
+    pub memory_id: String,
+    /// 由触发式召回记录的累计次数。
+    pub recall_count: u32,
+    /// 最近一次触发召回回合。
+    pub last_recalled_turn: u64,
+    /// 最近一次触发召回的游戏时间。
+    pub last_recalled_game_time: i64,
+}
+
+impl MemoryUsage {
+    /// 推算到 `current_turn` 的使用强度：`ln(1+次数) × 0.5^(回合年龄/8)`。
+    pub fn strength(&self, current_turn: u64) -> f32 {
+        if self.recall_count == 0 {
+            return 0.0;
+        }
+        let age = current_turn.saturating_sub(self.last_recalled_turn) as f32;
+        let recency = 0.5_f32.powf(age / 8.0);
+        (self.recall_count as f32).ln_1p() * recency
+    }
+}
+
+/// 触发式召回的游戏事件类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallTriggerKind {
+    /// 进入场景。
+    SceneEnter,
+    /// 遇到角色；需要 `cue` 指定对方 ID / 名称。
+    MeetActor,
+    /// 对话出现线索；需要 `cue`。
+    DialogueCue,
+    /// 行动失败；需要 `cue`，默认使用 Reflection 意图。
+    ActionFailure,
+    /// 承诺临期 / 到期检查；默认使用 Planning 意图。
+    CommitmentDue,
+    /// 宿主手动触发。
+    Manual,
+}
+
+/// 触发式召回的请求。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerRecallRequest {
+    /// 被召回角色。
+    pub actor_id: String,
+    /// 游戏事件类型。
+    pub trigger: RecallTriggerKind,
+    /// 触发线索；`None` 时使用 `options.query`。
+    pub cue: Option<String>,
+    /// 承诺到期提醒窗口（向前看多少游戏时间，可为 0 只含已到期 / 此时到期）。
+    pub due_window: i64,
+    /// 具体召回选项。
+    pub options: RecallOptions,
+}
+
+impl TriggerRecallRequest {
+    /// 以默认召回选项创建触发请求。
+    pub fn new(actor_id: impl Into<String>, trigger: RecallTriggerKind) -> Self {
+        Self {
+            actor_id: actor_id.into(),
+            trigger,
+            cue: None,
+            due_window: 0,
+            options: RecallOptions::default(),
+        }
+    }
+
+    /// 设置触发线索。
+    pub fn cue(mut self, cue: impl Into<String>) -> Self {
+        self.cue = Some(cue.into());
+        self
+    }
+
+    /// 设置承诺到期提醒窗口。
+    pub fn due_window(mut self, window: i64) -> Self {
+        self.due_window = window;
+        self
+    }
+
+    /// 替换召回选项。
+    pub fn options(mut self, options: RecallOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+/// 一次触发式召回的结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct TriggeredRecall {
+    /// 触发类型。
+    pub trigger: RecallTriggerKind,
+    /// 本次按角色可见性组装的召回。
+    pub bundle: RecallBundle,
+    /// 该角色可见且在提醒窗口内到期的 Open 承诺。
+    pub reminders: Vec<Commitment>,
+    /// 该角色可见的 Open 承诺中，在提醒窗口内到期的未完成 / 受阻计划步骤。
+    pub step_reminders: Vec<CommitmentStepReminder>,
+    /// 本次新写入的角色使用记录数。
+    pub usage_recorded: usize,
+}
+
+/// 一条计划步骤到期提醒。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitmentStepReminder {
+    /// 所属承诺。
+    pub commitment_id: String,
+    /// 计划步骤。
+    pub step_id: String,
+    /// 步骤内容。
+    pub description: String,
+    /// 是否可选步骤。
+    pub optional: bool,
+    /// 到期游戏时间。
+    pub due_at: i64,
+    /// 当前游戏时间是否已晚于 due_at。
+    pub overdue: bool,
+}
+
+/// 幂等事件入口请求。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventIngestRequest {
+    /// 调用方提供的去重键；相同键 + 相同正文幂等返回旧回执。
+    pub idempotency_key: String,
+    /// 要记录的事件。
+    pub episode: EpisodeRequest,
+    /// 上游世界事件 ID。
+    pub source_event_id: Option<String>,
+    /// 因果父事件 ID；必须已存在或本回合更早缓冲。
+    pub parent_event_ids: Vec<String>,
+    /// 同源事件序号，用于同分召回的确定性先后。
+    pub sequence: Option<u64>,
+}
+
+impl EventIngestRequest {
+    /// 创建带去重键的事件入口。
+    pub fn new(idempotency_key: impl Into<String>, episode: EpisodeRequest) -> Self {
+        Self {
+            idempotency_key: idempotency_key.into(),
+            episode,
+            source_event_id: None,
+            parent_event_ids: Vec::new(),
+            sequence: None,
+        }
+    }
+
+    /// 设置上游事件 ID。
+    pub fn source_event_id(mut self, source_event_id: impl Into<String>) -> Self {
+        self.source_event_id = Some(source_event_id.into());
+        self
+    }
+
+    /// 追加一个因果父事件。
+    pub fn caused_by(mut self, episode_id: impl Into<String>) -> Self {
+        self.parent_event_ids.push(episode_id.into());
+        self
+    }
+
+    /// 设置同源事件序号。
+    pub fn sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
+    }
+}
+
+/// 幂等事件入口的持久回执，也是 Episode 的因果元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventReceipt {
+    /// 去重键。
+    pub idempotency_key: String,
+    /// 实际持久化的 Episode ID。
+    pub episode_id: String,
+    /// 上游世界事件 ID。
+    pub source_event_id: Option<String>,
+    /// 因果父事件 ID。
+    pub parent_event_ids: Vec<String>,
+    /// 同源事件序号。
+    pub sequence: Option<u64>,
+    /// 原始请求正文的 SHA-256；用于拒绝同键不同正文。
+    pub payload_sha256: String,
+    /// 接收回合。
+    pub ingested_turn: u64,
+    /// 接收时游戏时间。
+    pub ingested_game_time: i64,
+}
+
+/// 幂等事件入口结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventIngestResult {
+    /// 新生成或复用的回执。
+    pub receipt: EventReceipt,
+    /// `true` 表示此去重键已处理过，本次未新增 Episode。
+    pub replayed: bool,
+}
+
 /// 持久化的游戏层快照（不含保存槽与未提交 / 恢复意图）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct GameSnapshot {
@@ -726,4 +1558,16 @@ pub(crate) struct GameSnapshot {
     pub(crate) turn: u64,
     pub(crate) commitments: BTreeMap<String, Commitment>,
     pub(crate) relationships: BTreeMap<String, Relationship>,
+    #[serde(default)]
+    pub(crate) observations: BTreeMap<String, Observation>,
+    #[serde(default)]
+    pub(crate) summaries: BTreeMap<String, StorySummary>,
+    #[serde(default)]
+    pub(crate) relationship_events: Vec<RelationshipEvent>,
+    #[serde(default)]
+    pub(crate) commitment_events: Vec<CommitmentEvent>,
+    #[serde(default)]
+    pub(crate) memory_usage: BTreeMap<String, MemoryUsage>,
+    #[serde(default)]
+    pub(crate) event_receipts: BTreeMap<String, EventReceipt>,
 }

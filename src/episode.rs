@@ -139,7 +139,7 @@ fn is_zero_u32(value: &u32) -> bool {
 }
 
 /// 记录一条事件的请求。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpisodeRequest {
     /// 可选显式 ID；不传时生成唯一的 `ep_<16hex>`。
     pub episode_id: Option<String>,

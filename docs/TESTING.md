@@ -21,7 +21,7 @@ cargo run --locked --example game_memory
 cargo package --locked
 ```
 
-测试共 **191** 项：45 个单元测试 + 145 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **200** 项：45 个单元测试 + 154 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -38,6 +38,7 @@ cargo package --locked
 - 0.3.0 游戏接入层：角色私有 scope / 额外共享 scope 的授予与收回、actor ID 规范唯一、保留私有 scope 禁止授予、holder 与 scope 一致、未确认陈述 / 客观事实 / 角色信念标签、actor 字段不参与确认、可信宿主确认持久化、关系只读自己发出的态度与同回合 remove→adjust 中性基数、场景 / 亲历全局加权、Planning 承诺优先、prompt 预算省略、显式回合缓冲重启继续、discard 无副作用、同回合 confirm 顺序投影 / 标识碰撞 / 向量维度预检、提交中途崩溃幂等重试、存档同时恢复 Hub + 角色 / 场景 / 关系 / 承诺、自动保护槽可整体读回、同步读档失败清意图、部分读档恢复续完、到期承诺 / 重谈 / 显式巩固、未来 Episode 拒绝；
 - 0.3.1 参数基线：默认上下文上限 / 冲突下限 / hybrid 向量权重锁定并与参考实战基线对照；BM25 `1.2/0.2` 使用在知识检索与 Episode 检索；未生搬依赖缺失算法的 recency / TTL / 字符预算参数，详细表见 [`docs/PARAMETERS.md`](PARAMETERS.md)；
 - 0.3.2 审计回归：名称冲突序号不再压过快照毫秒 / 纳秒（ID 前缀取最新与全量列表），旧损坏同名候选仍不阻断新快照；Episode 跨 `+08:00` / `+00:00` 的列表升序、空查询近期优先与同分词面排序按绝对时刻；250 字符快照名与知识 / Episode / 行为显式 ID 实际落盘（含短原子写临时名）；`close_with` 注入 flush 失败验证 `MemoryError::Io`、句柄丢弃、重试与重开追加；
+- 0.4 游戏认知层（`tests/game_cognition.rs` 9 个公共 API 回归）：观察的四种渠道 / 来源角色与备注 / 置信度 / 获知时间校验，同回合先 record_episode 再 observe，按角色 `observed_only`、默认 scope OR 观察、撤回幂等与重启持久；触发召回的事件默认意图 / cue 必填、同一回合重复使用计入 pending、discard 回滚、commit / 无 pending 持久、按角色隔离与使用强度解释；章节摘要的证据必填 / 不重复、修订 revision、替代失效、失效后禁止同 ID 复活、有效时间窗未来才可见、缺 / 重复证据拒绝；关系 Set → Adjusted → Removed 的 before / after / reason / episode 历史，承诺 Created / StepChanged / StatusChanged 历史，步骤 Done 后不再提醒、承诺 / 步骤到期窗口边界与 `maintain` 自动过期历史；幂等事件 pending / committed 重放、同键异文拒绝、未知父 / 自身因果拒绝、回执字段、sequence 同分排序；全部认知字段随存档 / 读档恢复；相同输入自动 ID 可复现、新回合不复用；新字段损坏 reopen 报 `Corrupt`；v1 游戏状态缺字段默认加载并写回 v2；另由 `examples/game_cognition.rs` 跑完整纵向切片。
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。

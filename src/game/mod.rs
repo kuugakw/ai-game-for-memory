@@ -5,6 +5,7 @@
 //! 保存的角色、关系、承诺、场景一起绑定。直接使用 [`MemoryHub`] 会绕过这些约束，不应与同一
 //! 工作区的 `GameMemory` 混用。
 
+mod cognition;
 mod model;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,7 +27,7 @@ use crate::util;
 pub use model::*;
 
 const GAME_FORMAT: &str = "agfm-game-memory";
-const GAME_VERSION: u32 = 1;
+const GAME_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SaveSlot {
@@ -56,6 +57,18 @@ struct PendingTurn {
     relationship_upserts: BTreeMap<String, Relationship>,
     #[serde(default)]
     relationship_deletes: BTreeSet<String>,
+    #[serde(default)]
+    observation_upserts: BTreeMap<String, Observation>,
+    #[serde(default)]
+    summary_upserts: BTreeMap<String, StorySummary>,
+    #[serde(default)]
+    relationship_events: Vec<RelationshipEvent>,
+    #[serde(default)]
+    commitment_events: Vec<CommitmentEvent>,
+    #[serde(default)]
+    usage_upserts: BTreeMap<String, MemoryUsage>,
+    #[serde(default)]
+    event_receipts: BTreeMap<String, EventReceipt>,
     #[serde(default)]
     commit_started: bool,
 }
@@ -105,8 +118,9 @@ impl GameMemory {
         fs::create_dir_all(&dir)?;
         let state_path = dir.join("state.json");
         let state = match util::read_json_file::<GameStateFile>(&state_path)? {
-            Some(state) => {
+            Some(mut state) => {
                 validate_state(&state)?;
+                state.version = GAME_VERSION;
                 state
             }
             None => GameStateFile::new(),
@@ -116,6 +130,7 @@ impl GameMemory {
             state,
             state_path,
         };
+        game.write_state(&game.state)?;
         game.recover_pending_load()?;
         Ok(game)
     }
@@ -127,6 +142,30 @@ impl GameMemory {
 
     fn write_state(&self, state: &GameStateFile) -> Result<()> {
         util::write_json_atomic(&self.state_path, state)
+    }
+
+    fn next_auto_id(
+        &self,
+        prefix: &str,
+        domain: &str,
+        mut taken: impl FnMut(&str) -> bool,
+    ) -> String {
+        let (turn, game_time) = self.state.pending.as_ref().map_or(
+            (
+                self.state.current.turn.saturating_add(1),
+                self.state.current.game_time,
+            ),
+            |pending| (pending.turn_id, pending.game_time),
+        );
+        let mut nonce = 0u64;
+        loop {
+            let seed = format!("agfm-game-id-v1|{domain}|{turn}|{game_time}|{nonce}");
+            let candidate = format!("{prefix}_{}", &util::sha256_hex(seed)[..16]);
+            if !taken(&candidate) {
+                return candidate;
+            }
+            nonce = nonce.saturating_add(1);
+        }
     }
 
     fn pending_turn(&self) -> Result<&PendingTurn> {
@@ -376,6 +415,12 @@ impl GameMemory {
             commitment_upserts: BTreeMap::new(),
             relationship_upserts: BTreeMap::new(),
             relationship_deletes: BTreeSet::new(),
+            observation_upserts: BTreeMap::new(),
+            summary_upserts: BTreeMap::new(),
+            relationship_events: Vec::new(),
+            commitment_events: Vec::new(),
+            usage_upserts: BTreeMap::new(),
+            event_receipts: BTreeMap::new(),
             commit_started: false,
         });
         self.write_state(&next)?;
@@ -392,6 +437,10 @@ impl GameMemory {
             commitment_changes: pending.commitment_upserts.len(),
             relationship_changes: pending.relationship_upserts.len()
                 + pending.relationship_deletes.len(),
+            observation_changes: pending.observation_upserts.len(),
+            summary_changes: pending.summary_upserts.len(),
+            usage_changes: pending.usage_upserts.len(),
+            event_changes: pending.event_receipts.len(),
             commit_started: pending.commit_started,
         })
     }
@@ -487,14 +536,10 @@ impl GameMemory {
                 }
                 id
             }
-            None => loop {
-                let candidate = format!("g_{}", util::unique_hex(16));
-                if self.hub.get_knowledge(&candidate).is_none()
-                    && !self.pending_has_knowledge_id(&candidate)
-                {
-                    break candidate;
-                }
-            },
+            None => self.next_auto_id("g", "knowledge", |candidate| {
+                self.hub.get_knowledge(candidate).is_some()
+                    || self.pending_has_knowledge_id(candidate)
+            }),
         };
         request.doc_id = Some(doc_id.clone());
         self.hub.preflight_remember(&request)?;
@@ -568,7 +613,30 @@ impl GameMemory {
     }
 
     /// 缓冲一条 Episode；未设置 ID 时由游戏层生成稳定 ID。
-    pub fn record_episode(&mut self, mut request: EpisodeRequest) -> Result<String> {
+    pub fn record_episode(&mut self, request: EpisodeRequest) -> Result<String> {
+        let request = self.prepare_episode_request(request)?;
+        let episode_id = request
+            .episode_id
+            .clone()
+            .ok_or_else(|| MemoryError::Corrupt("准备 Episode 后缺少 ID".into()))?;
+        let mut next = self.state.clone();
+        let pending = next
+            .pending
+            .as_mut()
+            .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合".into()))?;
+        pending
+            .memory_ops
+            .push(PendingMemoryOp::RecordEpisode { request });
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(episode_id)
+    }
+
+    /// 校验 Episode 并补齐显式 ID，但不修改 pending 状态。
+    pub(super) fn prepare_episode_request(
+        &self,
+        mut request: EpisodeRequest,
+    ) -> Result<EpisodeRequest> {
         let turn_game_time = self.pending_turn()?.game_time;
         if request.game_time > turn_game_time {
             return Err(MemoryError::InvalidInput(format!(
@@ -598,14 +666,9 @@ impl GameMemory {
                 }
                 id
             }
-            None => loop {
-                let candidate = format!("ep_{}", util::unique_hex(16));
-                if self.hub.get_episode(&candidate).is_none()
-                    && !self.pending_has_episode_id(&candidate)
-                {
-                    break candidate;
-                }
-            },
+            None => self.next_auto_id("ep", "episode", |candidate| {
+                self.hub.get_episode(candidate).is_some() || self.pending_has_episode_id(candidate)
+            }),
         };
         request.episode_id = Some(episode_id.clone());
         self.hub.preflight_episode(&request)?;
@@ -627,17 +690,7 @@ impl GameMemory {
                 "本回合已缓冲的其它 episode_id 与 `{episode_id}` 派生同一事件文件名（哈希碰撞）；拒绝提交"
             )));
         }
-        let mut next = self.state.clone();
-        let pending = next
-            .pending
-            .as_mut()
-            .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合".into()))?;
-        pending
-            .memory_ops
-            .push(PendingMemoryOp::RecordEpisode { request });
-        self.write_state(&next)?;
-        self.state = next;
-        Ok(episode_id)
+        Ok(request)
     }
 
     /// 提交当前回合：先幂等应用 Hub 写入，再原子写回游戏层状态。
@@ -709,6 +762,12 @@ impl GameMemory {
         let commitments_applied = pending.commitment_upserts.len();
         let relationships_applied =
             pending.relationship_upserts.len() + pending.relationship_deletes.len();
+        let observations_applied = pending.observation_upserts.len();
+        let summaries_applied = pending.summary_upserts.len();
+        let relationship_events_applied = pending.relationship_events.len();
+        let commitment_events_applied = pending.commitment_events.len();
+        let usage_updates_applied = pending.usage_upserts.len();
+        let event_receipts_applied = pending.event_receipts.len();
         next.current.commitments.extend(pending.commitment_upserts);
         for key in &pending.relationship_deletes {
             next.current.relationships.remove(key);
@@ -716,6 +775,18 @@ impl GameMemory {
         next.current
             .relationships
             .extend(pending.relationship_upserts);
+        next.current
+            .observations
+            .extend(pending.observation_upserts);
+        next.current.summaries.extend(pending.summary_upserts);
+        next.current
+            .relationship_events
+            .extend(pending.relationship_events);
+        next.current
+            .commitment_events
+            .extend(pending.commitment_events);
+        next.current.memory_usage.extend(pending.usage_upserts);
+        next.current.event_receipts.extend(pending.event_receipts);
         next.current.turn = pending.turn_id;
         next.current.game_time = pending.game_time;
         next.pending = None;
@@ -727,6 +798,12 @@ impl GameMemory {
             memory,
             commitments_applied,
             relationships_applied,
+            observations_applied,
+            summaries_applied,
+            relationship_events_applied,
+            commitment_events_applied,
+            usage_updates_applied,
+            event_receipts_applied,
         })
     }
 
@@ -876,15 +953,12 @@ impl GameMemory {
                 }
                 id.to_string()
             }
-            _ => loop {
-                let candidate = format!("cm_{}", util::unique_hex(16));
-                if !self.state.current.commitments.contains_key(&candidate)
-                    && !pending.commitment_upserts.contains_key(&candidate)
-                {
-                    break candidate;
-                }
-            },
+            _ => self.next_auto_id("cm", "commitment", |candidate| {
+                self.state.current.commitments.contains_key(candidate)
+                    || pending.commitment_upserts.contains_key(candidate)
+            }),
         };
+        let steps = self.normalize_commitment_steps(pending, request.steps, made_at)?;
         let commitment = Commitment {
             commitment_id: commitment_id.clone(),
             owner,
@@ -897,7 +971,18 @@ impl GameMemory {
             status: CommitmentStatus::Open,
             created_turn: pending.turn_id,
             updated_turn: pending.turn_id,
+            steps,
         };
+        let event = self.make_commitment_event(
+            &commitment_id,
+            CommitmentEventKind::Created,
+            None,
+            CommitmentStatus::Open,
+            None,
+            Some(commitment.summary.clone()),
+            pending.turn_id,
+            pending.game_time,
+        );
         let mut next = self.state.clone();
         let pending = next
             .pending
@@ -906,6 +991,7 @@ impl GameMemory {
         pending
             .commitment_upserts
             .insert(commitment_id, commitment.clone());
+        pending.commitment_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(commitment)
@@ -917,7 +1003,7 @@ impl GameMemory {
         commitment_id: &str,
         update: &CommitmentUpdate,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn()?.clone();
         let id = commitment_id.trim();
         let mut commitment = pending
             .commitment_upserts
@@ -933,12 +1019,22 @@ impl GameMemory {
         if update.summary.is_none() && update.counterparty.is_none() && update.due_at.is_none() {
             return Ok(commitment);
         }
+        let reason = match update.reason.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(MemoryError::InvalidInput(
+                    "承诺重谈 reason 不能为空字符串".into(),
+                ));
+            }
+            value => value.map(str::to_string),
+        };
+        let mut changes = Vec::new();
         if let Some(summary) = update.summary.as_deref() {
             let summary = summary.trim();
             if summary.is_empty() {
                 return Err(MemoryError::InvalidInput("承诺摘要不能为空".into()));
             }
             commitment.summary = summary.to_string();
+            changes.push("summary");
         }
         if let Some(counterparty) = update.counterparty.as_ref() {
             if let Some(counterparty) = counterparty.as_deref() {
@@ -956,6 +1052,7 @@ impl GameMemory {
             } else {
                 commitment.counterparty = None;
             }
+            changes.push("counterparty");
         }
         if let Some(due_at) = update.due_at {
             if due_at.is_some_and(|due| due < commitment.made_at_game_time) {
@@ -964,14 +1061,25 @@ impl GameMemory {
                 ));
             }
             commitment.due_at = due_at;
+            changes.push("due_at");
         }
         commitment.updated_turn = pending.turn_id;
+        let event = self.make_commitment_event(
+            id,
+            CommitmentEventKind::Updated,
+            Some(commitment.status),
+            commitment.status,
+            reason,
+            Some(changes.join(",")),
+            pending.turn_id,
+            pending.game_time,
+        );
         let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        next_pending
             .commitment_upserts
             .insert(id.to_string(), commitment.clone());
+        next_pending.commitment_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(commitment)
@@ -983,7 +1091,17 @@ impl GameMemory {
         commitment_id: &str,
         status: CommitmentStatus,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?;
+        self.set_commitment_status_with_reason(commitment_id, status, None)
+    }
+
+    /// 缓冲修改承诺状态并记录可选原因，追加到只追加的承诺历史。
+    pub fn set_commitment_status_with_reason(
+        &mut self,
+        commitment_id: &str,
+        status: CommitmentStatus,
+        reason: Option<&str>,
+    ) -> Result<Commitment> {
+        let pending = self.pending_turn()?.clone();
         let id = commitment_id.trim();
         let mut commitment = pending
             .commitment_upserts
@@ -991,14 +1109,36 @@ impl GameMemory {
             .or_else(|| self.state.current.commitments.get(id))
             .cloned()
             .ok_or_else(|| MemoryError::NotFound(format!("承诺 `{id}` 不存在")))?;
+        if commitment.status == status {
+            return Ok(commitment);
+        }
+        let reason = match reason.map(str::trim) {
+            Some("") => {
+                return Err(MemoryError::InvalidInput(
+                    "承诺状态变更原因不能是空字符串；不提供请传 None".into(),
+                ));
+            }
+            value => value.map(str::to_string),
+        };
+        let from_status = commitment.status;
         commitment.status = status;
         commitment.updated_turn = pending.turn_id;
+        let event = self.make_commitment_event(
+            id,
+            CommitmentEventKind::StatusChanged,
+            Some(from_status),
+            status,
+            reason,
+            None,
+            pending.turn_id,
+            pending.game_time,
+        );
         let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        next_pending
             .commitment_upserts
             .insert(id.to_string(), commitment.clone());
+        next_pending.commitment_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(commitment)
@@ -1020,26 +1160,163 @@ impl GameMemory {
         self.state.current.commitments.get(commitment_id.trim())
     }
 
+    /// 已提交承诺历史（可按 commitment_id 过滤），按追加顺序。
+    pub fn commitment_history(&self, commitment_id: Option<&str>) -> Vec<CommitmentEvent> {
+        self.state
+            .current
+            .commitment_events
+            .iter()
+            .filter(|event| commitment_id.is_none_or(|wanted| event.commitment_id == wanted.trim()))
+            .cloned()
+            .collect()
+    }
+
+    fn normalize_relationship_context(
+        &self,
+        context: RelationshipContext,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let reason = match context.reason.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(MemoryError::InvalidInput(
+                    "关系变化 reason 不能为空字符串".into(),
+                ));
+            }
+            value => value.map(str::to_string),
+        };
+        let episode_id = match context.episode_id.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(MemoryError::InvalidInput(
+                    "关系变化 episode_id 不能为空字符串".into(),
+                ));
+            }
+            Some(id) => {
+                self.require_pending_episode(id)?;
+                Some(id.to_string())
+            }
+            None => None,
+        };
+        Ok((reason, episode_id))
+    }
+
+    fn next_relationship_event_id(&self, pending: &PendingTurn) -> String {
+        self.next_auto_id("rh", "relationship_event", |candidate| {
+            self.state
+                .current
+                .relationship_events
+                .iter()
+                .any(|event| event.event_id == candidate)
+                || pending
+                    .relationship_events
+                    .iter()
+                    .any(|event| event.event_id == candidate)
+        })
+    }
+
+    fn next_commitment_event_id(&self, pending_events: &[CommitmentEvent]) -> String {
+        self.next_auto_id("ch", "commitment_event", |candidate| {
+            self.state
+                .current
+                .commitment_events
+                .iter()
+                .any(|event| event.event_id == candidate)
+                || pending_events
+                    .iter()
+                    .any(|event| event.event_id == candidate)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_commitment_event(
+        &self,
+        commitment_id: &str,
+        kind: CommitmentEventKind,
+        from_status: Option<CommitmentStatus>,
+        to_status: CommitmentStatus,
+        reason: Option<String>,
+        detail: Option<String>,
+        turn: u64,
+        game_time: i64,
+    ) -> CommitmentEvent {
+        let pending_events = self
+            .state
+            .pending
+            .as_ref()
+            .map_or(&[][..], |pending| pending.commitment_events.as_slice());
+        CommitmentEvent {
+            event_id: self.next_commitment_event_id(pending_events),
+            commitment_id: commitment_id.to_string(),
+            kind,
+            from_status,
+            to_status,
+            reason,
+            detail,
+            turn,
+            game_time,
+        }
+    }
+
+    fn effective_relationship_attitude(
+        &self,
+        pending: &PendingTurn,
+        key: &str,
+    ) -> Option<Attitude> {
+        if pending.relationship_deletes.contains(key) {
+            None
+        } else {
+            pending
+                .relationship_upserts
+                .get(key)
+                .or_else(|| self.state.current.relationships.get(key))
+                .map(|relationship| relationship.attitude)
+        }
+    }
+
     /// 完整设置 `from → to` 的态度（只对 `from` 的对话召回可见）。
     pub fn set_relationship(&mut self, request: RelationshipRequest) -> Result<Relationship> {
-        let pending = self.pending_turn()?;
+        self.set_relationship_with_context(request, RelationshipContext::default())
+    }
+
+    /// 完整设置关系，并记录原因 / Episode 证据到只追加历史。
+    pub fn set_relationship_with_context(
+        &mut self,
+        request: RelationshipRequest,
+        context: RelationshipContext,
+    ) -> Result<Relationship> {
+        let pending = self.pending_turn()?.clone();
         let from = request.from.trim().to_string();
         let to = request.to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
         validate_attitude(&request.attitude)?;
+        let (reason, episode_id) = self.normalize_relationship_context(context)?;
+        let key = format!("{from}\n{to}");
+        let before = self.effective_relationship_attitude(&pending, &key);
+        let event_id = self.next_relationship_event_id(&pending);
         let relationship = Relationship {
-            from,
-            to,
+            from: from.clone(),
+            to: to.clone(),
             attitude: request.attitude,
             updated_turn: pending.turn_id,
+            last_reason: reason.clone(),
+        };
+        let event = RelationshipEvent {
+            event_id,
+            from,
+            to,
+            kind: RelationshipEventKind::Set,
+            before,
+            after: Some(request.attitude),
+            reason,
+            episode_id,
+            turn: pending.turn_id,
+            game_time: pending.game_time,
         };
         let mut next = self.state.clone();
-        let key = format!("{}\n{}", relationship.from, relationship.to);
         let pending = next.pending.as_mut().expect("已确认打开回合");
         pending.relationship_deletes.remove(&key);
         pending
             .relationship_upserts
             .insert(key, relationship.clone());
+        pending.relationship_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(relationship)
@@ -1052,7 +1329,18 @@ impl GameMemory {
         to: &str,
         delta: AttitudeDelta,
     ) -> Result<Relationship> {
-        let pending = self.pending_turn()?;
+        self.adjust_relationship_with_context(from, to, delta, RelationshipContext::default())
+    }
+
+    /// 增量调整关系，并记录原因 / Episode 证据到只追加历史。
+    pub fn adjust_relationship_with_context(
+        &mut self,
+        from: &str,
+        to: &str,
+        delta: AttitudeDelta,
+        context: RelationshipContext,
+    ) -> Result<Relationship> {
+        let pending = self.pending_turn()?.clone();
         let from = from.trim().to_string();
         let to = to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1061,27 +1349,35 @@ impl GameMemory {
                 "关系态度增量必须为有限数字".into(),
             ));
         }
+        let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
-        let current = if pending.relationship_deletes.contains(&key) {
-            Attitude::default()
-        } else {
-            pending
-                .relationship_upserts
-                .get(&key)
-                .or_else(|| self.state.current.relationships.get(&key))
-                .map_or(Attitude::default(), |relationship| relationship.attitude)
-        };
+        let before = self.effective_relationship_attitude(&pending, &key);
+        let current = before.unwrap_or_default();
         let attitude = Attitude {
             trust: (current.trust + delta.trust).clamp(-1.0, 1.0),
             affinity: (current.affinity + delta.affinity).clamp(-1.0, 1.0),
             fear: (current.fear + delta.fear).clamp(0.0, 1.0),
         };
         validate_attitude(&attitude)?;
+        let event_id = self.next_relationship_event_id(&pending);
         let relationship = Relationship {
-            from,
-            to,
+            from: from.clone(),
+            to: to.clone(),
             attitude,
             updated_turn: pending.turn_id,
+            last_reason: reason.clone(),
+        };
+        let event = RelationshipEvent {
+            event_id,
+            from,
+            to,
+            kind: RelationshipEventKind::Adjusted,
+            before,
+            after: Some(attitude),
+            reason,
+            episode_id,
+            turn: pending.turn_id,
+            game_time: pending.game_time,
         };
         let mut next = self.state.clone();
         let pending = next.pending.as_mut().expect("已确认打开回合");
@@ -1089,6 +1385,7 @@ impl GameMemory {
         pending
             .relationship_upserts
             .insert(key, relationship.clone());
+        pending.relationship_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(relationship)
@@ -1096,24 +1393,47 @@ impl GameMemory {
 
     /// 缓冲移除一段有向关系态度；不存在时返回 `false`，不会留下中性占位。
     pub fn remove_relationship(&mut self, from: &str, to: &str) -> Result<bool> {
-        let pending = self.pending_turn()?;
+        self.remove_relationship_with_context(from, to, RelationshipContext::default())
+    }
+
+    /// 移除关系并记录原因 / Episode 证据；不存在时返回 `false` 且不写历史。
+    pub fn remove_relationship_with_context(
+        &mut self,
+        from: &str,
+        to: &str,
+        context: RelationshipContext,
+    ) -> Result<bool> {
+        let pending = self.pending_turn()?.clone();
         let from = from.trim().to_string();
         let to = to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
+        let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
-        let existed_in_pending = pending.relationship_upserts.contains_key(&key);
-        let existed_committed = self.state.current.relationships.contains_key(&key);
-        if !existed_in_pending
-            && (!existed_committed || pending.relationship_deletes.contains(&key))
-        {
+        let before = self.effective_relationship_attitude(&pending, &key);
+        let Some(before) = before else {
             return Ok(false);
-        }
+        };
+        let existed_committed = self.state.current.relationships.contains_key(&key);
+        let event_id = self.next_relationship_event_id(&pending);
+        let event = RelationshipEvent {
+            event_id,
+            from: from.clone(),
+            to: to.clone(),
+            kind: RelationshipEventKind::Removed,
+            before: Some(before),
+            after: None,
+            reason,
+            episode_id,
+            turn: pending.turn_id,
+            game_time: pending.game_time,
+        };
         let mut next = self.state.clone();
         let pending = next.pending.as_mut().expect("已确认打开回合");
         pending.relationship_upserts.remove(&key);
         if existed_committed {
             pending.relationship_deletes.insert(key);
         }
+        pending.relationship_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(true)
@@ -1145,6 +1465,24 @@ impl GameMemory {
             .relationships
             .values()
             .filter(|relationship| from.is_none_or(|wanted| relationship.from == wanted))
+            .cloned()
+            .collect()
+    }
+
+    /// 已提交关系历史（可按 from / to 过滤），按追加顺序。
+    pub fn relationship_history(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Vec<RelationshipEvent> {
+        self.state
+            .current
+            .relationship_events
+            .iter()
+            .filter(|event| {
+                from.is_none_or(|wanted| event.from == wanted.trim())
+                    && to.is_none_or(|wanted| event.to == wanted.trim())
+            })
             .cloned()
             .collect()
     }
@@ -1186,8 +1524,18 @@ impl GameMemory {
         };
         let query = options.query.trim().to_string();
         let include_closed = options.include_closed;
+        if options.observed_only && !options.include_observations {
+            return Err(MemoryError::InvalidInput(
+                "observed_only=true 与 include_observations=false 不能同时使用".into(),
+            ));
+        }
+        let current_turn = self.state.current.turn;
+        let usage = self.effective_usage();
+        let observations = self.effective_observations();
+        let effective_summaries = self.effective_summaries();
+        let receipts = self.effective_receipts();
 
-        let knowledge = if options.max_knowledge == 0 || query.is_empty() {
+        let mut knowledge = if options.max_knowledge == 0 || query.is_empty() {
             Vec::new()
         } else {
             let view = KnowledgeView::new()
@@ -1195,67 +1543,153 @@ impl GameMemory {
                 .facts()
                 .holder(actor.actor_id.clone());
             let search = SearchOptions::default()
-                .top_k(options.max_knowledge)
+                // 先多取候选，再应用角色使用强度后重新截断；否则一条原本排在第
+                // max_knowledge 之后的高强度记忆永远无法通过角色熟悉度进入上下文。
+                .top_k(options.max_knowledge.saturating_mul(4))
                 .view(view)
                 .as_of(now)
                 .include_archived(include_closed);
             self.hub.search(&query, &search)?
         };
+        for hit in &mut knowledge {
+            hit.score *= Self::usage_boost(
+                &usage,
+                &actor.actor_id,
+                RecallSource::Knowledge,
+                &hit.doc_id,
+                current_turn,
+            );
+        }
+        knowledge.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.doc_id.cmp(&right.doc_id))
+        });
+        knowledge.truncate(options.max_knowledge);
 
         let mut episodes: Vec<(EpisodeHit, f64, String)> = Vec::new();
         if options.max_episodes > 0 {
             let mut by_id: HashMap<String, (EpisodeHit, f64, String)> = HashMap::new();
-            for scope in &actor.accessible_scopes {
-                let search = EpisodeSearchOptions::default()
-                    // 场景 / 亲历 boost 发生在合并后的全局排序；先拿到全部原始命中，
-                    // 否则被 boost 的低原始名次条目会在 per-scope 预截断时丢掉。
-                    .top_k(usize::MAX)
-                    .scope(scope.clone())
-                    .game_time_range(i64::MIN, now)
-                    .include_archived(include_closed);
-                for hit in self.hub.search_episodes(&query, &search)? {
-                    let mut boost = 1.0f64;
-                    let mut why = format!("检索分 {:.4}", hit.score);
-                    if let Some(location) =
-                        scene.as_ref().and_then(|scene| scene.location.as_deref())
-                    {
-                        if hit.episode.location.as_deref().is_some_and(|value| {
-                            text::canonical_text(value) == text::canonical_text(location)
-                        }) {
-                            boost += 0.15;
-                            why.push_str("；同地点 +15%");
-                        }
-                    }
-                    let actor_participated = hit.episode.participants.iter().any(|participant| {
-                        text::canonical_text(participant) == text::canonical_text(&actor.actor_id)
-                    });
-                    if actor_participated {
-                        boost += 0.10;
-                        why.push_str("；角色亲历 +10%");
-                    }
-                    if scene.as_ref().is_some_and(|scene| {
-                        hit.episode.participants.iter().any(|participant| {
-                            scene.participant_ids.iter().any(|present| {
-                                text::canonical_text(participant) == text::canonical_text(present)
+            if !options.observed_only {
+                for scope in &actor.accessible_scopes {
+                    let search = EpisodeSearchOptions::default()
+                        // 场景 / 亲历 / 观察 / 使用强度 boost 发生在合并后的全局排序；先拿到
+                        // 全部原始命中，否则低原始名次条目会在 per-scope 预截断时丢掉。
+                        .top_k(usize::MAX)
+                        .scope(scope.clone())
+                        .game_time_range(i64::MIN, now)
+                        .include_archived(include_closed);
+                    for hit in self.hub.search_episodes(&query, &search)? {
+                        let id = hit.episode.episode_id.clone();
+                        let observation = options
+                            .include_observations
+                            .then(|| {
+                                observations.values().find(|observation| {
+                                    observation.actor_id == actor.actor_id
+                                        && observation.episode_id == id
+                                        && observation.status == ObservationStatus::Active
+                                })
                             })
-                        })
-                    }) {
-                        boost += 0.05;
-                        why.push_str("；在场者相关 +5%");
-                    }
-                    let rank = if query.is_empty() {
-                        boost
-                    } else {
-                        hit.score * boost
-                    };
-                    let id = hit.episode.episode_id.clone();
-                    let replace = by_id.get(&id).is_none_or(|(_, current, _)| rank > *current);
-                    if replace {
-                        by_id.insert(id, (hit, rank, why));
+                            .flatten();
+                        let (rank, why) = score_episode_candidate(
+                            &actor.actor_id,
+                            scene.as_ref(),
+                            &query,
+                            &hit,
+                            observation,
+                            &usage,
+                            current_turn,
+                        );
+                        let replace = by_id.get(&id).is_none_or(|(_, current, _)| rank > *current);
+                        if replace {
+                            by_id.insert(id, (hit, rank, why));
+                        }
                     }
                 }
             }
+            // 主动观察可让角色知道不在其 scope 内的事件；只使用已提交 Episode。
+            if options.include_observations {
+                let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
+                for observation in observations.values().filter(|observation| {
+                    observation.actor_id == actor.actor_id
+                        && observation.status == ObservationStatus::Active
+                }) {
+                    if by_id.contains_key(&observation.episode_id) {
+                        continue;
+                    }
+                    let Some(episode) = self.hub.get_episode(&observation.episode_id) else {
+                        continue;
+                    };
+                    if episode.game_time > now
+                        || (!include_closed
+                            && episode.status != crate::lifecycle::LifecycleStatus::Active)
+                    {
+                        continue;
+                    }
+                    let (score, snippet) = if query.is_empty() {
+                        (0.0, episode.summary.chars().take(120).collect::<String>())
+                    } else {
+                        let searchable = format!(
+                            "{} {} {} {}",
+                            episode.summary,
+                            episode.kind,
+                            episode.location.as_deref().unwrap_or(""),
+                            episode.tags.join(" ")
+                        );
+                        let haystack: BTreeSet<String> =
+                            text::tokenize(&searchable).into_iter().collect();
+                        let matched = query_tokens
+                            .iter()
+                            .filter(|token| haystack.contains(*token))
+                            .count();
+                        if matched == 0 {
+                            continue;
+                        }
+                        (
+                            matched as f64,
+                            text::snippet(
+                                &episode.summary,
+                                &query_tokens.iter().cloned().collect::<Vec<_>>(),
+                                120,
+                            ),
+                        )
+                    };
+                    let hit = EpisodeHit {
+                        episode: episode.clone(),
+                        score,
+                        snippet,
+                    };
+                    let (rank, why) = score_episode_candidate(
+                        &actor.actor_id,
+                        scene.as_ref(),
+                        &query,
+                        &hit,
+                        Some(observation),
+                        &usage,
+                        current_turn,
+                    );
+                    by_id.insert(observation.episode_id.clone(), (hit, rank, why));
+                }
+            }
+            if options.observed_only {
+                by_id.retain(|episode_id, _| {
+                    observations.values().any(|observation| {
+                        observation.actor_id == actor.actor_id
+                            && observation.episode_id == *episode_id
+                            && observation.status == ObservationStatus::Active
+                    })
+                });
+            }
             episodes = by_id.into_values().collect();
+            let sequence = |episode_id: &str| {
+                receipts
+                    .values()
+                    .filter(|receipt| receipt.episode_id == episode_id)
+                    .filter_map(|receipt| receipt.sequence)
+                    .max()
+                    .unwrap_or(0)
+            };
             if query.is_empty() {
                 episodes.sort_by(|left, right| {
                     right
@@ -1264,6 +1698,26 @@ impl GameMemory {
                         .game_time
                         .cmp(&left.0.episode.game_time)
                         .then_with(|| right.0.episode.importance.cmp(&left.0.episode.importance))
+                        .then_with(|| {
+                            Self::usage_strength(
+                                &usage,
+                                &actor.actor_id,
+                                RecallSource::Episode,
+                                &right.0.episode.episode_id,
+                                current_turn,
+                            )
+                            .total_cmp(&Self::usage_strength(
+                                &usage,
+                                &actor.actor_id,
+                                RecallSource::Episode,
+                                &left.0.episode.episode_id,
+                                current_turn,
+                            ))
+                        })
+                        .then_with(|| {
+                            sequence(&right.0.episode.episode_id)
+                                .cmp(&sequence(&left.0.episode.episode_id))
+                        })
                         .then_with(|| left.0.episode.episode_id.cmp(&right.0.episode.episode_id))
                 });
             } else {
@@ -1271,6 +1725,10 @@ impl GameMemory {
                     right
                         .1
                         .total_cmp(&left.1)
+                        .then_with(|| {
+                            sequence(&right.0.episode.episode_id)
+                                .cmp(&sequence(&left.0.episode.episode_id))
+                        })
                         .then_with(|| left.0.episode.episode_id.cmp(&right.0.episode.episode_id))
                 });
             }
@@ -1318,6 +1776,22 @@ impl GameMemory {
                         .cmp(&left.1)
                         .then_with(|| due(&left.0).cmp(&due(&right.0)))
                 }
+                .then_with(|| {
+                    Self::usage_strength(
+                        &usage,
+                        &actor.actor_id,
+                        RecallSource::Commitment,
+                        &right.0.commitment_id,
+                        current_turn,
+                    )
+                    .total_cmp(&Self::usage_strength(
+                        &usage,
+                        &actor.actor_id,
+                        RecallSource::Commitment,
+                        &left.0.commitment_id,
+                        current_turn,
+                    ))
+                })
                 .then_with(|| left.0.commitment_id.cmp(&right.0.commitment_id))
             });
             commitments.truncate(options.max_commitments);
@@ -1336,9 +1810,99 @@ impl GameMemory {
                 .attitude
                 .salience()
                 .total_cmp(&left.attitude.salience())
+                .then_with(|| {
+                    Self::usage_strength(
+                        &usage,
+                        &actor.actor_id,
+                        RecallSource::Relationship,
+                        &format!("{}->{}", right.from, right.to),
+                        current_turn,
+                    )
+                    .total_cmp(&Self::usage_strength(
+                        &usage,
+                        &actor.actor_id,
+                        RecallSource::Relationship,
+                        &format!("{}->{}", left.from, left.to),
+                        current_turn,
+                    ))
+                })
                 .then_with(|| left.to.cmp(&right.to))
         });
         relationships.truncate(options.max_relationships);
+
+        let mut summaries: Vec<(StorySummary, f64)> = Vec::new();
+        if options.max_summaries > 0 {
+            let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
+            for summary in effective_summaries.values() {
+                if !Self::actor_has_scope(actor, &summary.scope) || !summary.is_effective(now) {
+                    continue;
+                }
+                let rank = if query.is_empty() {
+                    0.0
+                } else {
+                    let searchable = format!(
+                        "{} {} {}",
+                        summary.title,
+                        summary.summary,
+                        summary.tags.join(" ")
+                    );
+                    let tokens: BTreeSet<String> =
+                        text::tokenize(&searchable).into_iter().collect();
+                    let matched = query_tokens
+                        .iter()
+                        .filter(|token| tokens.contains(*token))
+                        .count();
+                    if matched == 0 {
+                        continue;
+                    }
+                    matched as f64
+                        * (1.0 + f64::from(summary.importance) * 0.05)
+                        * Self::usage_boost(
+                            &usage,
+                            &actor.actor_id,
+                            RecallSource::Summary,
+                            &summary.summary_id,
+                            current_turn,
+                        )
+                };
+                summaries.push((summary.clone(), rank));
+            }
+            if query.is_empty() {
+                summaries.sort_by(|left, right| {
+                    right
+                        .0
+                        .updated_game_time
+                        .cmp(&left.0.updated_game_time)
+                        .then_with(|| {
+                            Self::usage_strength(
+                                &usage,
+                                &actor.actor_id,
+                                RecallSource::Summary,
+                                &right.0.summary_id,
+                                current_turn,
+                            )
+                            .total_cmp(&Self::usage_strength(
+                                &usage,
+                                &actor.actor_id,
+                                RecallSource::Summary,
+                                &left.0.summary_id,
+                                current_turn,
+                            ))
+                        })
+                        .then_with(|| right.0.importance.cmp(&left.0.importance))
+                        .then_with(|| left.0.summary_id.cmp(&right.0.summary_id))
+                });
+            } else {
+                summaries.sort_by(|left, right| {
+                    right
+                        .1
+                        .total_cmp(&left.1)
+                        .then_with(|| right.0.importance.cmp(&left.0.importance))
+                        .then_with(|| left.0.summary_id.cmp(&right.0.summary_id))
+                });
+            }
+            summaries.truncate(options.max_summaries);
+        }
 
         let mut explanations = Vec::new();
         for hit in &knowledge {
@@ -1352,46 +1916,162 @@ impl GameMemory {
                 },
                 |holder| format!("{holder} 的信念（未必为真）"),
             );
+            let strength = Self::usage_strength(
+                &usage,
+                &actor.actor_id,
+                RecallSource::Knowledge,
+                &hit.doc_id,
+                current_turn,
+            );
+            let usage_note = (strength > 0.0)
+                .then(|| format!("；角色使用强度 {strength:.3}"))
+                .unwrap_or_default();
             explanations.push(RecallExplanation {
                 id: hit.doc_id.clone(),
                 source: RecallSource::Knowledge,
                 reason: format!(
-                    "scope `{}` 可访问；{holder}；有效时间已按当前游戏时间校验；得分 {:.4}",
-                    hit.scope, hit.score
+                    "scope `{}` 可访问；{holder}；有效时间已按当前游戏时间校验；得分 {:.4}{usage_note}",
+                    hit.scope, hit.score,
                 ),
             });
         }
         for (hit, rank, why) in &episodes {
+            let id = &hit.episode.episode_id;
+            let observation = options.include_observations.then(|| {
+                observations
+                    .values()
+                    .find(|item| {
+                        item.actor_id == actor.actor_id
+                            && item.episode_id == *id
+                            && item.status == ObservationStatus::Active
+                    })
+                    .map(|item| {
+                        format!(
+                            "；{}观察（来源 {:?} / {:?}，置信度 {:.2}，获知于 {}）",
+                            item.channel.label(),
+                            item.source_actor_id,
+                            item.source_note,
+                            item.confidence,
+                            item.learned_at
+                        )
+                    })
+                    .unwrap_or_default()
+            });
+            let observation = observation.unwrap_or_default();
+            let strength = Self::usage_strength(
+                &usage,
+                &actor.actor_id,
+                RecallSource::Episode,
+                id,
+                current_turn,
+            );
+            let usage_note = (strength > 0.0)
+                .then(|| format!("；角色使用强度 {strength:.3}"))
+                .unwrap_or_default();
             explanations.push(RecallExplanation {
-                id: hit.episode.episode_id.clone(),
+                id: id.clone(),
                 source: RecallSource::Episode,
                 reason: format!(
-                    "scope `{}` 可访问；{why}；综合排序 {rank:.4}",
-                    hit.episode.scope
+                    "scope `{}` 可访问或角色有主动观察；{why}{observation}{usage_note}；综合排序 {rank:.4}",
+                    hit.episode.scope,
                 ),
             });
         }
         for (commitment, matched) in &commitments {
+            let strength = Self::usage_strength(
+                &usage,
+                &actor.actor_id,
+                RecallSource::Commitment,
+                &commitment.commitment_id,
+                current_turn,
+            );
+            let usage_note = (strength > 0.0)
+                .then(|| format!("；角色使用强度 {strength:.3}"))
+                .unwrap_or_default();
             explanations.push(RecallExplanation {
                 id: commitment.commitment_id.clone(),
                 source: RecallSource::Commitment,
                 reason: format!(
-                    "scope `{}` 可访问；状态 {:?}；关键词命中 {matched}；到期 {:?}",
-                    commitment.scope, commitment.status, commitment.due_at
+                    "scope `{}` 可访问；状态 {:?}；关键词命中 {matched}；到期 {:?}；步骤 {}/{}{usage_note}",
+                    commitment.scope,
+                    commitment.status,
+                    commitment.due_at,
+                    commitment
+                        .steps
+                        .iter()
+                        .filter(|step| step.status == CommitmentStepStatus::Done)
+                        .count(),
+                    commitment.steps.len(),
                 ),
             });
         }
         for relationship in &relationships {
+            let memory_id = format!("{}->{}", relationship.from, relationship.to);
+            let strength = Self::usage_strength(
+                &usage,
+                &actor.actor_id,
+                RecallSource::Relationship,
+                &memory_id,
+                current_turn,
+            );
+            let usage_note = (strength > 0.0)
+                .then(|| format!("；角色使用强度 {strength:.3}"))
+                .unwrap_or_default();
             explanations.push(RecallExplanation {
-                id: format!("{}->{}", relationship.from, relationship.to),
+                id: memory_id,
                 source: RecallSource::Relationship,
                 reason: format!(
-                    "以 {} 为起点的有向态度；显著度 {:.3}",
+                    "以 {} 为起点的有向态度；显著度 {:.3}{}{usage_note}",
                     relationship.from,
-                    relationship.attitude.salience()
+                    relationship.attitude.salience(),
+                    relationship
+                        .last_reason
+                        .as_deref()
+                        .map(|reason| format!("；最近原因：{reason}"))
+                        .unwrap_or_default()
                 ),
             });
         }
+        for (summary, rank) in &summaries {
+            let strength = Self::usage_strength(
+                &usage,
+                &actor.actor_id,
+                RecallSource::Summary,
+                &summary.summary_id,
+                current_turn,
+            );
+            let usage_note = (strength > 0.0)
+                .then(|| format!("；角色使用强度 {strength:.3}"))
+                .unwrap_or_default();
+            explanations.push(RecallExplanation {
+                id: summary.summary_id.clone(),
+                source: RecallSource::Summary,
+                reason: format!(
+                    "{}摘要；scope `{}` 可访问；有效时间窗命中；依据 {} 条 Episode；排序 {rank:.3}{usage_note}",
+                    summary.kind.label(),
+                    summary.scope,
+                    summary.episode_ids.len()
+                ),
+            });
+        }
+
+        let episode_observations: BTreeMap<String, Observation> = episodes
+            .iter()
+            .filter_map(|(hit, _, _)| {
+                if !options.include_observations {
+                    return None;
+                }
+                let id = &hit.episode.episode_id;
+                observations
+                    .values()
+                    .find(|observation| {
+                        observation.actor_id == actor.actor_id
+                            && observation.episode_id == *id
+                            && observation.status == ObservationStatus::Active
+                    })
+                    .map(|observation| (id.clone(), observation.clone()))
+            })
+            .collect();
 
         Ok(RecallBundle {
             actor_id: actor.actor_id.clone(),
@@ -1407,6 +2087,8 @@ impl GameMemory {
                 .map(|(commitment, _)| commitment)
                 .collect(),
             relationships,
+            summaries: summaries.into_iter().map(|(summary, _)| summary).collect(),
+            observations: episode_observations,
             explanations,
         })
     }
@@ -1436,16 +2118,31 @@ impl GameMemory {
         };
         let mut next = self.state.clone();
         let mut expired_commitments = 0;
+        let mut expiry_events = Vec::new();
         for commitment in next.current.commitments.values_mut() {
             if commitment.status == CommitmentStatus::Open
                 && commitment.due_at.is_some_and(|due| due < game_time)
             {
+                let event_id = self.next_commitment_event_id(&expiry_events);
+                let commitment_id = commitment.commitment_id.clone();
                 commitment.status = CommitmentStatus::Expired;
                 commitment.updated_turn = turn;
                 expired_commitments += 1;
+                expiry_events.push(CommitmentEvent {
+                    event_id,
+                    commitment_id,
+                    kind: CommitmentEventKind::StatusChanged,
+                    from_status: Some(CommitmentStatus::Open),
+                    to_status: CommitmentStatus::Expired,
+                    reason: Some("due_at 已早于当前游戏时间".into()),
+                    detail: Some("maintain:expired".into()),
+                    turn,
+                    game_time,
+                });
             }
         }
         if expired_commitments > 0 {
+            next.current.commitment_events.extend(expiry_events);
             self.write_state(&next)?;
             self.state = next;
         }
@@ -1678,6 +2375,33 @@ impl GameMemory {
                 .filter(|commitment| commitment.status == CommitmentStatus::Open)
                 .count(),
             relationship_count: self.state.current.relationships.len(),
+            observation_count: self.state.current.observations.len(),
+            active_observation_count: self
+                .state
+                .current
+                .observations
+                .values()
+                .filter(|observation| observation.status == ObservationStatus::Active)
+                .count(),
+            summary_count: self.state.current.summaries.len(),
+            active_summary_count: self
+                .state
+                .current
+                .summaries
+                .values()
+                .filter(|summary| summary.status == StorySummaryStatus::Active)
+                .count(),
+            commitment_step_count: self
+                .state
+                .current
+                .commitments
+                .values()
+                .map(|commitment| commitment.steps.len())
+                .sum(),
+            relationship_event_count: self.state.current.relationship_events.len(),
+            commitment_event_count: self.state.current.commitment_events.len(),
+            event_receipt_count: self.state.current.event_receipts.len(),
+            memory_usage_count: self.state.current.memory_usage.len(),
         }
     }
 }
@@ -1708,6 +2432,7 @@ impl RecallBundle {
 
         #[derive(Clone, Copy)]
         enum Section {
+            Summary,
             Knowledge,
             Episode,
             Commitment,
@@ -1716,17 +2441,20 @@ impl RecallBundle {
         let order: &[Section] = match self.intent {
             RecallIntent::Planning => &[
                 Section::Commitment,
+                Section::Summary,
                 Section::Relationship,
                 Section::Episode,
                 Section::Knowledge,
             ],
             RecallIntent::Reflection => &[
+                Section::Summary,
                 Section::Episode,
                 Section::Knowledge,
                 Section::Commitment,
                 Section::Relationship,
             ],
             RecallIntent::Dialogue | RecallIntent::Auto => &[
+                Section::Summary,
                 Section::Knowledge,
                 Section::Episode,
                 Section::Commitment,
@@ -1737,6 +2465,34 @@ impl RecallBundle {
         let mut lines: Vec<(String, String)> = Vec::new();
         for section in order {
             match section {
+                Section::Summary => {
+                    for summary in &self.summaries {
+                        let replaced = summary
+                            .superseded_by
+                            .as_deref()
+                            .map(|id| format!("，已由 {id} 替代"))
+                            .unwrap_or_default();
+                        let validity = match (summary.valid_from, summary.valid_until) {
+                            (None, None) => "不限".to_string(),
+                            (Some(from), None) => format!("{from} 起"),
+                            (None, Some(until)) => format!("至 {until}"),
+                            (Some(from), Some(until)) => format!("{from}..={until}"),
+                        };
+                        lines.push((
+                            format!("summary:{}", summary.summary_id),
+                            format!(
+                                "- [{}摘要:{}][rev {}][重要度 {}] {}：{}（依据事件：{}；有效游戏时间：{validity}{replaced}）",
+                                summary.kind.label(),
+                                summary.summary_id,
+                                summary.revision,
+                                summary.importance,
+                                summary.title,
+                                summary.summary,
+                                summary.episode_ids.join("、"),
+                            ),
+                        ));
+                    }
+                }
                 Section::Knowledge => {
                     for hit in &self.knowledge {
                         let label = hit.holder.as_deref().map_or_else(
@@ -1771,15 +2527,39 @@ impl RecallBundle {
                         } else {
                             hit.episode.participants.join("、")
                         };
-                        let witnessed = hit.episode.participants.iter().any(|participant| {
-                            text::canonical_text(participant)
-                                == text::canonical_text(&self.actor_id)
-                        });
-                        let experience = if witnessed {
-                            "亲历"
-                        } else {
-                            "可访问事件记录（角色未亲历）"
-                        };
+                        let experience = self
+                            .observations
+                            .get(&hit.episode.episode_id)
+                            .map(|observation| {
+                                let source = match (
+                                    observation.source_actor_id.as_deref(),
+                                    observation.source_note.as_deref(),
+                                ) {
+                                    (Some(actor), Some(note)) => {
+                                        format!("来自 {actor}，来源备注：{note}")
+                                    }
+                                    (Some(actor), None) => format!("来自 {actor}"),
+                                    (None, Some(note)) => note.to_string(),
+                                    (None, None) => "未注明来源".to_string(),
+                                };
+                                format!(
+                                    "{}（{source}，置信度 {:.2}）",
+                                    observation.channel.label(),
+                                    observation.confidence
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                let witnessed =
+                                    hit.episode.participants.iter().any(|participant| {
+                                        text::canonical_text(participant)
+                                            == text::canonical_text(&self.actor_id)
+                                    });
+                                if witnessed {
+                                    "亲历".to_string()
+                                } else {
+                                    "可访问事件记录（角色未亲历）".to_string()
+                                }
+                            });
                         lines.push((
                             format!("episode:{}", hit.episode.episode_id),
                             format!(
@@ -1803,27 +2583,56 @@ impl RecallBundle {
                             .counterparty
                             .as_deref()
                             .map_or_else(|| "无明确对方".to_string(), str::to_string);
+                        let steps = if commitment.steps.is_empty() {
+                            String::new()
+                        } else {
+                            let done = commitment
+                                .steps
+                                .iter()
+                                .filter(|step| step.status == CommitmentStepStatus::Done)
+                                .count();
+                            let pending: Vec<&str> = commitment
+                                .steps
+                                .iter()
+                                .filter(|step| step.status != CommitmentStepStatus::Done)
+                                .map(|step| step.description.as_str())
+                                .collect();
+                            format!(
+                                "；步骤 {done}/{}；未完成：{}",
+                                commitment.steps.len(),
+                                if pending.is_empty() {
+                                    "无".to_string()
+                                } else {
+                                    pending.join("、")
+                                }
+                            )
+                        };
                         lines.push((
                             format!("commitment:{}", commitment.commitment_id),
                             format!(
-                                "- [承诺:{}][{}][{}] {}（负责：{}；对方：{}；到期游戏时间：{}）",
+                                "- [承诺:{}][{}][{}] {}（负责：{}；对方：{}；到期游戏时间：{}{steps}）",
                                 commitment.commitment_id,
                                 commitment.kind_label(),
                                 commitment.status_label(),
                                 commitment.summary,
                                 commitment.owner,
                                 counterparty,
-                                due
+                                due,
                             ),
                         ));
                     }
                 }
                 Section::Relationship => {
                     for relationship in &self.relationships {
+                        let reason = relationship
+                            .last_reason
+                            .as_deref()
+                            .map(|reason| format!("；最近原因：{reason}"))
+                            .unwrap_or_default();
                         lines.push((
                             format!("relationship:{}->{}", relationship.from, relationship.to),
                             format!(
-                                "- [关系] 对 {}：信任 {:+.2} / 好感 {:+.2} / 恐惧 {:.2}",
+                                "- [关系] 对 {}：信任 {:+.2} / 好感 {:+.2} / 恐惧 {:.2}{reason}",
                                 relationship.to,
                                 relationship.attitude.trust,
                                 relationship.attitude.affinity,
@@ -1873,6 +2682,78 @@ fn truncate_to_estimated_tokens(text: &str, max_estimated_tokens: usize) -> Stri
         }
     }
     output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_episode_candidate(
+    actor_id: &str,
+    scene: Option<&Scene>,
+    query: &str,
+    hit: &EpisodeHit,
+    observation: Option<&Observation>,
+    usage: &BTreeMap<String, MemoryUsage>,
+    current_turn: u64,
+) -> (f64, String) {
+    let mut boost = 1.0f64;
+    let mut why = format!("检索分 {:.4}", hit.score);
+    if let Some(location) = scene.and_then(|scene| scene.location.as_deref()) {
+        if hit
+            .episode
+            .location
+            .as_deref()
+            .is_some_and(|value| text::canonical_text(value) == text::canonical_text(location))
+        {
+            boost += 0.15;
+            why.push_str("；同地点 +15%");
+        }
+    }
+    let actor_participated = hit
+        .episode
+        .participants
+        .iter()
+        .any(|participant| text::canonical_text(participant) == text::canonical_text(actor_id));
+    if actor_participated {
+        boost += 0.10;
+        why.push_str("；角色亲历 +10%");
+    }
+    if scene.is_some_and(|scene| {
+        hit.episode.participants.iter().any(|participant| {
+            scene
+                .participant_ids
+                .iter()
+                .any(|present| text::canonical_text(participant) == text::canonical_text(present))
+        })
+    }) {
+        boost += 0.05;
+        why.push_str("；在场者相关 +5%");
+    }
+    if let Some(observation) = observation {
+        let gain = observation.channel.boost_weight() * f64::from(observation.confidence);
+        boost += gain;
+        why.push_str(&format!(
+            "；{}观察 ×{:.2} +{:.0}%",
+            observation.channel.label(),
+            observation.confidence,
+            gain * 100.0
+        ));
+    }
+    let strength = GameMemory::usage_strength(
+        usage,
+        actor_id,
+        RecallSource::Episode,
+        &hit.episode.episode_id,
+        current_turn,
+    );
+    if strength > 0.0 {
+        boost *= 1.0 + 0.08 * f64::from(strength);
+        why.push_str(&format!("；角色使用强度 {strength:.3}"));
+    }
+    let rank = if query.is_empty() {
+        boost
+    } else {
+        hit.score * boost
+    };
+    (rank, why)
 }
 
 impl Commitment {
@@ -2016,6 +2897,20 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
                 "game 状态中的承诺 `{id}` 不合法"
             )));
         }
+        let mut step_ids = BTreeSet::new();
+        for step in &commitment.steps {
+            if step.step_id.trim().is_empty()
+                || step.description.trim().is_empty()
+                || !step_ids.insert(step.step_id.as_str())
+                || step
+                    .due_at
+                    .is_some_and(|due| due < commitment.made_at_game_time)
+            {
+                return Err(MemoryError::Corrupt(format!(
+                    "game 状态中的承诺 `{id}` 含不合法或重复步骤"
+                )));
+            }
+        }
     }
     for (key, relationship) in &snapshot.relationships {
         validate_attitude(&relationship.attitude).map_err(|err| {
@@ -2030,6 +2925,108 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
             )));
         }
     }
+    for (id, observation) in &snapshot.observations {
+        if observation.observation_id != *id
+            || observation.episode_id.trim().is_empty()
+            || !snapshot.actors.contains_key(&observation.actor_id)
+            || observation.source_actor_id.as_ref().is_some_and(|source| {
+                !snapshot.actors.contains_key(source) || source == &observation.actor_id
+            })
+            || !(observation.confidence.is_finite()
+                && (0.0..=1.0).contains(&observation.confidence))
+            || observation.learned_at > snapshot.game_time
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的观察 `{id}` 不合法"
+            )));
+        }
+    }
+    for (id, summary) in &snapshot.summaries {
+        let unique: BTreeSet<&str> = summary.episode_ids.iter().map(String::as_str).collect();
+        if summary.summary_id != *id
+            || summary.title.trim().is_empty()
+            || summary.summary.trim().is_empty()
+            || summary.scope.trim().is_empty()
+            || !(1..=5).contains(&summary.importance)
+            || summary.revision == 0
+            || summary.episode_ids.is_empty()
+            || unique.len() != summary.episode_ids.len()
+            || summary
+                .episode_ids
+                .iter()
+                .any(|item| item.trim().is_empty())
+            || matches!((summary.valid_from, summary.valid_until), (Some(from), Some(until)) if from > until)
+            || matches!(&summary.superseded_by, Some(replacement) if replacement == id)
+            || (summary.status == StorySummaryStatus::Invalidated
+                && summary
+                    .invalidation_reason
+                    .as_deref()
+                    .is_none_or(|reason| reason.trim().is_empty()))
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的叙事摘要 `{id}` 不合法"
+            )));
+        }
+    }
+    for (index, event) in snapshot.relationship_events.iter().enumerate() {
+        if event.event_id.trim().is_empty()
+            || !snapshot.actors.contains_key(&event.from)
+            || !snapshot.actors.contains_key(&event.to)
+            || event.from == event.to
+            || event.before.is_none() && event.after.is_none()
+            || event
+                .before
+                .is_some_and(|attitude| validate_attitude(&attitude).is_err())
+            || event
+                .after
+                .is_some_and(|attitude| validate_attitude(&attitude).is_err())
+            || (event.kind == RelationshipEventKind::Removed && event.after.is_some())
+            || (event.kind != RelationshipEventKind::Removed && event.after.is_none())
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的关系历史事件 #{index} 不合法"
+            )));
+        }
+    }
+    for (index, event) in snapshot.commitment_events.iter().enumerate() {
+        if event.event_id.trim().is_empty()
+            || event.commitment_id.trim().is_empty()
+            || event.from_status.is_none() && event.kind != CommitmentEventKind::Created
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的承诺历史事件 #{index} 不合法"
+            )));
+        }
+    }
+    for (key, usage) in &snapshot.memory_usage {
+        if *key != cognition::usage_key(&usage.actor_id, usage.source, &usage.memory_id)
+            || !snapshot.actors.contains_key(&usage.actor_id)
+            || usage.memory_id.trim().is_empty()
+            || usage.recall_count == 0
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的记忆使用记录 `{key}` 不合法"
+            )));
+        }
+    }
+    for (key, receipt) in &snapshot.event_receipts {
+        if receipt.idempotency_key != *key
+            || receipt.episode_id.trim().is_empty()
+            || receipt.payload_sha256.len() != 64
+            || !receipt
+                .payload_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || receipt
+                .parent_event_ids
+                .iter()
+                .any(|parent| parent.trim().is_empty())
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的事件回执 `{key}` 不合法"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -2039,7 +3036,7 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
             "game 状态 format 不是 {GAME_FORMAT}"
         )));
     }
-    if state.version != GAME_VERSION {
+    if state.version != 1 && state.version != GAME_VERSION {
         return Err(MemoryError::UnsupportedFormat(format!(
             "game 状态 version={}，当前支持 {GAME_VERSION}",
             state.version

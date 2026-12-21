@@ -66,6 +66,7 @@ my_workspace/
     ├── behaviors/<stem>_<hash>.json
     ├── reviews/decision_<16hex>.json
     └── transitions.log
+├── game/state.json              # 仅 GameMemory：GAME_VERSION=2、当前认知/承诺/关系/存档槽/恢复意图
 ```
 
 **保证**
@@ -79,6 +80,8 @@ my_workspace/
 - `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、relations、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
 
 **格式版本**：当前 `SCHEMA_VERSION = 2`（v0.2.0 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
+
+`game/state.json` 是 `GameMemory` 的独立接入层文件，不参与底层 Hub 的 checkpoint / clear_all / doctor。v0.4 的 `GAME_VERSION = 2` 增加观察、摘要、关系 / 承诺历史、使用记录、事件回执、计划步骤与最近关系原因；v1 文件缺这些字段时按空 / 默认值加载并自动写回 v2。它的当前快照随 `save_game` 的每个保存槽整体复制，Hub checkpoint ID 只恢复底层业务记忆。
 
 **不保证**
 
