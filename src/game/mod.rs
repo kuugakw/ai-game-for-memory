@@ -80,6 +80,8 @@ struct PendingTurn {
     #[serde(default)]
     actor_suppression_deletes: BTreeSet<String>,
     #[serde(default)]
+    faction_reputation_upserts: BTreeMap<String, FactionReputation>,
+    #[serde(default)]
     commit_started: bool,
 }
 
@@ -436,6 +438,7 @@ impl GameMemory {
             trigger_receipts: BTreeMap::new(),
             actor_suppressions: BTreeMap::new(),
             actor_suppression_deletes: BTreeSet::new(),
+            faction_reputation_upserts: BTreeMap::new(),
             commit_started: false,
         });
         self.write_state(&next)?;
@@ -805,6 +808,7 @@ impl GameMemory {
         let episode_corrections_applied = pending.episode_corrections.len();
         let trigger_receipts_applied = pending.trigger_receipts.len();
         let actor_suppressions_applied = pending.actor_suppressions.len();
+        let faction_reputations_applied = pending.faction_reputation_upserts.len();
         next.current.commitments.extend(pending.commitment_upserts);
         for key in &pending.relationship_deletes {
             next.current.relationships.remove(key);
@@ -843,6 +847,9 @@ impl GameMemory {
         next.current
             .actor_suppressions
             .extend(pending.actor_suppressions);
+        next.current
+            .faction_reputations
+            .extend(pending.faction_reputation_upserts);
         next.current.turn = pending.turn_id;
         next.current.game_time = pending.game_time;
         next.pending = None;
@@ -864,6 +871,7 @@ impl GameMemory {
             episode_corrections_applied,
             trigger_receipts_applied,
             actor_suppressions_applied,
+            faction_reputations_applied,
         })
     }
 
@@ -1335,11 +1343,7 @@ impl GameMemory {
         }
     }
 
-    fn effective_relationship_attitude(
-        &self,
-        pending: &PendingTurn,
-        key: &str,
-    ) -> Option<Attitude> {
+    fn effective_relationship(&self, pending: &PendingTurn, key: &str) -> Option<Relationship> {
         if pending.relationship_deletes.contains(key) {
             None
         } else {
@@ -1347,8 +1351,16 @@ impl GameMemory {
                 .relationship_upserts
                 .get(key)
                 .or_else(|| self.state.current.relationships.get(key))
-                .map(|relationship| relationship.attitude)
+                .cloned()
         }
+    }
+
+    fn effective_faction_reputations(&self) -> BTreeMap<String, FactionReputation> {
+        let mut reputations = self.state.current.faction_reputations.clone();
+        if let Some(pending) = &self.state.pending {
+            reputations.extend(pending.faction_reputation_upserts.clone());
+        }
+        reputations
     }
 
     /// 完整设置 `from → to` 的态度（只对 `from` 的对话召回可见）。
@@ -1369,7 +1381,8 @@ impl GameMemory {
         validate_attitude(&request.attitude)?;
         let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
-        let before = self.effective_relationship_attitude(&pending, &key);
+        let existing = self.effective_relationship(&pending, &key);
+        let before = existing.as_ref().map(|item| item.attitude);
         let event_id = self.next_relationship_event_id(&pending);
         let relationship = Relationship {
             from: from.clone(),
@@ -1377,12 +1390,19 @@ impl GameMemory {
             attitude: request.attitude,
             updated_turn: pending.turn_id,
             last_reason: reason.clone(),
+            private_explicit: true,
+            public_attitude: existing.as_ref().and_then(|item| item.public_attitude),
+            public_updated_turn: existing.as_ref().and_then(|item| item.public_updated_turn),
+            public_last_reason: existing
+                .as_ref()
+                .and_then(|item| item.public_last_reason.clone()),
         };
         let event = RelationshipEvent {
             event_id,
             from,
             to,
             kind: RelationshipEventKind::Set,
+            channel: RelationshipChannel::Private,
             before,
             after: Some(request.attitude),
             reason,
@@ -1431,7 +1451,8 @@ impl GameMemory {
         }
         let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
-        let before = self.effective_relationship_attitude(&pending, &key);
+        let existing = self.effective_relationship(&pending, &key);
+        let before = existing.as_ref().map(|item| item.attitude);
         let current = before.unwrap_or_default();
         let attitude = Attitude {
             trust: (current.trust + delta.trust).clamp(-1.0, 1.0),
@@ -1446,12 +1467,19 @@ impl GameMemory {
             attitude,
             updated_turn: pending.turn_id,
             last_reason: reason.clone(),
+            private_explicit: true,
+            public_attitude: existing.as_ref().and_then(|item| item.public_attitude),
+            public_updated_turn: existing.as_ref().and_then(|item| item.public_updated_turn),
+            public_last_reason: existing
+                .as_ref()
+                .and_then(|item| item.public_last_reason.clone()),
         };
         let event = RelationshipEvent {
             event_id,
             from,
             to,
             kind: RelationshipEventKind::Adjusted,
+            channel: RelationshipChannel::Private,
             before,
             after: Some(attitude),
             reason,
@@ -1489,17 +1517,210 @@ impl GameMemory {
         self.validate_relationship_endpoints(&from, &to)?;
         let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
-        let before = self.effective_relationship_attitude(&pending, &key);
-        let Some(before) = before else {
+        let Some(existing) = self.effective_relationship(&pending, &key) else {
             return Ok(false);
         };
         let existed_committed = self.state.current.relationships.contains_key(&key);
-        let event_id = self.next_relationship_event_id(&pending);
+        let mut id_pending = pending.clone();
+        let mut events = Vec::new();
+        if existing.private_explicit {
+            let event = RelationshipEvent {
+                event_id: self.next_relationship_event_id(&id_pending),
+                from: from.clone(),
+                to: to.clone(),
+                kind: RelationshipEventKind::Removed,
+                channel: RelationshipChannel::Private,
+                before: Some(existing.attitude),
+                after: None,
+                reason: reason.clone(),
+                episode_id: episode_id.clone(),
+                turn: pending.turn_id,
+                game_time: pending.game_time,
+            };
+            id_pending.relationship_events.push(event.clone());
+            events.push(event);
+        }
+        if let Some(public) = existing.public_attitude {
+            let event = RelationshipEvent {
+                event_id: self.next_relationship_event_id(&id_pending),
+                from: from.clone(),
+                to: to.clone(),
+                kind: RelationshipEventKind::Removed,
+                channel: RelationshipChannel::Public,
+                before: Some(public),
+                after: None,
+                reason,
+                episode_id,
+                turn: pending.turn_id,
+                game_time: pending.game_time,
+            };
+            id_pending.relationship_events.push(event.clone());
+            events.push(event);
+        }
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let mut next = self.state.clone();
+        let pending = next.pending.as_mut().expect("已确认打开回合");
+        pending.relationship_upserts.remove(&key);
+        if existed_committed {
+            pending.relationship_deletes.insert(key);
+        }
+        pending.relationship_events.extend(events);
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(true)
+    }
+
+    /// 完整设置公开立场 / 表现，不改私下 `attitude`，并写入 channel=Public 的历史。
+    pub fn set_public_relationship_with_context(
+        &mut self,
+        request: RelationshipRequest,
+        context: RelationshipContext,
+    ) -> Result<Relationship> {
+        let pending = self.pending_turn()?.clone();
+        let from = request.from.trim().to_string();
+        let to = request.to.trim().to_string();
+        self.validate_relationship_endpoints(&from, &to)?;
+        validate_attitude(&request.attitude)?;
+        let (reason, episode_id) = self.normalize_relationship_context(context)?;
+        let key = format!("{from}\n{to}");
+        let existing = self.effective_relationship(&pending, &key);
+        let before = existing.as_ref().and_then(|item| item.public_attitude);
+        let mut relationship = existing.unwrap_or_else(|| Relationship {
+            from: from.clone(),
+            to: to.clone(),
+            attitude: Attitude::default(),
+            updated_turn: pending.turn_id,
+            last_reason: None,
+            private_explicit: false,
+            public_attitude: None,
+            public_updated_turn: None,
+            public_last_reason: None,
+        });
+        relationship.public_attitude = Some(request.attitude);
+        relationship.public_updated_turn = Some(pending.turn_id);
+        relationship.public_last_reason = reason.clone();
         let event = RelationshipEvent {
-            event_id,
+            event_id: self.next_relationship_event_id(&pending),
+            from,
+            to,
+            kind: RelationshipEventKind::Set,
+            channel: RelationshipChannel::Public,
+            before,
+            after: Some(request.attitude),
+            reason,
+            episode_id,
+            turn: pending.turn_id,
+            game_time: pending.game_time,
+        };
+        let mut next = self.state.clone();
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        next_pending.relationship_deletes.remove(&key);
+        next_pending
+            .relationship_upserts
+            .insert(key, relationship.clone());
+        next_pending.relationship_events.push(event);
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(relationship)
+    }
+
+    /// 增量调整公开立场，不改私下 `attitude`。
+    pub fn adjust_public_relationship_with_context(
+        &mut self,
+        from: &str,
+        to: &str,
+        delta: AttitudeDelta,
+        context: RelationshipContext,
+    ) -> Result<Relationship> {
+        let pending = self.pending_turn()?.clone();
+        let from = from.trim().to_string();
+        let to = to.trim().to_string();
+        self.validate_relationship_endpoints(&from, &to)?;
+        if !(delta.trust.is_finite() && delta.affinity.is_finite() && delta.fear.is_finite()) {
+            return Err(MemoryError::InvalidInput(
+                "关系态度增量必须为有限数字".into(),
+            ));
+        }
+        let (reason, episode_id) = self.normalize_relationship_context(context)?;
+        let key = format!("{from}\n{to}");
+        let existing = self.effective_relationship(&pending, &key);
+        let before = existing.as_ref().and_then(|item| item.public_attitude);
+        let current = before.unwrap_or_default();
+        let attitude = Attitude {
+            trust: (current.trust + delta.trust).clamp(-1.0, 1.0),
+            affinity: (current.affinity + delta.affinity).clamp(-1.0, 1.0),
+            fear: (current.fear + delta.fear).clamp(0.0, 1.0),
+        };
+        validate_attitude(&attitude)?;
+        let mut relationship = existing.unwrap_or_else(|| Relationship {
+            from: from.clone(),
+            to: to.clone(),
+            attitude: Attitude::default(),
+            updated_turn: pending.turn_id,
+            last_reason: None,
+            private_explicit: false,
+            public_attitude: None,
+            public_updated_turn: None,
+            public_last_reason: None,
+        });
+        relationship.public_attitude = Some(attitude);
+        relationship.public_updated_turn = Some(pending.turn_id);
+        relationship.public_last_reason = reason.clone();
+        let event = RelationshipEvent {
+            event_id: self.next_relationship_event_id(&pending),
+            from,
+            to,
+            kind: RelationshipEventKind::Adjusted,
+            channel: RelationshipChannel::Public,
+            before,
+            after: Some(attitude),
+            reason,
+            episode_id,
+            turn: pending.turn_id,
+            game_time: pending.game_time,
+        };
+        let mut next = self.state.clone();
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        next_pending.relationship_deletes.remove(&key);
+        next_pending
+            .relationship_upserts
+            .insert(key, relationship.clone());
+        next_pending.relationship_events.push(event);
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(relationship)
+    }
+
+    /// 清除公开立场，保留私下态度；本来没有公开立场时返回 false 且不写历史。
+    pub fn remove_public_relationship_with_context(
+        &mut self,
+        from: &str,
+        to: &str,
+        context: RelationshipContext,
+    ) -> Result<bool> {
+        let pending = self.pending_turn()?.clone();
+        let from = from.trim().to_string();
+        let to = to.trim().to_string();
+        self.validate_relationship_endpoints(&from, &to)?;
+        let (reason, episode_id) = self.normalize_relationship_context(context)?;
+        let key = format!("{from}\n{to}");
+        let Some(mut relationship) = self.effective_relationship(&pending, &key) else {
+            return Ok(false);
+        };
+        let Some(before) = relationship.public_attitude else {
+            return Ok(false);
+        };
+        relationship.public_attitude = None;
+        relationship.public_updated_turn = Some(pending.turn_id);
+        relationship.public_last_reason = reason.clone();
+        let event = RelationshipEvent {
+            event_id: self.next_relationship_event_id(&pending),
             from: from.clone(),
             to: to.clone(),
             kind: RelationshipEventKind::Removed,
+            channel: RelationshipChannel::Public,
             before: Some(before),
             after: None,
             reason,
@@ -1507,13 +1728,17 @@ impl GameMemory {
             turn: pending.turn_id,
             game_time: pending.game_time,
         };
+        let existed_committed = self.state.current.relationships.contains_key(&key);
         let mut next = self.state.clone();
-        let pending = next.pending.as_mut().expect("已确认打开回合");
-        pending.relationship_upserts.remove(&key);
-        if existed_committed {
-            pending.relationship_deletes.insert(key);
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        next_pending.relationship_deletes.remove(&key);
+        next_pending.relationship_upserts.remove(&key);
+        if relationship.private_explicit {
+            next_pending.relationship_upserts.insert(key, relationship);
+        } else if existed_committed {
+            next_pending.relationship_deletes.insert(key);
         }
-        pending.relationship_events.push(event);
+        next_pending.relationship_events.push(event);
         self.write_state(&next)?;
         self.state = next;
         Ok(true)
@@ -1547,6 +1772,264 @@ impl GameMemory {
             .filter(|relationship| from.is_none_or(|wanted| relationship.from == wanted))
             .cloned()
             .collect()
+    }
+
+    // ------------------------------------------------------------------
+    // 阵营、声望与地点图（宿主 / GM 显式管理）
+    // ------------------------------------------------------------------
+
+    /// 注册一个阵营；成员必须已注册。管理员操作，有 pending 时拒绝。
+    pub fn register_faction<I, S>(
+        &mut self,
+        faction_id: &str,
+        name: &str,
+        members: I,
+    ) -> Result<Faction>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ensure_admin_operation_allowed()?;
+        let faction_id = faction_id.trim();
+        let name = name.trim();
+        if faction_id.is_empty() || name.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "阵营 faction_id / name 必须为非空字符串".into(),
+            ));
+        }
+        if self.state.current.factions.contains_key(faction_id) {
+            return Err(MemoryError::InvalidInput(format!(
+                "阵营 `{faction_id}` 已存在"
+            )));
+        }
+        let mut unique = BTreeSet::new();
+        for raw in members {
+            let actor_id = raw.into();
+            let actor_id = actor_id.trim();
+            if actor_id.is_empty() || !self.state.current.actors.contains_key(actor_id) {
+                return Err(MemoryError::NotFound(format!(
+                    "阵营成员 `{actor_id}` 不存在"
+                )));
+            }
+            unique.insert(actor_id.to_string());
+        }
+        let faction = Faction {
+            faction_id: faction_id.to_string(),
+            name: name.to_string(),
+            members: unique.into_iter().collect(),
+            created_turn: self.state.current.turn,
+        };
+        let mut next = self.state.clone();
+        next.current
+            .factions
+            .insert(faction_id.to_string(), faction.clone());
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(faction)
+    }
+
+    /// 增量调整角色对某阵营的声望评价，范围钳制到 `[-1, 1]`；需在回合内缓冲。
+    pub fn adjust_faction_reputation(
+        &mut self,
+        actor_id: &str,
+        faction_id: &str,
+        delta: f32,
+        reason: &str,
+    ) -> Result<FactionReputation> {
+        let pending = self.pending_turn()?.clone();
+        let actor_id = actor_id.trim();
+        let faction_id = faction_id.trim();
+        let reason = reason.trim();
+        if !self.state.current.actors.contains_key(actor_id) {
+            return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
+        }
+        if !self.state.current.factions.contains_key(faction_id) {
+            return Err(MemoryError::NotFound(format!("阵营 `{faction_id}` 不存在")));
+        }
+        if !delta.is_finite() || reason.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "阵营声望 delta 必须有限且 reason 必须为非空字符串".into(),
+            ));
+        }
+        let key = format!("{actor_id}\n{faction_id}");
+        let current = pending
+            .faction_reputation_upserts
+            .get(&key)
+            .or_else(|| self.state.current.faction_reputations.get(&key))
+            .map_or(0.0, |item| item.value);
+        let record = FactionReputation {
+            actor_id: actor_id.to_string(),
+            faction_id: faction_id.to_string(),
+            value: (current + delta).clamp(-1.0, 1.0),
+            reason: Some(reason.to_string()),
+            updated_turn: pending.turn_id,
+            updated_game_time: pending.game_time,
+        };
+        let mut next = self.state.clone();
+        next.pending
+            .as_mut()
+            .expect("已确认打开回合")
+            .faction_reputation_upserts
+            .insert(key, record.clone());
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(record)
+    }
+
+    /// 已提交阵营；可按成员角色过滤。
+    pub fn factions(&self, member: Option<&str>) -> Vec<Faction> {
+        self.state
+            .current
+            .factions
+            .values()
+            .filter(|faction| {
+                member
+                    .is_none_or(|wanted| faction.members.iter().any(|actor| actor == wanted.trim()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 已提交阵营声望；可按角色 / 阵营过滤。
+    pub fn faction_reputations(
+        &self,
+        actor_id: Option<&str>,
+        faction_id: Option<&str>,
+    ) -> Vec<FactionReputation> {
+        self.state
+            .current
+            .faction_reputations
+            .values()
+            .filter(|item| {
+                actor_id.is_none_or(|wanted| item.actor_id == wanted.trim())
+                    && faction_id.is_none_or(|wanted| item.faction_id == wanted.trim())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 注册一个地点节点；管理员操作，有 pending 时拒绝。
+    pub fn register_location(&mut self, location_id: &str, name: &str) -> Result<LocationNode> {
+        self.ensure_admin_operation_allowed()?;
+        let location_id = location_id.trim();
+        let name = name.trim();
+        if location_id.is_empty() || name.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "地点 location_id / name 必须为非空字符串".into(),
+            ));
+        }
+        if self.state.current.locations.contains_key(location_id) {
+            return Err(MemoryError::InvalidInput(format!(
+                "地点 `{location_id}` 已存在"
+            )));
+        }
+        let location = LocationNode {
+            location_id: location_id.to_string(),
+            name: name.to_string(),
+            links: BTreeMap::new(),
+        };
+        let mut next = self.state.clone();
+        next.current
+            .locations
+            .insert(location_id.to_string(), location.clone());
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(location)
+    }
+
+    /// 连接两个地点，距离为非负整数游戏时间单位；无向图，同一条边覆盖旧距离。
+    pub fn link_locations(&mut self, from: &str, to: &str, distance: i64) -> Result<()> {
+        self.ensure_admin_operation_allowed()?;
+        let from = from.trim();
+        let to = to.trim();
+        if from.is_empty() || to.is_empty() || from == to || distance < 0 {
+            return Err(MemoryError::InvalidInput(
+                "地点连接要求两个不同非空 ID 且 distance >= 0".into(),
+            ));
+        }
+        if !self.state.current.locations.contains_key(from)
+            || !self.state.current.locations.contains_key(to)
+        {
+            return Err(MemoryError::NotFound("连接的地点至少一个尚未注册".into()));
+        }
+        let mut next = self.state.clone();
+        let left = next
+            .current
+            .locations
+            .get_mut(from)
+            .expect("已校验地点存在");
+        left.links.insert(to.to_string(), distance);
+        let right = next.current.locations.get_mut(to).expect("已校验地点存在");
+        right.links.insert(from.to_string(), distance);
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(())
+    }
+
+    /// 地点图当前快照。
+    pub fn locations(&self) -> Vec<LocationNode> {
+        self.state.current.locations.values().cloned().collect()
+    }
+
+    /// 两地点最短距离；同一地点为 0，不可达返回 None。
+    pub fn shortest_location_distance(&self, from: &str, to: &str) -> Result<Option<i64>> {
+        let from = from.trim();
+        let to = to.trim();
+        if !self.state.current.locations.contains_key(from)
+            || !self.state.current.locations.contains_key(to)
+        {
+            return Err(MemoryError::NotFound("查询距离的地点尚未注册".into()));
+        }
+        if from == to {
+            return Ok(Some(0));
+        }
+        let mut dist: BTreeMap<String, i64> = BTreeMap::new();
+        let mut unvisited: BTreeSet<String> =
+            self.state.current.locations.keys().cloned().collect();
+        dist.insert(from.to_string(), 0);
+        while let Some(current) = unvisited
+            .iter()
+            .filter(|id| dist.contains_key(*id))
+            .min_by_key(|id| (dist[*id], *id))
+            .cloned()
+        {
+            unvisited.remove(&current);
+            let base = dist[&current];
+            for (next, weight) in &self.state.current.locations[&current].links {
+                if let Some(distance) = base.checked_add(*weight) {
+                    if dist.get(next).is_none_or(|old| distance < *old) {
+                        dist.insert(next.clone(), distance);
+                    }
+                }
+            }
+        }
+        Ok(dist.get(to).copied())
+    }
+
+    /// 给定最大路程内的其他地点，按距离 / ID 排序。
+    pub fn nearby_locations(&self, from: &str, max_distance: i64) -> Result<Vec<(String, i64)>> {
+        if max_distance < 0 {
+            return Err(MemoryError::InvalidInput(
+                "地点半径 max_distance 不能为负数".into(),
+            ));
+        }
+        let from = from.trim();
+        if !self.state.current.locations.contains_key(from) {
+            return Err(MemoryError::NotFound(format!("地点 `{from}` 不存在")));
+        }
+        let mut nearby = Vec::new();
+        for location_id in self.state.current.locations.keys() {
+            if location_id == from {
+                continue;
+            }
+            if let Some(distance) = self.shortest_location_distance(from, location_id)? {
+                if distance <= max_distance {
+                    nearby.push((location_id.clone(), distance));
+                }
+            }
+        }
+        nearby.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        Ok(nearby)
     }
 
     /// 已提交关系历史（可按 from / to 过滤），按追加顺序。
@@ -1617,6 +2100,19 @@ impl GameMemory {
         let effective_commitments = self.effective_commitments();
         let effective_relationships = self.effective_relationships();
         let episode_corrections = self.effective_episode_corrections();
+        let faction_reputations: Vec<FactionReputation> = self
+            .effective_faction_reputations()
+            .into_values()
+            .filter(|item| item.actor_id == actor.actor_id)
+            .collect();
+        let factions: Vec<Faction> = self
+            .state
+            .current
+            .factions
+            .values()
+            .filter(|item| item.members.contains(&actor.actor_id))
+            .cloned()
+            .collect();
         let suppressions = self.effective_actor_suppressions();
         let character_mode = options.mode == RecallMode::Character;
 
@@ -2234,6 +2730,8 @@ impl GameMemory {
             relationships,
             summaries: summaries.into_iter().map(|(summary, _)| summary).collect(),
             observations: episode_observations,
+            factions,
+            faction_reputations,
             explanations,
         })
     }
@@ -2775,14 +3273,48 @@ impl RecallBundle {
                             .as_deref()
                             .map(|reason| format!("；最近原因：{reason}"))
                             .unwrap_or_default();
+                        let public = relationship
+                            .public_attitude
+                            .map(|public| {
+                                format!(
+                                    "；公开立场 信任 {:+.2} / 好感 {:+.2} / 恐惧 {:.2}",
+                                    public.trust, public.affinity, public.fear
+                                )
+                            })
+                            .unwrap_or_default();
                         lines.push((
                             format!("relationship:{}->{}", relationship.from, relationship.to),
                             format!(
-                                "- [关系] 对 {}：信任 {:+.2} / 好感 {:+.2} / 恐惧 {:.2}{reason}",
+                                "- [关系] 对 {}：私下 信任 {:+.2} / 好感 {:+.2} / 恐惧 {:.2}{public}{reason}",
                                 relationship.to,
                                 relationship.attitude.trust,
                                 relationship.attitude.affinity,
                                 relationship.attitude.fear
+                            ),
+                        ));
+                    }
+                    for faction in &self.factions {
+                        lines.push((
+                            format!("faction:{}", faction.faction_id),
+                            format!(
+                                "- [阵营] {}（{}）：成员 {}",
+                                faction.name,
+                                faction.faction_id,
+                                faction.members.join("、")
+                            ),
+                        ));
+                    }
+                    for reputation in &self.faction_reputations {
+                        lines.push((
+                            format!(
+                                "faction-reputation:{}:{}",
+                                reputation.actor_id, reputation.faction_id
+                            ),
+                            format!(
+                                "- [阵营声望] {}：{:+.2}（{}）",
+                                reputation.faction_id,
+                                reputation.value,
+                                reputation.reason.as_deref().unwrap_or("无说明")
                             ),
                         ));
                     }
@@ -3070,6 +3602,26 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
         validate_attitude(&relationship.attitude).map_err(|err| {
             MemoryError::Corrupt(format!("game 状态中的关系 `{key}` 不合法: {err}"))
         })?;
+        if relationship
+            .public_attitude
+            .is_some_and(|attitude| validate_attitude(&attitude).is_err())
+            || (relationship.public_attitude.is_some()
+                && relationship.public_updated_turn.is_none())
+            || (relationship.public_last_reason.is_some()
+                && relationship.public_updated_turn.is_none())
+            || relationship
+                .public_updated_turn
+                .is_some_and(|turn| turn == 0 || turn > snapshot.turn)
+            || relationship
+                .public_last_reason
+                .as_deref()
+                .is_some_and(|reason| reason.trim().is_empty())
+            || !relationship.private_explicit && relationship.public_attitude.is_none()
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的关系公开立场 `{key}` 不合法"
+            )));
+        }
         if *key != format!("{}\n{}", relationship.from, relationship.to)
             || relationship.from == relationship.to
             || !snapshot.actors.contains_key(&relationship.from)
@@ -3318,6 +3870,58 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
             )));
         }
     }
+    for (id, faction) in &snapshot.factions {
+        let unique: BTreeSet<&str> = faction.members.iter().map(String::as_str).collect();
+        if faction.faction_id != *id
+            || faction.name.trim().is_empty()
+            || unique.len() != faction.members.len()
+            || faction
+                .members
+                .iter()
+                .any(|member| !snapshot.actors.contains_key(member))
+            || faction.created_turn > snapshot.turn
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的阵营 `{id}` 不合法"
+            )));
+        }
+    }
+    for (key, reputation) in &snapshot.faction_reputations {
+        if *key != format!("{}\n{}", reputation.actor_id, reputation.faction_id)
+            || !snapshot.actors.contains_key(&reputation.actor_id)
+            || !snapshot.factions.contains_key(&reputation.faction_id)
+            || !reputation.value.is_finite()
+            || !(-1.0..=1.0).contains(&reputation.value)
+            || reputation.updated_turn > snapshot.turn
+            || reputation.updated_game_time > snapshot.game_time
+            || reputation
+                .reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的阵营声望 `{key}` 不合法"
+            )));
+        }
+    }
+    for (id, location) in &snapshot.locations {
+        if location.location_id != *id || location.name.trim().is_empty() {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的地点 `{id}` 不合法"
+            )));
+        }
+        for (other, distance) in &location.links {
+            if other == id
+                || *distance < 0
+                || !snapshot.locations.contains_key(other)
+                || snapshot.locations[other].links.get(id) != Some(distance)
+            {
+                return Err(MemoryError::Corrupt(format!(
+                    "game 状态中的地点 `{id}` 连接不合法或不对称"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3408,6 +4012,9 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
         projected
             .actor_suppressions
             .extend(pending.actor_suppressions.clone());
+        projected
+            .faction_reputations
+            .extend(pending.faction_reputation_upserts.clone());
         projected.turn = pending.turn_id;
         projected.game_time = pending.game_time;
         validate_snapshot(&projected)

@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.6.0 — 本地候选（未发布）
+
+- 新增关系公开 / 私下双态度、阵营与声望、地点图最短路、按角色阈值自动遗忘与预览；详见 [本地候选说明](docs/release-notes-v0.6.0.md)。**未推送、未打 tag、未发布**；公开最新版本仍是 0.5.0。
+
 ## 0.5.0 — 2026-12-21 · 角色认知与游戏后果层
 
 - **默认认知边界改变**：新增 `RecallMode::{Character, World}`，`RecallOptions::new / Default` 与 `trigger_recall` 默认 **Character**。Character 的知识只取 `holder=actor` 的信念，Episode 只取该角色 Active 观察（`observed_only` 自动成立），承诺按 owner / counterparty / `known_to`，摘要按 `visible_to`；不再把 `holder=None` 世界事实和 world scope Episode 自动算作 NPC 已知。v0.4 scope 视图用新构造 `RecallOptions::world(query)` 或 `.mode(RecallMode::World)`；现有 v0.4 调用若未调整，默认行为会收紧，见 release notes。

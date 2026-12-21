@@ -248,7 +248,7 @@ impl RecallOptions {
 }
 
 /// 召回来源。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecallSource {
     /// 知识 / 信念。
@@ -301,6 +301,10 @@ pub struct RecallBundle {
     pub summaries: Vec<StorySummary>,
     /// 已返回 Episode 对应的该角色 Active 观察，不包含其他角色的观察。
     pub observations: BTreeMap<String, Observation>,
+    /// 该角色所属阵营。
+    pub factions: Vec<Faction>,
+    /// 该角色自己持有的阵营声望评价。
+    pub faction_reputations: Vec<FactionReputation>,
     /// 每条选中记忆的来源与理由。
     pub explanations: Vec<RecallExplanation>,
 }
@@ -867,6 +871,18 @@ pub struct Relationship {
     /// 最近一次变化的原因（由宿主提供，不是模型推断）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reason: Option<String>,
+    /// 是否明确拥有私下态度；只设置公开立场的记录由系统创建中性私下占位时为 false。
+    #[serde(default = "default_true")]
+    pub private_explicit: bool,
+    /// 公开表现 / 立场的态度；与私下 `attitude` 分离。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_attitude: Option<Attitude>,
+    /// 最近更新公开态度的回合。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_updated_turn: Option<u64>,
+    /// 最近一次公开态度变化原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_last_reason: Option<String>,
 }
 
 /// 关系写入的因果上下文。
@@ -909,6 +925,17 @@ pub enum RelationshipEventKind {
     Removed,
 }
 
+/// 关系历史操作的是私下态度还是公开立场。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationshipChannel {
+    /// 私下态度（v0.4 默认）。
+    #[default]
+    Private,
+    /// 公开表现 / 立场。
+    Public,
+}
+
 /// 只追加的关系变化历史。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationshipEvent {
@@ -920,6 +947,9 @@ pub struct RelationshipEvent {
     pub to: String,
     /// 变化类别。
     pub kind: RelationshipEventKind,
+    /// 操作通道：私下态度或公开立场。
+    #[serde(default)]
+    pub channel: RelationshipChannel,
     /// 变化前态度；此前不存在时为 None。
     pub before: Option<Attitude>,
     /// 变化后态度；移除时为 None。
@@ -1050,6 +1080,9 @@ pub struct TurnCommitReport {
     /// 新增的角色级遗忘 / 屏蔽数。
     #[serde(default)]
     pub actor_suppressions_applied: usize,
+    /// 更新的阵营声望记录数。
+    #[serde(default)]
+    pub faction_reputations_applied: usize,
 }
 
 /// 由宿主显式触发的游戏时间整理策略。
@@ -1641,6 +1674,81 @@ pub struct ActorMemorySuppression {
     pub game_time: i64,
 }
 
+/// 自动角色遗忘策略：只对已有使用记录的低强度旧记忆生效。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActorForgettingPolicy {
+    /// 考虑的记忆来源。
+    pub sources: Vec<RecallSource>,
+    /// 距最近一次召回至少经过多少回合。
+    pub min_age_turns: u64,
+    /// 使用强度不高于此值才遗忘。
+    pub max_strength: f32,
+}
+
+impl ActorForgettingPolicy {
+    /// 创建覆盖五类记忆的策略。
+    pub fn new(max_strength: f32, min_age_turns: u64) -> Self {
+        Self {
+            sources: vec![
+                RecallSource::Knowledge,
+                RecallSource::Episode,
+                RecallSource::Commitment,
+                RecallSource::Relationship,
+                RecallSource::Summary,
+            ],
+            min_age_turns,
+            max_strength,
+        }
+    }
+
+    /// 只考虑指定来源。
+    pub fn sources(mut self, sources: impl IntoIterator<Item = RecallSource>) -> Self {
+        self.sources = sources.into_iter().collect();
+        self
+    }
+}
+
+/// 一个阵营及其成员。阵营本身在所有角色间可见，声望是角色持有的评价。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Faction {
+    /// 稳定阵营 ID。
+    pub faction_id: String,
+    /// 显示名称。
+    pub name: String,
+    /// 成员角色 ID。
+    pub members: Vec<String>,
+    /// 建立回合。
+    pub created_turn: u64,
+}
+
+/// 角色对某阵营的声望评价，`value ∈ [-1, 1]`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactionReputation {
+    /// 评价持有者。
+    pub actor_id: String,
+    /// 被评价阵营。
+    pub faction_id: String,
+    /// 声望值。
+    pub value: f32,
+    /// 最近变化原因。
+    pub reason: Option<String>,
+    /// 最近更新回合。
+    pub updated_turn: u64,
+    /// 最近更新游戏时间。
+    pub updated_game_time: i64,
+}
+
+/// 地点图节点；相邻距离是游戏时间单位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationNode {
+    /// 稳定地点 ID。
+    pub location_id: String,
+    /// 显示名称。
+    pub name: String,
+    /// 邻接地点 → 距离（非负整数）。
+    pub links: BTreeMap<String, i64>,
+}
+
 /// 游戏层一致性审计发现；审计只读，不自动修改记忆。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameAuditIssue {
@@ -1785,4 +1893,10 @@ pub(crate) struct GameSnapshot {
     /// 角色级明确遗忘 / 屏蔽。
     #[serde(default)]
     pub(crate) actor_suppressions: BTreeMap<String, ActorMemorySuppression>,
+    #[serde(default)]
+    pub(crate) factions: BTreeMap<String, Faction>,
+    #[serde(default)]
+    pub(crate) faction_reputations: BTreeMap<String, FactionReputation>,
+    #[serde(default)]
+    pub(crate) locations: BTreeMap<String, LocationNode>,
 }

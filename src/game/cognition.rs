@@ -1098,6 +1098,94 @@ impl GameMemory {
             .collect()
     }
 
+    /// 预览按角色遗忘策略会隐藏的使用记录；只读，不改状态。
+    /// 只考虑已有触发使用记录的记忆；从未召回过的内容不在自动策略范围。
+    pub fn preview_actor_forgetting(
+        &self,
+        actor_id: &str,
+        policy: &ActorForgettingPolicy,
+    ) -> Result<Vec<MemoryUsage>> {
+        let actor_id = actor_id.trim();
+        if !self.state.current.actors.contains_key(actor_id) {
+            return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
+        }
+        if !policy.max_strength.is_finite() || policy.max_strength < 0.0 {
+            return Err(MemoryError::InvalidInput(
+                "遗忘策略 max_strength 必须是非负有限数字".into(),
+            ));
+        }
+        let turn = self.effective_turn();
+        let suppressions = self.effective_actor_suppressions();
+        let mut candidates: Vec<MemoryUsage> = self
+            .effective_usage()
+            .values()
+            .filter(|usage| {
+                usage.actor_id == actor_id
+                    && policy.sources.contains(&usage.source)
+                    && turn.saturating_sub(usage.last_recalled_turn) >= policy.min_age_turns
+                    && usage.strength(turn) <= policy.max_strength
+                    && !suppressions.contains_key(&usage_key(
+                        actor_id,
+                        usage.source,
+                        &usage.memory_id,
+                    ))
+            })
+            .cloned()
+            .collect();
+        candidates.sort_by(|left, right| {
+            left.strength(turn)
+                .total_cmp(&right.strength(turn))
+                .then_with(|| left.source.cmp(&right.source))
+                .then_with(|| left.memory_id.cmp(&right.memory_id))
+        });
+        Ok(candidates)
+    }
+
+    /// 应用角色遗忘策略；在当前 pending 回合把这些低强度旧记忆标为遗忘，commit 后生效。
+    pub fn apply_actor_forgetting(
+        &mut self,
+        actor_id: &str,
+        policy: &ActorForgettingPolicy,
+    ) -> Result<Vec<ActorMemorySuppression>> {
+        let pending = self.pending_turn()?.clone();
+        let candidates = self.preview_actor_forgetting(actor_id, policy)?;
+        let mut suppressions = Vec::with_capacity(candidates.len());
+        for usage in candidates {
+            suppressions.push(ActorMemorySuppression {
+                actor_id: usage.actor_id.clone(),
+                source: usage.source,
+                memory_id: usage.memory_id.clone(),
+                reason: format!(
+                    "actor forgetting policy: strength {:.3} <= {:.3}, age >= {} turns",
+                    usage.strength(pending.turn_id),
+                    policy.max_strength,
+                    policy.min_age_turns
+                ),
+                turn: pending.turn_id,
+                game_time: pending.game_time,
+            });
+        }
+        if suppressions.is_empty() {
+            return Ok(suppressions);
+        }
+        let mut next = self.state.clone();
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        for suppression in &suppressions {
+            let key = usage_key(
+                &suppression.actor_id,
+                suppression.source,
+                &suppression.memory_id,
+            );
+            next_pending.actor_suppression_deletes.remove(&key);
+            next_pending
+                .actor_suppressions
+                .insert(key, suppression.clone());
+        }
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(suppressions)
+    }
+
     /// 只读审计：把游戏层常见“静默不一致”返回给作者 / 调试工具，不自动改数据。
     pub fn audit_game_memory(&self) -> GameAuditReport {
         let mut issues = Vec::new();

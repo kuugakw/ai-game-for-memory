@@ -21,7 +21,7 @@ cargo run --locked --example game_memory
 cargo package --locked
 ```
 
-测试共 **214** 项：45 个单元测试 + 168 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **218** 项（本地 v0.6.0 候选）：45 个单元测试 + 172 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -41,6 +41,7 @@ cargo package --locked
 - 0.4 游戏认知层（`tests/game_cognition.rs` 9 个公共 API 回归，旧 scope 世界视图显式用 `RecallOptions::world`）：观察的四种渠道 / 来源角色与备注 / 置信度 / 获知时间校验，同回合先 record_episode 再 observe，按角色 `observed_only`、World 的 scope OR 观察、撤回幂等与重启持久；触发召回的事件默认意图 / cue 必填、同一回合重复使用计入 pending、discard 回滚、commit / 无 pending 持久、按角色隔离与使用强度解释；章节摘要的证据必填 / 不重复、修订 revision、替代失效、失效后禁止同 ID 复活、有效时间窗未来才可见、缺 / 重复证据拒绝；关系 Set → Adjusted → Removed 的 before / after / reason / episode 历史，承诺 Created / StepChanged / StatusChanged 历史，步骤 Done 后不再提醒、承诺 / 步骤到期窗口边界与 `maintain` 自动过期历史；幂等事件 pending / committed 重放、同键异文拒绝、未知父 / 自身因果拒绝、回执字段、sequence 同分排序；全部认知字段随存档 / 读档恢复；相同输入自动 ID 可复现、新回合不复用；新字段损坏 reopen 报 `Corrupt`；v1 游戏状态缺字段默认加载并写回 v3；另由 `examples/game_cognition.rs` 跑完整纵向切片。
 - 0.4.1 认知语义审计（`tests/game_cognition_audit.rs` 5 个公共 API 回归）：同幂等键改 source / parent / sequence（pending 或已提交）全部拒绝、仅空白规范化可重放；`observed_only` 查询仅命中 participants 也能找到，同 actor+episode 拒绝第二条 Active 观察、撤回后可新建且旧记录仍可审计；pending 回合的 recall / trigger / due 使用有效回合时间，看到 pending 新承诺 / 新关系 / 新摘要与未来时间窗，使用强度年龄不在 commit 前多算一回合且提交前后解释一致；损坏 pending 观察置信度在 open 就返回 `Corrupt` 而不是提交后才发现；Active 摘要幽灵 `superseded_by` 被拒绝、revision=u32::MAX 的再次修订返回错误不溢出。
 - 0.5 游戏认知与后果层（`tests/game_cognition_v05.rs` 9 个公共 API 回归）：默认 Character 只取角色信念 / 观察 / 知情人承诺 / visible_to 摘要且 World 显式兼容；私有证据不能进入 world 摘要，修订历史保存旧正文且读者隔离；Episode 更正隐藏旧事件、撤回旧观察、失效引用摘要并可给替代事件重新观察；触发同键重放不加使用次数 / 异请求拒绝，Used / Ignored 反馈进入强度和 pending 回滚；Fulfilled / Broken 强制证据与 known_to 知情圈；按角色遗忘 / 恢复；摘要历史、更正、触发回执、反馈、遗忘随 reopen 与 save/load 一起恢复；revoke_scope / 撤回观察后摘要访问重验且状态仍可重开；切换场景后同 trigger_id 重放、pending 审计不误报；结算证据之后被更正会由审计发现。旧 0.4 世界视图测试改为显式 `RecallOptions::world`。
+- 0.6 本地生活层（`tests/game_life_v06.rs` 4 个公共 API 回归）：私自态度与公开立场分离、公开 / 私下历史通道与提示；阵营成员 / 声望缓冲、按角色召回与持久化；地点图最短路 / 可达范围 / 链接校验；自动遗忘策略只选低强度旧使用记录、保留高使用反馈记忆、pending 生效并可 discard 回滚。
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
