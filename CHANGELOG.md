@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.5.0 — 2026-12-21 · 角色认知与游戏后果层
+
+- **默认认知边界改变**：新增 `RecallMode::{Character, World}`，`RecallOptions::new / Default` 与 `trigger_recall` 默认 **Character**。Character 的知识只取 `holder=actor` 的信念，Episode 只取该角色 Active 观察（`observed_only` 自动成立），承诺按 owner / counterparty / `known_to`，摘要按 `visible_to`；不再把 `holder=None` 世界事实和 world scope Episode 自动算作 NPC 已知。v0.4 scope 视图用新构造 `RecallOptions::world(query)` 或 `.mode(RecallMode::World)`；现有 v0.4 调用若未调整，默认行为会收紧，见 release notes。
+- **事实级信念入口**：新增 `remember_belief(actor, RememberRequest)`，强制 `holder=actor`、`scope=actor:<actor>`、`verified=false`；一个知识卡就是一条可独立真假的命题，不再必须整段 Episode 共享同一来源 / 置信度。`remember_private` 保持旧 scope 行为，但 Character 不把 holder=None 的私有事实当作信念。
+- **Episode 撤回 / 更正 + 级联**：新增 `retract_episode / correct_episode / episode_corrections / get_episode_correction`。更正可写入替代 Episode；旧事件永久从召回隐藏（审计保留），其 Active 观察自动撤回，引用它的 Active 摘要自动失效。宿主需给替代事件重新 observe；审计报告旧观察 / 幽灵替代。
+- **摘要读者与历史**：`StorySummaryRequest / StorySummary` 新增 `visible_to`（留空按 scope 角色集合推导并固化）；读者必须能经 scope 或 Active 观察看到每条证据，否则拒绝，防止 world 摘要泄漏私有事件。新增 `StorySummaryRevision / story_summary_history`，每次新建 / 修订保存不可变快照；旧 v0.4 摘要在首次再修订时先补录旧版。Character 只召回明确读者包含自己的摘要；v0.4 `visible_to=[]` 旧摘要由审计提示。
+- **触发幂等 / 实际使用反馈**：`TriggerRecallRequest` 新增 `trigger_id`（`.id(...)`）与 `TriggerReceipt`。同键同规范化请求重放不增加使用强度、不重复回执（即使 pending / committed），同键异请求或角色返回 `InvalidInput`；结果新增 `trigger_id / replayed`。新增 `MemoryFeedback::{Used, Ignored}`、`record_memory_feedback`，`MemoryUsage` 增加 `used_count / ignored_count`；强度改为 `ln(1+recall_count+2*used_count) × 年龄衰减 × clamp(1+0.15*used-0.10*ignored,0.25,4)`，实际使用比仅被返回权重更高，明确忽略会降权。
+- **证据化承诺结算 / 知情人**：新增 `settle_commitment(id, status, reason, evidence_episode_ids)`；Fulfilled / Broken 必须有非空有效 Episode 证据，原因与证据进入 `CommitmentEvent.evidence_episode_ids`，合约新增 `known_to / last_resolution_reason`。`CommitmentRequest::known_to` 让 Character 模式只给 owner / counterparty / 明确知情人召回；世界模式仍按 scope。旧 `set_commitment_status_with_reason` 保留供迁移，但无证据的 Fulfilled / Broken 会被审计提示。
+- **角色级遗忘**：新增 `forget_memory_for_actor / restore_memory_for_actor / actor_suppressions`，按 `(actor, source, memory_id)` 隐藏并停止加权，不删共享存储；在 pending 缓冲，commit 持久，discard 回滚。v0.5 是显式遗忘 + 使用强度反馈，尚未自动按强度批量遗忘。
+- **只读审计**：新增 `audit_game_memory() -> GameAuditReport` / `GameAuditIssue`，提示 world 事实未转角色信念、孤立观察、过期 Open 承诺、旧摘要 / 缺证据结算、幽灵替代事件等；不自动修改数据。
+- **存储 / 迁移**：`GAME_VERSION` 升到 **3**，`GameSnapshot / PendingTurn` 新增 `summary_revisions`、`episode_corrections`、`trigger_receipts`、`actor_suppressions` 等集合；v1 / v2 状态缺字段默认加载并写回 v3，Hub `SCHEMA_VERSION` 仍为 2。校验覆盖摘要读者与替代、历史版本、更正记录、触发回执、遗忘记录、承诺知情人 / 证据；pending 仍投影成提交后快照校验。
+- **回归 / 验证**：新增 `tests/game_cognition_v05.rs` 9 个公共 API 回归（Character 默认边界、私有摘要证据与历史、Episode 更正级联、触发幂等 / 反馈、承诺证据结算、角色遗忘、新集合 reopen / save-load）；旧 v0.4 视图测试显式改 `RecallOptions::world`。双平台 fmt / clippy / **214 项测试**、10 示例、rustdoc、package / publish dry-run 与 CI 通过。
+- **发布前语义审计修复**：角色 `revoke_scope` 后即使仍在摘要 `visible_to` 也不再召回（状态不判 Corrupt，重新授权可恢复）；Character 每次召回重验摘要证据的 scope / Active 观察访问，单独撤回观察后摘要不再泄漏；承诺结算证据之后被撤回 / 更正会由 `audit_game_memory` 标 `settlement_evidence_corrected`，不静默当作有效；显式 `scene_id` 切换场景后按 trigger_id 重放不再 NotFound；审计不再误报本回合合法 pending 观察。
+
 ## 0.4.1 — 2026-12-21 · 游戏认知层语义审计修复
 
 - **幂等事件元数据绑定**：`ingest_event` 的重放检查原先只比 Episode 正文哈希，同键改 `source_event_id / parent_event_ids / sequence` 会被静默当成旧请求。现在同时比较规范化后的全部元数据，任一变化返回 `InvalidInput`；仅首尾空白规范化相等仍幂等。pending / committed 行为一致。

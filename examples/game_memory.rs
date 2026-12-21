@@ -2,7 +2,8 @@
 
 use ai_game_for_memory::{
     AttitudeDelta, CommitmentKind, CommitmentRequest, EpisodeRequest, GameMemory, MemoryError,
-    RecallIntent, RecallOptions, RememberRequest, SceneRequest,
+    ObservationChannel, ObservationRequest, RecallIntent, RecallOptions, RememberRequest,
+    SceneRequest,
 };
 
 fn main() -> Result<(), MemoryError> {
@@ -21,9 +22,15 @@ fn main() -> Result<(), MemoryError> {
     game.remember(
         RememberRequest::new("冰霜护盾只能被火焰破除", "world_lore").doc_id("frost_truth"),
     )?;
-    game.remember_private(
+    // v0.5 默认是角色认知：Alice 对世界事实的看法是一条 holder=Alice 的信念卡。
+    game.remember_belief(
         "alice",
-        RememberRequest::new("Alice 把银色地窖钥匙藏在东塔的钟后", "private_lore"),
+        RememberRequest::new("冰霜护盾只能被火焰破除", "belief").doc_id("alice_frost"),
+    )?;
+    game.remember_belief(
+        "alice",
+        RememberRequest::new("Alice 把银色地窖钥匙藏在东塔的钟后", "belief")
+            .doc_id("alice_key_hiding"),
     )?;
     game.record_episode(
         EpisodeRequest::new(10, "Bob 委托 Alice 在天亮前找回银色地窖钥匙")
@@ -32,6 +39,10 @@ fn main() -> Result<(), MemoryError> {
             .participants(["alice", "bob"])
             .location("码头区")
             .importance(5),
+    )?;
+    game.observe(
+        ObservationRequest::new("alice", "ep_key_offer", ObservationChannel::Witnessed)
+            .id("obs_key_offer"),
     )?;
     game.add_commitment(
         CommitmentRequest::new(
@@ -77,7 +88,7 @@ fn main() -> Result<(), MemoryError> {
     )?;
     game.commit_turn()?;
     assert_eq!(
-        game.recall_for("alice", &RecallOptions::new("钥匙"))?
+        game.recall_for("alice", &RecallOptions::world("钥匙"))?
             .episodes
             .iter()
             .filter(|hit| hit.episode.episode_id == "ep_dark_end")

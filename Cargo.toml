@@ -1,6 +1,6 @@
 [package]
 name = "ai-game-for-memory"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.85.1"
 description = "Local-first, layered memory engine for offline AI applications and games. Pure Rust, plain JSON/JSONL on disk."

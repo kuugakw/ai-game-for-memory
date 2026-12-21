@@ -1,6 +1,6 @@
 # 游戏接入层 GameMemory
 
-> [主页](../README.md) · [文档索引](README.md) · [使用指南](USAGE.md) · [v0.4.0 发布说明](release-notes-v0.4.0.md)
+> [主页](../README.md) · [文档索引](README.md) · [使用指南](USAGE.md) · [v0.5.0 发布说明](release-notes-v0.5.0.md)
 
 `GameMemory` 是面向游戏循环的高层入口：在底层 `MemoryHub` 之上管理角色可见性、角色获知、触发式召回、上下文、回合、承诺 / 计划、关系、叙事摘要和游戏存档。`MemoryHub` 仍是存储 / 检索内核；`GameMemory` 私有持有它，不暴露可变 Hub。
 
@@ -11,21 +11,25 @@
 
 ## 1. 角色、scope 与观察 / 认知
 
-- 注册角色 ID 必须规范唯一（小写 / NFKC / 单空格），默认有公共 `world` 与私有 `actor:<id>` scope；`grant_scope / revoke_scope` 可共享 `group:party` 等，但私有 scope 不能授予。`remember_private` 写私有知识。角色信念用 `holder` 区分，`host_confirm_knowledge` 是独立可信宿主 / GM 入口，绝不能暴露给 NPC 或模型工具。
-- `recall_for(actor, …)` 的知识只取角色可访问 scope 中 `holder=None` 的已确认 / 未确认陈述 + 该角色自己的信念；不混入其他角色的 holder 信念。`actor_id` 由调用方传入，库不做身份认证。
+- 注册角色 ID 必须规范唯一（小写 / NFKC / 单空格），默认有公共 `world` 与私有 `actor:<id>` scope；`grant_scope / revoke_scope` 可共享 `group:party` 等，但私有 scope 不能授予。`remember_private` 写 scope 私有知识；`host_confirm_knowledge` 是独立可信宿主 / GM 入口，绝不能暴露给 NPC 或模型工具。
+- **v0.5 默认认知模式为 Character**：`RecallOptions::new` / `Default` 的知识只取 `holder=actor` 且 scope 可访问的角色信念，**不取 holder=None 世界事实**；Episode 只取该角色 Active 观察。`RecallOptions::world(query)` / `.mode(RecallMode::World)` 保留 v0.4 的客观事实 + scope Episode 视图。`actor_id` 仍由调用方传入，库不做身份认证。
+- 事实级角色信念用 `remember_belief(actor, RememberRequest)`：强制 holder=该角色、scope=`actor:<id>`、verified=false；一张知识卡为一个可独立真假的命题，confidence 可不同。`remember_private` 不会把 holder=None 事实自动变成 Character 信念。
 - **观察**是一条轻量认知记录，不复制 Episode：`observe(ObservationRequest::new(actor, episode, channel))`。渠道为 `Witnessed / Heard / Read / Inferred`；可记录 `source_actor`、`source_note`、`confidence ∈ [0,1]`、`learned_at`。获知时间不能早于事件，也不能晚于当前回合；来源角色必须已注册且不能是观察者自己。
-- 一条事件只存一次，可有多个角色观察：Alice 亲历、Bob 听 Alice 说、Carol 读到失真记录。`recall_for` 默认返回 `observations: { episode_id → Observation }` 与逐条解释；提示会标“听说（来自 Alice，置信度 0.65）”。`observed_only(true)` 只保留该角色有 Active 观察的 Episode；`include_observations(false)` 可恢复纯 scope 行为（不能与 observed_only 同用）。
+- 一条事件只存一次，可有多个角色观察：Alice 亲历、Bob 听 Alice 说、Carol 读到失真记录。`recall_for` 默认返回 `observations: { episode_id → Observation }` 与逐条解释；提示会标“听说（来自 Alice，置信度 0.65）”。Character 默认只看 Active 观察；`include_observations(false)` 会关闭观察 Episode。`observed_only(true)` 在 World 模式仍可显式只用观察（不能与 include_observations=false 同用）。
 - 同一 `(actor, episode)` 只允许一条 Active 观察：多个消息来源请合并进 `source_note`，或先撤回旧观察再新建。v0.4.0 留下的历史重复 Active 记录按固定优先级选一条（亲历 > 读到 > 听说 > 推断，再置信度、获知时间、ID），排序不再依赖 map 的偶然顺序。
-- 默认 Episode 可见性是 **scope 可访问 OR 有 Active 观察**，因此观察可以分享一个 scope 外的具体事件，但不会自动撤销 scope 授权。要让 NPC 严格按认知隔离，使用 `observed_only(true)` 并收紧 scope。`retract_observation(id, reason)` 将该观察标 Retracted、默认不再召回，仍保留审计记录；重复撤回幂等，同 ID 不能复用，纠正请撤回后新建。
+- **Character 默认 Episode 只按 Active 观察可见**；World 模式才是 scope 可访问 OR 有观察。`retract_observation(id, reason)` 将该观察标 Retracted、默认不再召回，仍保留审计记录；重复撤回幂等，同 ID 不能复用，纠正请撤回后新建。
+- `retract_episode(id, reason)` 做事实性撤回：Episode 保留审计但从所有召回隐藏，其 Active 观察自动撤回，引用它的 Active 摘要自动失效；`correct_episode(id, replacement_request, reason)` 可同时写替代 Episode，替代事件需宿主重新 observe。`episode_corrections()` / `get_episode_correction(id)` 可查。
 - 观察只表达“谁通过什么渠道知道”，不自动判断真假、意图或嵌套信念；谎言的撤回 / 覆盖和人物是否在场仍由宿主决定。
 
 ## 2. 触发式召回、使用强度与上下文
 
-- `recall_for` 是只读召回：存在 pending 回合时以该回合的 `game_time` / `turn_id` 作为有效时间，否则用已提交值；知识按有效时间校验有效期，Episode 排除未来 / 默认排除归档，按 scope 检索后再合并 Active 观察独有的 Episode（匹配字段包含 participants），然后按同地点 +15%、参与者亲历 +10%、在场者相关 +5%、观察渠道 / 置信度、角色使用强度加权。查询非空乘 BM25；空查询按游戏时间 / 重要度 / 强度 / 因果序号浏览。pending 中尚未写 Hub 的知识 / Episode 仍不可见；pending 的承诺、关系、观察、摘要、使用记录和回执叠加到有效视图，discard 后一并回滚。
+- `recall_for` 是只读召回：存在 pending 回合时以该回合的 `game_time` / `turn_id` 作为有效时间，否则用已提交值；知识按有效时间校验有效期，Episode 排除未来 / 默认排除归档。Character 模式只取 holder=actor 的信念和 Active 观察 Episode；World 模式才按 scope 检索再合并观察（匹配字段包含 participants）。随后按同地点 +15%、参与者亲历 +10%、在场者相关 +5%、观察渠道 / 置信度、角色使用强度加权。查询非空乘 BM25；空查询按游戏时间 / 重要度 / 强度 / 因果序号浏览。pending 中尚未写 Hub 的知识 / Episode 仍不可见；pending 的承诺、关系、观察、摘要、更正、使用记录、反馈、触发回执和遗忘叠加到有效视图，discard 后一并回滚。
 - `trigger_recall(TriggerRecallRequest::new(actor, trigger).cue(…).due_window(…))` 是写使用记录的游戏事件入口。`RecallTriggerKind`：`SceneEnter`、`MeetActor`、`DialogueCue`、`ActionFailure`、`CommitmentDue`、`Manual`。`SceneEnter` 无 cue 时用当前场景地点 / 名称；`MeetActor / DialogueCue / ActionFailure` 需要非空 cue。`Auto` 意图按触发映射为 Dialogue，`ActionFailure → Reflection`，`CommitmentDue → Planning`。
 - 触发返回 `TriggeredRecall { trigger, bundle, reminders, step_reminders, usage_recorded }`：`reminders` 是窗口内到期的 Open 承诺，`step_reminders` 是窗口内到期的未完成 / 受阻步骤（已完成 / 已跳过不提醒）。窗口向前看 `due_window` 个有效游戏时间，0 表示只含已到期 / 此刻到期；`due_commitments / due_commitment_steps / trigger_recall` 都使用 pending 回合时间（若有）及其承诺叠加，否则用最后已提交状态，不后台调度。
-- **使用强度**按 `(actor, source, memory_id)` 独立累计，来源覆盖知识 / Episode / 承诺 / 关系 / 摘要。每次触发为最终 bundle 中每条记忆加一；`MemoryUsage.strength(current_turn) = ln(1 + recall_count) × 0.5^(回合年龄 / 8)`，召回排序乘 `1 + 0.08 × strength`。它只改排序，不直接改生命周期重要度。`memory_usage(actor)` 可检查累计；没有角色间共享计数。
+- **触发幂等**：`TriggerRecallRequest::id("caller-id")` 同 id + 同规范化请求重放返回 `replayed=true / usage_recorded=0`，不增加计数；同 id 改 actor / trigger / cue / due_window / options 返回 `InvalidInput`，场景解析前的签名绑定 SceneEnter。`trigger_receipts()` 可查；未指定 id 保持每次触发计数。
+- **实际使用反馈**：`record_memory_feedback(actor, source, memory_id, MemoryFeedback::Used/Ignored)` 必须先有触发使用记录；`MemoryUsage` 有 `recall_count / used_count / ignored_count`。`strength = ln(1 + recall_count + 2*used_count) × 0.5^(回合年龄/8) × clamp(1 + 0.15*used_count - 0.10*ignored_count, 0.25, 4)`，召回排序乘 `1 + 0.08 × strength`；仅被返回、实际使用、明确忽略不再等价。它只改排序，不直接改生命周期重要度。`memory_usage(actor)` 可检查累计；没有角色间共享计数。
 - 使用记录跟着回合：`trigger_recall` 在 pending 中先写 `usage_upserts`，`commit_turn` 才成为已提交记忆，`discard_turn` 一并丢弃；没有未提交回合时立即原子写入已提交状态。`recall_for` 不写任何东西，避免查询调试产生副作用。知识候选先多取 4× 再做角色强度重排，强度高的旧条目才有机会进入 top-k。
+- **角色级遗忘**：`forget_memory_for_actor(actor, source, memory_id, reason)` 只对该角色隐藏 / 停止加权，不删共享存储；`restore_memory_for_actor` 可恢复；`actor_suppressions(actor)` 可查。v0.5 为显式遗忘 + 使用强度反馈，不做自动后台批量遗忘。
 - `RecallBundle` 带知识、Episode、承诺、关系、摘要、观察和逐条 `RecallExplanation`（scope / holder / 渠道 / 来源 / 置信度 / 强度 / 到期 / 步骤进度等）。`render_prompt(max_estimated_tokens)` 按意图排序五类资料（Planning 先承诺，Reflection 先摘要 / 经历），用 `estimate_tokens` 启发式预算整条纳入或省略，不截断正文；`verified=false` 的 holder=None 内容标未确认陈述，角色信念始终标可能不可靠。它不是实际 tokenizer，也不防提示注入。
 
 ## 3. 可追溯、可修订、可失效的章节 / 任务摘要
@@ -34,7 +38,8 @@
 - **证据必填**：至少一条 Episode ID，必须已提交或本回合更早缓冲；重复 / 空 / 不存在直接拒绝。摘要记录 `episode_ids` 与修订号 `revision`，召回 / 提示会显示“依据事件：…”。摘要文本是宿主 / GM / 可选 LLM 给的，库不验证文本是否由证据逻辑推出。
 - 指定已经存在且 Active 的 `summary_id` 是修订：替换字段并 `revision + 1`，保留 created 时间；其他 Active 摘要用新 ID。`invalidate_story_summary(id, reason, superseded_by)` 显式失效，原因必填；替代必须指向仍 Active 的摘要且不能是自己。已失效的 ID 不能复活，请新建摘要。重复失效幂等。
 - 失效是保留记录的审计状态；默认 `story_summaries(None, false)` 与召回跳过 Invalidated。`valid_from / valid_until` 只影响当前时刻是否 `is_effective(now)` 并进入召回，不自动改状态；到未来时间窗后恢复可见。撤回观察不会自动让摘要失效；若摘要依据了错误信息，需要宿主显式修订 / 失效。
-- 摘要按 scope 可见，不按观察过滤：`observed_only` 只筛 Episode。若摘要是秘密 / 角色专属，写私有 scope 或专用共享 scope。
+- **v0.5 读者**：`StorySummaryRequest.visible_to(actors)` 明确读者；留空按 scope 当前可访问角色推导并固化进摘要。每个读者都必须经 scope 或 Active 观察看到每条证据，否则拒绝（防止 world 摘要泄漏私有 Episode）。Character 只召回包含该角色的 visible_to 摘要；v0.4 `visible_to=[]` 旧摘要默认不召回、审计提示。`story_summary_history(id)` 返回每次修订的不可变快照；v0.4 旧摘要首次再修订先补录旧版。
+- World 模式仍按 scope 可见；`observed_only` 只筛 Episode。
 
 ## 4. 承诺 / 计划、步骤与历史
 
@@ -42,7 +47,9 @@
 - `CommitmentRequest.step(CommitmentStepRequest::new(desc))` 带有序计划步骤：可设显式 `step_id`（同一承诺内唯一）、`condition`、`optional`、步骤 `due_at`（不得早于承诺 made）。`Commitment.steps` 初始 Pending；`update_commitment_step(commitment_id, step_id, status, note)` 改 Done / Skipped / Blocked / Pending，`add_commitment_step` 只允许给 Open 承诺追加。库不自动将“全部步骤 Done”提升为承诺 Fulfilled，也不自动判违约，由宿主显式定。
 - `update_commitment` 可改摘要 / 对方 / due 并保留 ID，新增 `CommitmentUpdate::reason(…)`；`set_commitment_status_with_reason` 改状态并记录原因（原 `set_commitment_status` 等价于无原因包装）。`maintain` 仍显式运行生命周期 / 可选 Episode 巩固，并把 due 早于当前时间的 Open 承诺标 Expired，同时追加一条历史。
 - **只追加历史**：`commitment_history(commitment_filter)` 返回 Created / Updated / StatusChanged / StepChanged 事件，含前后状态、原因 / 说明、回合与游戏时间；`relationship_history` 同理。历史随游戏存档快照回滚；修改旧状态不会改写历史。没有后台线程或自动循环承诺生成器。
-- `due_commitments(actor, window)` 返回该角色 scope 可见且 Open、`due_at <= 当前时间 + window` 的承诺；`due_commitment_steps` 返回可见 Open 承诺中 Pending / Blocked 且到期在窗口内的步骤（`CommitmentStepReminder` 含 optional / overdue）。这两个查询与 `trigger_recall(...CommitmentDue...)` 都是显式调用。
+- `settle_commitment(id, status, reason, evidence_episode_ids)` 做证据化结算：Fulfilled / Broken 至少一条有效 Episode 证据，原因 / 证据进入历史与 `Commitment.last_resolution_reason`；Cancelled / Expired 可无证据。已关闭承诺不能改写成另一结果；旧 `set_commitment_status_with_reason` 仍可用但无证据会被审计提示。
+- `CommitmentRequest.known_to(actors)` 指定额外知情人；Character 模式只召回 owner / counterparty / known_to，World 模式按 scope。
+- `due_commitments(actor, window)` 与 `due_commitment_steps` 默认 Character 受众（owner / counterparty / known_to），`trigger_recall` 按请求的 mode 使用；均用有效时间与 pending 叠加，是显式调用。
 
 ## 5. 关系历史
 
@@ -58,10 +65,11 @@
 
 ## 7. 显式回合、存档与版本
 
-- `begin_turn(game_time)` 要求时间不回退且没有另一 pending；`remember / record_episode / observe / retract_observation / set_story_summary / invalidate_story_summary / add_commitment / add_commitment_step / update_commitment_step / update_commitment / set_commitment_status(_with_reason) / set_relationship_with_context / adjust_relationship_with_context / remove_relationship_with_context / ingest_event` 都进入 pending；`trigger_recall` 的使用记录也缓冲。`commit_turn` 先幂等应用 Hub 写入，再把观察、摘要、关系 / 承诺历史、使用记录、事件回执、当前关系 / 承诺和时间一并写回 `game/state.json`；任意一步失败保留 pending，可重试至收敛。`discard_turn` 仅允许在 `commit_started=false` 时，一次性丢弃所有缓冲。
+- `begin_turn(game_time)` 要求时间不回退且没有另一 pending；`remember / remember_belief / record_episode / observe / retract_observation / retract_episode / correct_episode / set_story_summary / invalidate_story_summary / add_commitment / add_commitment_step / update_commitment_step / update_commitment / set_commitment_status(_with_reason) / settle_commitment / set_relationship_with_context / adjust_relationship_with_context / remove_relationship_with_context / ingest_event / forget_memory_for_actor / restore_memory_for_actor` 都进入 pending；`trigger_recall` 的使用记录 / 触发回执与反馈也缓冲。`commit_turn` 先幂等应用 Hub 写入，再把观察、摘要历史、关系 / 承诺历史、更正、使用、触发回执、遗忘、当前关系 / 承诺和时间一并写回 `game/state.json`；任意一步失败保留 pending，可重试至收敛。`discard_turn` 仅允许在 `commit_started=false` 时，一次性丢弃所有缓冲。
 - 同一回合观察 / 摘要 / 关系证据可引用本回合更早缓冲的 Episode；引用未提交未来项、未知来源、非法步骤、非法摘要等都在写 pending 前拒绝。`observations()` / `story_summaries()` / `commitments()` / `relationships()` 等已提交读接口只返回 current；`recall_for / due_* / trigger_recall` 叠加上文所述的有效 pending 视图。`pending_turn_info()` 给出各类待提交变化数。
-- `game/state.json` 的 `GAME_VERSION` 为 **2**：新增 observations、summaries、relationship_events、commitment_events、memory_usage、event_receipts、steps、last_reason。旧 v1 游戏状态可直接打开：缺失字段按空集合 / 空步骤默认加载并自动写回 v2，不需要迁移脚本；底层 `MemoryHub::SCHEMA_VERSION` 仍为 2。重开时既校验 current / 每个保存槽，也把 pending 投影成“提交后快照”校验；损坏的观察置信度、摘要证据 / 状态 / 替代引用 / revision、历史引用、使用键与时间、回执哈希 / 重复等返回 `Corrupt`，不会让损坏 pending 提交成功后才在下一次打开报错。
-- `save_game` / `load_game` 将 MemoryHub checkpoint 与完整 `GameSnapshot`（角色、scope、场景、承诺 / 步骤、关系、观察、摘要、两类历史、使用记录、事件回执、回合 / 时间）绑定；读档前 `__safety_*` 仍可整体回滚。存档 / 恢复中断语义不变。`game/` 仍不参与底层 Hub 的 `clear_all` / doctor，不要一边用 GameMemory、一边直接拿 MemoryHub 修改同一工作区。
+- `game/state.json` 的 `GAME_VERSION` 为 **3**：除 v2 的观察 / 摘要 / 历史 / 使用 / 事件回执外，新增 summary_revisions、episode_corrections、trigger_receipts、actor_suppressions 及承诺 known_to / 结算原因 / 证据。v1 / v2 旧状态缺失字段默认加载并自动写回 v3，不需要迁移脚本；底层 `MemoryHub::SCHEMA_VERSION` 仍为 2。重开既校验 current / 每个保存槽，也把 pending 投影成“提交后快照”校验；摘要读者必须能访问 scope，历史修订单调不超当前，更正 / 遗忘 / 触发回执时间与 key 合法。损坏状态返回 `Corrupt`。
+- `save_game` / `load_game` 将 MemoryHub checkpoint 与完整 `GameSnapshot`（角色、scope、场景、承诺 / 步骤 / 知情人 / 结算、关系、观察、摘要 / 历史、更正、两类历史、使用 / 反馈、事件 / 触发回执、遗忘、回合 / 时间）绑定；读档前 `__safety_*` 仍可整体回滚。**它仍不包含宿主真实游戏状态**。`game/` 不参与底层 Hub 的 `clear_all` / doctor，不要一边用 GameMemory、一边直接拿 MemoryHub 修改同一工作区。
+- `audit_game_memory()` 是只读审计：world 事实未转角色信念、孤立 Active 观察、旧不可见摘要、过期 Open 承诺、无证据 Fulfilled / Broken、幽灵更正替代；不自动更改数据，也不证明内容为真。
 
 ## 8. 推荐游戏循环
 

@@ -380,7 +380,16 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **CLI 与示例**：`agfm consolidate <category> [--min-importance N] [--episode-kind KIND]... [--scope S] [--from-game-time T] [--to-game-time T] [--max-items N] [--include-archived]`；`--json` 输出报告，若 `needs_confirmation > 0` 返回退出码 `3`（与 remember 的待确认一致），否则 0。新增 `examples/game_consolidate.rs`。
 - **边界**：显式调用批量巩固，不跑后台线程 / 自动定时；不生成摘要、不自动抽概念或图边、不自动确认冲突、不删除 Episode，也不是跨多条 knowledge 的单一事务。成功关联只以已有证据为准；修改策略 classification / scope 不会让已经关联的 Episode 重新生成第二条知识。
 
-### 14. `GameMemory` 游戏认知层（v0.4.0）
+### 14a. `GameMemory` 角色认知与游戏后果层（v0.5.0，优先于下面的 v0.4 说明）
+
+- **默认 Character**：`RecallOptions::new / Default` 与 `trigger_recall` 只按角色信念（`holder=actor`）、该角色 Active 观察 Episode、owner / counterparty / `known_to` 承诺、`visible_to` 内容摘要召回；不把 `holder=None` 世界事实或 world scope Episode 自动视作角色已知。`RecallOptions::world(query)` / `.mode(RecallMode::World)` 显式恢复 v0.4 scope 世界视图，`observed_only` 只在该模式里再筛 Episode。`remember_belief(actor, RememberRequest)` 写一条事实级角色信念（强制 holder / 私有 scope / verified=false）。事实可以沿用 Episode 观察作来源，也可以是角色自己相信的错误命题。
+- **事件更正 / 摘要证据闭环**：`retract_episode` / `correct_episode` 让旧 Episode 保留审计但从所有召回隐藏，其 Active 观察自动撤回，引用旧事件的 Active 摘要自动失效；`correct_episode` 可写替代事件，替代事件需要重新 observe。摘要新增 `visible_to`，每个读者必须能通过 scope 或 Active 观察看到每条证据，否则拒绝；Character 只召回归属于该角色的摘要。`story_summary_history` 保存每次修订的不可变快照，v0.4 旧摘要首次再修订先补录旧版。
+- **触发幂等 / 使用反馈**：`TriggerRecallRequest::id` 对 actor + trigger + cue + due_window + options 幂等，同键重放不增加使用计数、异请求拒绝；`TriggeredRecall` 有 `trigger_id / replayed`。`record_memory_feedback(Used/Ignored)` 与 `MemoryUsage.{used_count,ignored_count}` 区分“被返回”和“实际用到”；强度含反馈权重，不再只是 ln(召回次数) × 时间衰减。
+- **证据化承诺 / 知情人**：`settle_commitment` 对 Fulfilled / Broken 强制 Episode 证据、原因与历史证据字段；`CommitmentRequest.known_to` 控制 Character 下的读者。`audit_game_memory` 只读提示 world 事实未转信念、孤立观察、过期 Open 承诺、无证据结算、幽灵替代事件等。
+- **角色级遗忘**：`forget_memory_for_actor / restore_memory_for_actor / actor_suppressions` 按角色隐藏 / 恢复记忆，不删共享存储；v0.5 是显式遗忘，仍不自动按阈值后台归档。
+- **GAME_VERSION=3**：v1 / v2 旧状态自动加载缺省字段并写回；摘要历史、更正、触发回执、遗忘、反馈都随 commit / discard / save / load。仍不包含宿主真实游戏状态；关系只有私有数值态度，没有公开 / 私下双态度或阵营 / 声望图。
+
+### 14b. `GameMemory` 游戏认知层（v0.4.0 兼容说明）
 
 - **观察 / 认知**：`observe(ObservationRequest)` 把角色与 Episode 关联为 `Witnessed / Heard / Read / Inferred`，记录 source actor / note、confidence、learned_at、回合；来源须已注册、不能是本人，获知时间在事件与当前回合之间，Episode 可已提交或本回合更早缓冲。同一事件只存一份，角色观察可分别不同；同一 `(actor, episode)` 只允许一条 Active 观察（多来源合并 note，先撤回再新建；旧重复项按渠道 / 置信度 / 时间 / ID 固定选优）。`retract_observation` 保留审计记录并默认不再召回；重复幂等、同 ID 不复用。默认 Episode 可见性为 scope OR Active 观察，`RecallOptions::observed_only(true)` 只取有观察的 Episode（词面匹配包含 participants）；观察可让角色知道 scope 外的一个事件，不撤销 scope 本身的授权。
 - **触发召回 / 使用强度**：`trigger_recall` 接受 `SceneEnter / MeetActor / DialogueCue / ActionFailure / CommitmentDue / Manual`，按事件给默认线索 / 意图（ActionFailure→Reflection，CommitmentDue→Planning），写按角色 × 来源 × ID 的使用记录；`strength = ln(1+次数) × 0.5^(回合年龄/8)`，排序乘 1+0.08×strength，不改生命周期重要度。使用记录在回合内缓冲，commit 应用 / discard 回滚；无 pending 时立即写。`recall_for / due_* / trigger_recall` 在 pending 时以 pending 回合 / 游戏时间及承诺 / 关系 / 观察 / 摘要 / 使用 / 回执叠加作为有效视图，age 不会在提交前多算一回合、到期与时间窗不会落后；未写 Hub 的知识 / Episode 仍只在 commit 后可见。`RecallBundle` 含 observations / summaries / explanations，提示展示渠道 / 来源 / 置信度 / 强度 / 步骤进度 / 最近关系原因。

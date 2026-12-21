@@ -1,4 +1,4 @@
-# 设计说明（Rust 重写）
+﻿# 设计说明（Rust 重写）
 
 > 面向维护者。用户文档见 [文档索引](README.md)，项目概览见 [主页](../README.md)。
 >
@@ -464,11 +464,14 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   保留记录并标 Retracted，重复撤回幂等；同 ID 不复用。同一 `(actor, episode)` 只允许一条 Active 观察，
   多来源合并进 source_note 或先撤回再建；v0.4.0 遗留的重复 Active 按渠道（亲历 > 读到 > 听说 > 推断）、
   置信度、获知时间、ID 的固定优先级选一条，不依赖 map 迭代偶然顺序。
-  默认 Episode 可见性为 **scope OR Active 观察**：观察可以分享 scope 外的单个事件，scope 授权不会因观察撤回
-  而消失；`observed_only(true)` 只返回有 Active 观察的 Episode（不能与 include_observations=false 同用）。
-  scope 是粗粒度访问标签，观察是更细的认知记录；它不是自动感知 / 嵌套信念系统。
+  v0.5 默认 `RecallMode::Character`：Episode 只按 Active 观察可见，Knowledge 只取 holder=actor 的信念，
+  承诺按 owner / counterparty / known_to，摘要按 visible_to；`RecallOptions::world` 才保留 v0.4 的
+  **scope OR Active 观察** 与客观事实视图。事实级角色信念用 `remember_belief` 写 holder=actor 的
+  私有 Knowledge 卡。`retract_episode / correct_episode` 做事实性撤回 / 更正：旧事件不再召回、保留审计，
+  Active 观察自动撤回、引用它的 Active 摘要自动失效；替代事件需要宿主重新 observe。
 - **场景 / 意图 / 可解释召回**：`Scene` 是记忆层当前场景（名称、地点、在场角色），`set_scene` 校验参与者已注册。
-  `recall_for` 用有效时间 / 回合：有 pending 时取 `pending.game_time / turn_id`，否则取 current；对知识按该时间
+  `recall_for` 用有效时间 / 回合：有 pending 时取 `pending.game_time / turn_id`，否则取 current；Character 的知识只按
+  holder=actor；World 才对知识按该时间
   + 有效期并以 holder 过滤，先多取 4× 候选以允许角色使用强度重排；
   Episode 排除未来时刻，按 scope 取回全部原始命中（不能用 max*3 预截断，否则会丢掉被 boost 的条目），
   再加主动观察独有的 Episode（observed-only 自建词面匹配也包含 participants），按同地点 +15%、角色亲历 +10%、在场者相关 +5%、渠道权重 × 置信度、
@@ -477,11 +480,15 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   固定等同 Dialogue，不自动推断。`RecallExplanation` 逐条记录
   scope / holder / 得分 / 加权 / 观察来源 / 使用强度 / 到期 / 步骤进度 / 关系原因，`RecallBundle` 另带
   `observations`（Episode→该角色最佳 Active 观察）与 `summaries`。pending 的承诺 / 关系 / 观察 / 摘要 /
-  使用记录 / 回执叠进有效视图，discard 全部回滚；尚未写 Hub 的知识 / Episode 仍只在 commit 后可见。
+  使用记录 / 回执 / 更正 / 遗忘叠进有效视图，discard 全部回滚；尚未写 Hub 的知识 / Episode 仍只在 commit 后可见。
 - **触发式召回与使用强度（0.4）**：`recall_for` 只读；`trigger_recall(trigger, cue, due_window, options)`
   按游戏事件补默认线索 / 意图并写 `(actor, RecallSource, memory_id)` 的 `MemoryUsage { recall_count,
-  last_recalled_turn, last_recalled_game_time }`。strength = `ln(1+count) × 0.5^(回合年龄/8)`，只影响排序，
+  used_count, ignored_count, last_recalled_turn, last_recalled_game_time }`。strength =
+  `ln(1+recall_count+2*used_count) × 0.5^(回合年龄/8) × clamp(1+0.15*used-0.10*ignored,0.25,4)`，只影响排序，
   不改生命周期重要度。使用记录在 pending 内累计、commit 应用、discard 回滚；没有 pending 时直接写当前。
+  `TriggerRecallRequest.id` 绑定同 actor / 同规范化请求的幂等回执，重放不增加计数；同键异请求拒绝。
+  `record_memory_feedback(Used/Ignored)` 单独记录实际使用；`forget_memory_for_actor / restore` 是显式角色级隐藏，
+  v0.5 不做自动后台批量遗忘。
   `ActionFailure` 默认 Reflection，`CommitmentDue` 默认 Planning，其他 Dialogue；SceneEnter 无 cue 时用当前
   场景地点 / 名称。触发同时返回可见的到期 Open 承诺（`due_at <= 有效时间+window`）与未完成 / 受阻步骤提醒；
   `due_commitments / due_commitment_steps / trigger_recall` 都用 pending 有效时间与承诺叠加；提醒是显式查询，不后台调度。
@@ -489,7 +496,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   importance, tags, valid_from/valid_until, status Active/Invalidated, superseded_by,
   invalidation_reason, revision, created/updated turn/game_time }`。证据至少一条且必须已提交或本回合
   更早缓冲；同 Active ID 修订 revision+1；失效原因必填、替代须为 Active 且不能自指、失效后不能同 ID 复活；
-  有效时间窗只决定 `is_effective(now)` / 召回可见性，不自动改状态。摘要按 scope 读，不因 observed_only 过滤；
+  有效时间窗只决定 `is_effective(now)` / 召回可见性，不自动改状态。v0.5 新增 visible_to：留空按 scope 推导；
+  每个读者需能经 scope 或 Active 观察看到每条证据，防止 world 摘要泄漏私有 Episode。Character 只召回读者含
+  自己的摘要；`story_summary_history` 保存每次修订的不可变快照（v0.4 旧摘要首次再修订先补录旧版）。
   摘要文本由宿主提供，库不验证文本是否由证据逻辑蕴含。
 - **模型上下文**：`render_prompt` 先输出角色、场景、时间、“有限所知不是全知、信念可能错误”的规则；
   holder=None 且 `verified=false` 标“未确认陈述（不等于客观事实）”，verified=true 才标“已确认的客观事实”；
@@ -542,10 +551,12 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **整合边界**：`game/` 不属于 `MEMORY_DATA_TARGETS` / `clear_all` / doctor；GameMemory 通过保存槽自己
   保存 / 恢复它，底层 Hub 的 checkpoint 不会捕获游戏层状态。不要直接混用两者写同一 workspace，否则会绕过
   可见性、pending 与存档绑定；`doctor` 目前只诊断 Hub 数据。合法 game pending 在 open 时保留，需显式
-  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` 0.4 为 2；旧 v1 状态缺新字段按
-  empty / 默认步骤加载后写回 v2；Hub 的 `SCHEMA_VERSION` 仍是 2；重开时校验 current / 保存槽并把 pending
-  投影为提交后快照再校验（观察置信度 / 摘要证据 / 状态 / 有效替代 / 修订号 / 历史时间 / 使用键 / 回执哈希与重复），
-  同时检查 Active 摘要不得带替代、失效摘要替代必须存在。摘要 / 观察 / 关系原因 / 步骤提醒都要求宿主或 GM 明确写入，
+  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3；旧 v1 / v2 状态缺新字段按
+  empty / 默认步骤加载后写回 v3；Hub 的 `SCHEMA_VERSION` 仍是 2；重开时校验 current / 保存槽并把 pending
+  投影为提交后快照再校验（观察置信度 / 摘要证据 / 状态 / 读者 / 有效替代 / 修订历史 / 历史时间 / 使用与反馈 /
+  回执 / 更正 / 遗忘），同时检查 Active 摘要不得带替代、失效摘要替代必须存在。v0.5 的
+  `settle_commitment` 要求 Fulfilled / Broken 有 Episode 证据并写承诺历史；`audit_game_memory` 只读检查
+  world 事实未转信念、过期 Open 承诺、孤立观察 / 无证据结算等。摘要 / 观察 / 关系原因 / 步骤提醒都要求宿主或 GM 明确写入，
   不自动从对话抽取；关系仍只有数值态度，没有阵营 / 声望图。
 
 ### 3.16 错误与体检
@@ -617,7 +628,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（159）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（168）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -664,6 +675,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   观察、撤回后新建可被选中；pending recall / trigger / due 使用有效回合时间及 pending 承诺 / 关系 / 摘要
   叠加，预存使用强度按 pending 年龄衰减且 commit 前后一致；损坏 pending 投影校验在 open 就报 Corrupt；
   Active 摘要幽灵替代引用被拒，revision u32::MAX 修订返回错误而非溢出。
+  `tests/game_cognition_v05.rs` 覆盖默认 Character 认知边界 / World 兼容、事实级 belief、私有证据读者校验与
+  摘要修订历史、Episode 更正与观察 / 摘要级联、触发幂等与 Used/Ignored 反馈、证据化承诺结算与 known_to、
+  角色遗忘恢复，以及新集合 reopen / save-load。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。

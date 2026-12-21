@@ -69,7 +69,7 @@ fn observations_capture_source_observation_only_recall_and_retraction() {
     assert_eq!(observation.status, ObservationStatus::Active);
     game.commit_turn().unwrap();
 
-    let only_observed = RecallOptions::new("银色钥匙").observed_only(true);
+    let only_observed = RecallOptions::world("银色钥匙").observed_only(true);
     let bob = game.recall_for("bob", &only_observed).unwrap();
     assert_eq!(
         bob.episodes
@@ -96,16 +96,16 @@ fn observations_capture_source_observation_only_recall_and_retraction() {
     let alice = game.recall_for("alice", &only_observed).unwrap();
     assert!(alice.episodes.is_empty());
     let alice_scoped = game
-        .recall_for("alice", &RecallOptions::new("银色钥匙"))
+        .recall_for("alice", &RecallOptions::world("银色钥匙"))
         .unwrap();
     assert_eq!(alice_scoped.episodes.len(), 1);
     let carol_scoped = game
-        .recall_for("carol", &RecallOptions::new("银色钥匙"))
+        .recall_for("carol", &RecallOptions::world("银色钥匙"))
         .unwrap();
     assert!(carol_scoped.episodes.is_empty());
     // 默认召回合并 scope 与主动观察，不要求调用方显式开启。
     assert_eq!(
-        game.recall_for("bob", &RecallOptions::new("银色钥匙"))
+        game.recall_for("bob", &RecallOptions::world("银色钥匙"))
             .unwrap()
             .episodes[0]
             .episode
@@ -158,7 +158,7 @@ fn trigger_recall_boosts_per_actor_usage_persists_and_rolls_back_with_turn() {
     game.commit_turn().unwrap();
 
     let common = |game: &GameMemory| {
-        game.recall_for("alice", &RecallOptions::new("harbor"))
+        game.recall_for("alice", &RecallOptions::world("harbor"))
             .unwrap()
             .knowledge
             .iter()
@@ -182,14 +182,20 @@ fn trigger_recall_boosts_per_actor_usage_persists_and_rolls_back_with_turn() {
     for _ in 0..5 {
         let result = game
             .trigger_recall(
-                TriggerRecallRequest::new("alice", RecallTriggerKind::DialogueCue).cue(cue),
+                TriggerRecallRequest::new("alice", RecallTriggerKind::DialogueCue)
+                    .cue(cue)
+                    .options(RecallOptions::world(cue)),
             )
             .unwrap();
         assert_eq!(result.usage_recorded, 1);
         assert_eq!(result.bundle.intent, RecallIntent::Dialogue);
     }
     let triggered = game
-        .trigger_recall(TriggerRecallRequest::new("alice", RecallTriggerKind::Manual).cue("harbor"))
+        .trigger_recall(
+            TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
+                .cue("harbor")
+                .options(RecallOptions::world("harbor")),
+        )
         .unwrap();
     assert_eq!(triggered.bundle.knowledge[0].doc_id, boosted);
     assert!(triggered
@@ -208,12 +214,16 @@ fn trigger_recall_boosts_per_actor_usage_persists_and_rolls_back_with_turn() {
     game.begin_turn(3).unwrap();
     for _ in 0..5 {
         game.trigger_recall(
-            TriggerRecallRequest::new("alice", RecallTriggerKind::DialogueCue).cue(cue),
+            TriggerRecallRequest::new("alice", RecallTriggerKind::DialogueCue)
+                .cue(cue)
+                .options(RecallOptions::world(cue)),
         )
         .unwrap();
     }
     game.trigger_recall(
-        TriggerRecallRequest::new("alice", RecallTriggerKind::Manual).cue("harbor"),
+        TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
+            .cue("harbor")
+            .options(RecallOptions::world("harbor")),
     )
     .unwrap();
     game.commit_turn().unwrap();
@@ -228,7 +238,7 @@ fn trigger_recall_boosts_per_actor_usage_persists_and_rolls_back_with_turn() {
     );
     assert!(game.memory_usage(Some("bob")).is_empty());
     let bob_order = game
-        .recall_for("bob", &RecallOptions::new("harbor"))
+        .recall_for("bob", &RecallOptions::world("harbor"))
         .unwrap()
         .knowledge
         .iter()
@@ -239,7 +249,7 @@ fn trigger_recall_boosts_per_actor_usage_persists_and_rolls_back_with_turn() {
     drop(game);
     let mut game = open_game(&dir);
     assert_eq!(
-        game.recall_for("alice", &RecallOptions::new("harbor"))
+        game.recall_for("alice", &RecallOptions::world("harbor"))
             .unwrap()
             .knowledge[0]
             .doc_id,
@@ -247,7 +257,11 @@ fn trigger_recall_boosts_per_actor_usage_persists_and_rolls_back_with_turn() {
     );
     // 没有未提交回合时触发召回直接写入已提交状态。
     let immediate = game
-        .trigger_recall(TriggerRecallRequest::new("alice", RecallTriggerKind::Manual).cue("harbor"))
+        .trigger_recall(
+            TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
+                .cue("harbor")
+                .options(RecallOptions::world("harbor")),
+        )
         .unwrap();
     assert_eq!(immediate.bundle.knowledge[0].doc_id, boosted);
     let after = game.memory_usage(Some("alice"));
@@ -294,7 +308,7 @@ fn story_summaries_are_traceable_revisable_invalidatable_and_time_bounded() {
     game.commit_turn().unwrap();
 
     let recalled = game
-        .recall_for("alice", &RecallOptions::new("钥匙"))
+        .recall_for("alice", &RecallOptions::world("钥匙"))
         .unwrap();
     assert_eq!(recalled.summaries.len(), 1);
     assert_eq!(recalled.summaries[0].summary_id, "chapter_1");
@@ -359,7 +373,7 @@ fn story_summaries_are_traceable_revisable_invalidatable_and_time_bounded() {
         |item| item.summary_id == "chapter_1" && item.status == StorySummaryStatus::Invalidated
     ));
     assert!(!game
-        .recall_for("alice", &RecallOptions::new("钥匙 更正"))
+        .recall_for("alice", &RecallOptions::world("钥匙 更正"))
         .unwrap()
         .summaries
         .iter()
@@ -399,7 +413,7 @@ fn story_summaries_are_traceable_revisable_invalidatable_and_time_bounded() {
     assert!(future.is_effective(25));
     game.commit_turn().unwrap();
     assert!(!game
-        .recall_for("alice", &RecallOptions::new("未来"))
+        .recall_for("alice", &RecallOptions::world("未来"))
         .unwrap()
         .summaries
         .iter()
@@ -410,7 +424,7 @@ fn story_summaries_are_traceable_revisable_invalidatable_and_time_bounded() {
     game.begin_turn(25).unwrap();
     game.commit_turn().unwrap();
     assert!(game
-        .recall_for("alice", &RecallOptions::new("未来"))
+        .recall_for("alice", &RecallOptions::world("未来"))
         .unwrap()
         .summaries
         .iter()
@@ -519,7 +533,7 @@ fn relationship_history_and_commitment_plan_history_reminders_survive_restart() 
         .unwrap()
         .contains("find_key"));
     assert!(game
-        .recall_for("alice", &RecallOptions::new("钥匙"))
+        .recall_for("alice", &RecallOptions::world("钥匙"))
         .unwrap()
         .render_prompt(5000)
         .text
@@ -691,7 +705,7 @@ fn idempotent_event_ingest_tracks_receipts_causes_and_sequence_ordering() {
 
     // 同分 / 同游戏时间用因果序号降序（新的在前），而不是字母序（root 会先）。
     let recalled = game
-        .recall_for("alice", &RecallOptions::new("钟声"))
+        .recall_for("alice", &RecallOptions::world("钟声"))
         .unwrap();
     assert_eq!(
         recalled
@@ -790,7 +804,7 @@ fn v1_game_state_migrates_with_new_fields_defaulted() {
         "evt_legacy"
     );
     let migrated: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(migrated["version"], json!(2));
+    assert_eq!(migrated["version"], json!(3));
     assert!(migrated["current"].get("observations").is_some());
 }
 
@@ -848,7 +862,7 @@ fn save_and_load_restore_all_cognition_fields_together() {
         TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
             .cue("银钥匙")
             .options(
-                RecallOptions::new("银钥匙")
+                RecallOptions::world("银钥匙")
                     .include_observations(true)
                     .observed_only(false),
             ),
@@ -905,7 +919,7 @@ fn save_and_load_restore_all_cognition_fields_together() {
     game.trigger_recall(
         TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
             .cue("银钥匙")
-            .options(RecallOptions::new("银钥匙")),
+            .options(RecallOptions::world("银钥匙")),
     )
     .unwrap();
     game.commit_turn().unwrap();

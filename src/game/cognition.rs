@@ -8,6 +8,24 @@ struct NormalizedSummary {
     scope: String,
     episode_ids: Vec<String>,
     tags: Vec<String>,
+    visible_to: Vec<String>,
+}
+
+impl GameMemory {
+    pub(super) fn effective_episode_scope(&self, episode_id: &str) -> Option<String> {
+        if let Some(pending) = &self.state.pending {
+            for operation in pending.memory_ops.iter().rev() {
+                if let PendingMemoryOp::RecordEpisode { request } = operation {
+                    if request.episode_id.as_deref() == Some(episode_id) {
+                        return Some(request.scope.trim().to_string());
+                    }
+                }
+            }
+        }
+        self.hub
+            .get_episode(episode_id)
+            .map(|episode| episode.scope.clone())
+    }
 }
 
 /// 同一个角色 / 事件在旧状态里若有多条 Active 观察，按固定优先级选一条：
@@ -89,6 +107,25 @@ impl GameMemory {
         relationships
     }
 
+    pub(super) fn effective_episode_corrections(&self) -> BTreeMap<String, EpisodeCorrection> {
+        let mut corrections = self.state.current.episode_corrections.clone();
+        if let Some(pending) = &self.state.pending {
+            corrections.extend(pending.episode_corrections.clone());
+        }
+        corrections
+    }
+
+    pub(super) fn effective_actor_suppressions(&self) -> BTreeMap<String, ActorMemorySuppression> {
+        let mut suppressions = self.state.current.actor_suppressions.clone();
+        if let Some(pending) = &self.state.pending {
+            for key in &pending.actor_suppression_deletes {
+                suppressions.remove(key);
+            }
+            suppressions.extend(pending.actor_suppressions.clone());
+        }
+        suppressions
+    }
+
     pub(super) fn effective_usage(&self) -> BTreeMap<String, MemoryUsage> {
         let mut usage = self.state.current.memory_usage.clone();
         if let Some(pending) = &self.state.pending {
@@ -117,6 +154,14 @@ impl GameMemory {
         let mut receipts = self.state.current.event_receipts.clone();
         if let Some(pending) = &self.state.pending {
             receipts.extend(pending.event_receipts.clone());
+        }
+        receipts
+    }
+
+    pub(super) fn effective_trigger_receipts(&self) -> BTreeMap<String, TriggerReceipt> {
+        let mut receipts = self.state.current.trigger_receipts.clone();
+        if let Some(pending) = &self.state.pending {
+            receipts.extend(pending.trigger_receipts.clone());
         }
         receipts
     }
@@ -367,6 +412,161 @@ impl GameMemory {
     }
 
     // ------------------------------------------------------------------
+    // Episode 的事实性撤回 / 更正与摘要级联
+    // ------------------------------------------------------------------
+
+    fn cascade_summary_invalidation(
+        &self,
+        next: &mut GameStateFile,
+        episode_id: &str,
+        reason: &str,
+        turn: u64,
+        now: i64,
+    ) {
+        let mut affected = self.effective_summaries();
+        let pending = next.pending.as_mut().expect("已确认打开回合");
+        affected.extend(pending.summary_upserts.clone());
+        for summary in affected.values_mut() {
+            if summary.status == StorySummaryStatus::Active
+                && summary.episode_ids.iter().any(|id| id == episode_id)
+            {
+                summary.status = StorySummaryStatus::Invalidated;
+                summary.invalidation_reason = Some(format!(
+                    "证据 Episode `{episode_id}` 已撤回 / 更正：{reason}"
+                ));
+                summary.superseded_by = None;
+                summary.updated_turn = turn;
+                summary.updated_game_time = now;
+                pending
+                    .summary_upserts
+                    .insert(summary.summary_id.clone(), summary.clone());
+            }
+        }
+    }
+
+    /// 撤回一条 Episode（保留审计记录，不再参与召回），并自动失效仍引用它的 Active 摘要。
+    pub fn retract_episode(&mut self, episode_id: &str, reason: &str) -> Result<EpisodeCorrection> {
+        self.apply_episode_correction(episode_id, None, reason)
+    }
+
+    /// 用一条新 Episode 更正旧事件。旧事件不再召回；新事件在本回合稍后 observe / commit。
+    pub fn correct_episode(
+        &mut self,
+        episode_id: &str,
+        replacement: EpisodeRequest,
+        reason: &str,
+    ) -> Result<EpisodeCorrection> {
+        let replacement = self.prepare_episode_request(replacement)?;
+        let replacement_id = replacement
+            .episode_id
+            .clone()
+            .ok_or_else(|| MemoryError::Corrupt("准备更正 Episode 后缺少 ID".into()))?;
+        if replacement_id == episode_id.trim() {
+            return Err(MemoryError::InvalidInput(
+                "更正后的 Episode ID 不能与被更正事件相同；请用修订接口或新 ID".into(),
+            ));
+        }
+        let correction =
+            self.apply_episode_correction(episode_id, Some((replacement_id, replacement)), reason)?;
+        Ok(correction)
+    }
+
+    fn apply_episode_correction(
+        &mut self,
+        episode_id: &str,
+        replacement: Option<(String, EpisodeRequest)>,
+        reason: &str,
+    ) -> Result<EpisodeCorrection> {
+        let pending = self.pending_turn()?.clone();
+        let id = episode_id.trim();
+        let reason = reason.trim();
+        if id.is_empty() || reason.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "撤回 / 更正 episode_id 与 reason 必须为非空字符串".into(),
+            ));
+        }
+        self.require_pending_episode(id)?;
+        let effective = self.effective_episode_corrections();
+        if let Some(existing) = effective.get(id) {
+            if existing.reason == reason
+                && (replacement.is_none()
+                    || existing.superseded_by == replacement.as_ref().map(|item| item.0.clone()))
+            {
+                return Ok(existing.clone());
+            }
+            return Err(MemoryError::InvalidInput(format!(
+                "Episode `{id}` 已被撤回 / 更正，不能再次改成不同结果"
+            )));
+        }
+        let superseded_by = replacement.as_ref().map(|item| item.0.clone());
+        let correction = EpisodeCorrection {
+            episode_id: id.to_string(),
+            superseded_by,
+            reason: reason.to_string(),
+            turn: pending.turn_id,
+            game_time: pending.game_time,
+        };
+        let mut cascaded_observations: Vec<Observation> = self
+            .effective_observations()
+            .into_values()
+            .filter(|observation| {
+                observation.episode_id == id && observation.status == ObservationStatus::Active
+            })
+            .collect();
+        for observation in &mut cascaded_observations {
+            observation.status = ObservationStatus::Retracted;
+            observation.updated_turn = pending.turn_id;
+            observation.retracted_turn = Some(pending.turn_id);
+            observation.retraction_reason = Some(format!("Episode 已撤回 / 更正：{reason}"));
+        }
+        let mut next = self.state.clone();
+        {
+            let next_pending = next.pending.as_mut().expect("已确认打开回合");
+            if let Some((_, request)) = replacement {
+                next_pending
+                    .memory_ops
+                    .push(PendingMemoryOp::RecordEpisode { request });
+            }
+            next_pending
+                .episode_corrections
+                .insert(id.to_string(), correction.clone());
+            for observation in cascaded_observations {
+                next_pending
+                    .observation_upserts
+                    .insert(observation.observation_id.clone(), observation);
+            }
+        }
+        self.cascade_summary_invalidation(
+            &mut next,
+            id,
+            reason,
+            pending.turn_id,
+            pending.game_time,
+        );
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(correction)
+    }
+
+    /// 已提交的 Episode 撤回 / 更正记录。
+    pub fn episode_corrections(&self) -> Vec<EpisodeCorrection> {
+        self.state
+            .current
+            .episode_corrections
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// 按 Episode ID 读取已提交的撤回 / 更正记录。
+    pub fn get_episode_correction(&self, episode_id: &str) -> Option<&EpisodeCorrection> {
+        self.state
+            .current
+            .episode_corrections
+            .get(episode_id.trim())
+    }
+
+    // ------------------------------------------------------------------
     // 可追溯、可修订、可失效的章节 / 任务摘要
     // ------------------------------------------------------------------
 
@@ -431,12 +631,75 @@ impl GameMemory {
                 tags.push(tag.to_string());
             }
         }
+        let mut visible_to = Vec::new();
+        let mut seen_visible = BTreeSet::new();
+        let requested_visible: Vec<&str> = if request.visible_to.is_empty() {
+            self.state
+                .current
+                .actors
+                .values()
+                .filter(|actor| Self::actor_has_scope(actor, &scope))
+                .map(|actor| actor.actor_id.as_str())
+                .collect()
+        } else {
+            request
+                .visible_to
+                .iter()
+                .map(|value| value.trim())
+                .collect()
+        };
+        for actor_id in requested_visible {
+            if actor_id.is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "摘要 visible_to 不能包含空字符串".into(),
+                ));
+            }
+            let actor = self.state.current.actors.get(actor_id).ok_or_else(|| {
+                MemoryError::NotFound(format!("摘要读者角色 `{actor_id}` 不存在"))
+            })?;
+            if !Self::actor_has_scope(actor, &scope) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "摘要读者 `{actor_id}` 不能访问 scope `{scope}`"
+                )));
+            }
+            if seen_visible.insert(actor_id.to_string()) {
+                visible_to.push(actor_id.to_string());
+            }
+        }
+        let observations = self.effective_observations();
+        let corrections = self.effective_episode_corrections();
+        for episode_id in &episode_ids {
+            if corrections.contains_key(episode_id) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "摘要不能引用已撤回 / 更正的 Episode `{episode_id}`"
+                )));
+            }
+            let episode_scope = self
+                .effective_episode_scope(episode_id)
+                .ok_or_else(|| MemoryError::NotFound(format!("Episode `{episode_id}` 不存在")))?;
+            for actor_id in &visible_to {
+                let actor = self
+                    .state
+                    .current
+                    .actors
+                    .get(actor_id)
+                    .expect("摘要读者已校验为注册角色");
+                let can_see_scope = Self::actor_has_scope(actor, &episode_scope);
+                let observed = best_observation(&observations, actor_id, episode_id).is_some();
+                if !can_see_scope && !observed {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "摘要读者 `{actor_id}` 既不能访问证据 `{episode_id}` 的 scope，也没有该事件的 Active 观察；请缩小 visible_to 或为该角色观察 / 拆分证据"
+                    )));
+                }
+            }
+        }
         Ok(NormalizedSummary {
             title,
             summary,
             scope,
             episode_ids,
             tags,
+            visible_to,
         })
     }
 
@@ -446,6 +709,32 @@ impl GameMemory {
             .as_ref()
             .and_then(|pending| pending.summary_upserts.get(summary_id))
             .or_else(|| self.state.current.summaries.get(summary_id))
+    }
+
+    pub(super) fn effective_summary_history(&self, summary_id: &str) -> Vec<StorySummaryRevision> {
+        let mut history = self
+            .state
+            .current
+            .summary_revisions
+            .get(summary_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(pending) = &self.state.pending {
+            if let Some(revisions) = pending.summary_revisions.get(summary_id) {
+                history.extend(revisions.clone());
+            }
+        }
+        history
+    }
+
+    /// 一条摘要的全部历史修订快照（旧到新）。v0.4 旧摘要在首次再修订时先补录旧版。
+    pub fn story_summary_history(&self, summary_id: &str) -> Vec<StorySummaryRevision> {
+        self.state
+            .current
+            .summary_revisions
+            .get(summary_id.trim())
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// 缓冲新建或修订一条章节 / 任务摘要；证据必须是已提交或本回合更早缓冲的 Episode。
@@ -490,6 +779,7 @@ impl GameMemory {
             scope,
             episode_ids,
             tags,
+            visible_to,
         } = self.normalize_summary_request(request)?;
         let revision = match &existing {
             Some(item) => item.revision.checked_add(1).ok_or_else(|| {
@@ -537,13 +827,39 @@ impl GameMemory {
             updated_turn: turn,
             created_game_time: existing.as_ref().map_or(now, |item| item.created_game_time),
             updated_game_time: now,
+            visible_to,
         };
+        let mut new_revisions = Vec::new();
+        if let Some(existing) = &existing {
+            if self.effective_summary_history(&summary_id).is_empty() {
+                new_revisions.push(StorySummaryRevision {
+                    summary: existing.clone(),
+                    recorded_turn: existing.updated_turn,
+                    recorded_game_time: existing.updated_game_time,
+                });
+            }
+            new_revisions.push(StorySummaryRevision {
+                summary: story.clone(),
+                recorded_turn: turn,
+                recorded_game_time: now,
+            });
+        } else {
+            new_revisions.push(StorySummaryRevision {
+                summary: story.clone(),
+                recorded_turn: turn,
+                recorded_game_time: now,
+            });
+        }
         let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
+        let pending = next.pending.as_mut().expect("已确认打开回合");
+        pending
             .summary_upserts
-            .insert(summary_id, story.clone());
+            .insert(summary_id.clone(), story.clone());
+        pending
+            .summary_revisions
+            .entry(summary_id)
+            .or_default()
+            .extend(new_revisions);
         self.write_state(&next)?;
         self.state = next;
         Ok(story)
@@ -647,10 +963,280 @@ impl GameMemory {
             .collect()
     }
 
+    /// 已提交的触发召回幂等回执。
+    pub fn trigger_receipts(&self) -> Vec<TriggerReceipt> {
+        self.state
+            .current
+            .trigger_receipts
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// 记录宿主对一条已被召回记忆的实际使用判断；必须先有对应使用记录。
+    pub fn record_memory_feedback(
+        &mut self,
+        actor_id: &str,
+        source: RecallSource,
+        memory_id: &str,
+        feedback: MemoryFeedback,
+    ) -> Result<MemoryUsage> {
+        let actor_id = actor_id.trim();
+        if !self.state.current.actors.contains_key(actor_id) {
+            return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
+        }
+        let memory_id = memory_id.trim();
+        if memory_id.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "反馈的 memory_id 必须为非空字符串".into(),
+            ));
+        }
+        let key = usage_key(actor_id, source, memory_id);
+        let mut usage = self.effective_usage();
+        let Some(entry) = usage.get_mut(&key) else {
+            return Err(MemoryError::NotFound(format!(
+                "没有可反馈的记忆使用记录 `{memory_id}`；请先 trigger_recall"
+            )));
+        };
+        match feedback {
+            MemoryFeedback::Used => {
+                entry.used_count = entry.used_count.saturating_add(1);
+            }
+            MemoryFeedback::Ignored => {
+                entry.ignored_count = entry.ignored_count.saturating_add(1);
+            }
+        }
+        let update = entry.clone();
+        let mut next = self.state.clone();
+        if let Some(pending) = next.pending.as_mut() {
+            pending.usage_upserts.insert(key, update.clone());
+        } else {
+            next.current.memory_usage.insert(key, update.clone());
+        }
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(update)
+    }
+
+    /// 让指定角色明确遗忘一条记忆：共享存储保留，但该角色不再召回 / 加权。
+    pub fn forget_memory_for_actor(
+        &mut self,
+        actor_id: &str,
+        source: RecallSource,
+        memory_id: &str,
+        reason: &str,
+    ) -> Result<ActorMemorySuppression> {
+        let pending = self.pending_turn()?.clone();
+        let actor_id = actor_id.trim();
+        if !self.state.current.actors.contains_key(actor_id) {
+            return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
+        }
+        let memory_id = memory_id.trim();
+        let reason = reason.trim();
+        if memory_id.is_empty() || reason.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "遗忘的 memory_id 与 reason 必须为非空字符串".into(),
+            ));
+        }
+        let key = usage_key(actor_id, source, memory_id);
+        let effective = self.effective_actor_suppressions();
+        if let Some(existing) = effective.get(&key) {
+            return Ok(existing.clone());
+        }
+        let suppression = ActorMemorySuppression {
+            actor_id: actor_id.to_string(),
+            source,
+            memory_id: memory_id.to_string(),
+            reason: reason.to_string(),
+            turn: pending.turn_id,
+            game_time: pending.game_time,
+        };
+        let mut next = self.state.clone();
+        let pending_next = next.pending.as_mut().expect("已确认打开回合");
+        pending_next.actor_suppression_deletes.remove(&key);
+        pending_next
+            .actor_suppressions
+            .insert(key, suppression.clone());
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(suppression)
+    }
+
+    /// 恢复之前被明确遗忘的记忆；返回是否确有屏蔽记录被移除。
+    pub fn restore_memory_for_actor(
+        &mut self,
+        actor_id: &str,
+        source: RecallSource,
+        memory_id: &str,
+    ) -> Result<bool> {
+        let pending = self.pending_turn()?.clone();
+        let actor_id = actor_id.trim();
+        let memory_id = memory_id.trim();
+        let key = usage_key(actor_id, source, memory_id);
+        let effective = self.effective_actor_suppressions();
+        if !effective.contains_key(&key) {
+            return Ok(false);
+        }
+        let mut next = self.state.clone();
+        let pending_next = next.pending.as_mut().expect("已确认打开回合");
+        pending_next.actor_suppressions.remove(&key);
+        pending_next.actor_suppression_deletes.insert(key);
+        self.write_state(&next)?;
+        self.state = next;
+        let _ = pending;
+        Ok(true)
+    }
+
+    /// 已提交的角色级遗忘 / 屏蔽记录；可按角色过滤。
+    pub fn actor_suppressions(&self, actor_id: Option<&str>) -> Vec<ActorMemorySuppression> {
+        self.state
+            .current
+            .actor_suppressions
+            .values()
+            .filter(|item| actor_id.is_none_or(|wanted| item.actor_id == wanted.trim()))
+            .cloned()
+            .collect()
+    }
+
+    /// 只读审计：把游戏层常见“静默不一致”返回给作者 / 调试工具，不自动改数据。
+    pub fn audit_game_memory(&self) -> GameAuditReport {
+        let mut issues = Vec::new();
+        let now = self.effective_game_time();
+        let observations = self.effective_observations();
+        let corrections = self.effective_episode_corrections();
+        let summaries = self.effective_summaries();
+        let commitments = self.effective_commitments();
+        let world_facts: Vec<String> = self
+            .hub
+            .list_knowledge(None)
+            .into_iter()
+            .filter(|doc| doc.holder.is_none() && text::canonical_text(&doc.scope) == "world")
+            .map(|doc| doc.doc_id)
+            .collect();
+        if !world_facts.is_empty() {
+            issues.push(GameAuditIssue {
+                code: "world_facts_not_character_beliefs".into(),
+                message: "world scope 的 holder=None 知识只在显式 World 模式召回；Character 模式需要 remember_belief 建立逐角色信念，否则角色不会把它当作自己的知识。".into(),
+                memory_ids: world_facts,
+            });
+        }
+        for observation in observations.values().filter(|item| {
+            item.status == ObservationStatus::Active
+                && (corrections.contains_key(&item.episode_id)
+                    || self.effective_episode_scope(&item.episode_id).is_none())
+        }) {
+            issues.push(GameAuditIssue {
+                code: "orphaned_active_observation".into(),
+                message: "Active 观察指向已撤回 / 更正或不存在的事件；请撤回旧观察并为更正后的事件重新观察。".into(),
+                memory_ids: vec![
+                    observation.observation_id.clone(),
+                    observation.episode_id.clone(),
+                ],
+            });
+        }
+        for summary in summaries.values().filter(|item| {
+            item.status == StorySummaryStatus::Active
+                && (item
+                    .episode_ids
+                    .iter()
+                    .any(|id| corrections.contains_key(id))
+                    || item.visible_to.is_empty())
+        }) {
+            let message = if summary
+                .episode_ids
+                .iter()
+                .any(|id| corrections.contains_key(id))
+            {
+                "Active 摘要仍引用已撤回 / 更正的事件；请改写摘要或显式失效。"
+            } else {
+                "Active 摘要是 v0.4 旧格式（visible_to 为空）：Character 模式不会召回，请修订摘要并明确读者。"
+            };
+            issues.push(GameAuditIssue {
+                code: "stale_or_invisible_summary".into(),
+                message: message.into(),
+                memory_ids: vec![summary.summary_id.clone()],
+            });
+        }
+        for commitment in commitments.values().filter(|item| {
+            item.status == CommitmentStatus::Open && item.due_at.is_some_and(|due| due < now)
+        }) {
+            issues.push(GameAuditIssue {
+                code: "overdue_open_commitment".into(),
+                message: "承诺已过期仍是 Open；请用 settle_commitment 写入证据化结果，或由 maintain 标记 Expired。".into(),
+                memory_ids: vec![commitment.commitment_id.clone()],
+            });
+        }
+        let mut missing_evidence_events = Vec::new();
+        let mut stale_settlement_events = Vec::new();
+        for event in self.state.current.commitment_events.iter().chain(
+            self.state
+                .pending
+                .as_ref()
+                .into_iter()
+                .flat_map(|pending| pending.commitment_events.iter()),
+        ) {
+            if matches!(
+                event.to_status,
+                CommitmentStatus::Fulfilled | CommitmentStatus::Broken
+            ) && event.evidence_episode_ids.is_empty()
+            {
+                missing_evidence_events.push(event.event_id.clone());
+            }
+            if matches!(
+                event.to_status,
+                CommitmentStatus::Fulfilled | CommitmentStatus::Broken
+            ) && event
+                .evidence_episode_ids
+                .iter()
+                .any(|id| corrections.contains_key(id))
+            {
+                stale_settlement_events.push(event.event_id.clone());
+            }
+        }
+        if !missing_evidence_events.is_empty() {
+            issues.push(GameAuditIssue {
+                code: "settled_without_evidence".into(),
+                message: "历史承诺以 Fulfilled / Broken 结算却没有 Episode 证据（可能来自 v0.4 API）；请保留为历史限制，新的结算用 settle_commitment。".into(),
+                memory_ids: missing_evidence_events,
+            });
+        }
+        if !stale_settlement_events.is_empty() {
+            issues.push(GameAuditIssue {
+                code: "settlement_evidence_corrected".into(),
+                message: "承诺的 Fulfilled / Broken 结算引用了之后被撤回 / 更正的事件；请复核并重新决定结果（不要静默当作仍有证据）。".into(),
+                memory_ids: stale_settlement_events,
+            });
+        }
+        for correction in corrections.values() {
+            if let Some(replacement) = &correction.superseded_by {
+                let exists = self.effective_episode_scope(replacement).is_some();
+                if !exists {
+                    issues.push(GameAuditIssue {
+                        code: "correction_replacement_missing".into(),
+                        message:
+                            "Episode 更正记录指向不存在的替代事件；请重录替代事件或撤回该更正。"
+                                .into(),
+                        memory_ids: vec![correction.episode_id.clone(), replacement.clone()],
+                    });
+                }
+            }
+        }
+        GameAuditReport { issues }
+    }
+
     /// 该角色可见、仍为 Open 且在 `due_at <= 当前时间 + window` 内的承诺。
     ///
     /// `window` 可为 0（只含已到期 / 此刻到期）；负数拒绝。使用最后已提交时间，不后台调度。
     pub fn due_commitments(&self, actor_id: &str, window: i64) -> Result<Vec<Commitment>> {
+        self.due_commitments_for(actor_id, window, RecallMode::Character)
+    }
+
+    fn due_commitments_for(
+        &self,
+        actor_id: &str,
+        window: i64,
+        mode: RecallMode,
+    ) -> Result<Vec<Commitment>> {
         if window < 0 {
             return Err(MemoryError::InvalidInput(
                 "到期提醒窗口 due_window 不能为负数".into(),
@@ -665,11 +1251,23 @@ impl GameMemory {
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
         let horizon = self.effective_game_time().saturating_add(window);
         let effective_commitments = self.effective_commitments();
+        let suppressions = self.effective_actor_suppressions();
         let mut due: Vec<Commitment> = effective_commitments
             .values()
             .filter(|commitment| {
                 commitment.status == CommitmentStatus::Open
-                    && Self::actor_has_scope(actor, &commitment.scope)
+                    && (if mode == RecallMode::Character {
+                        commitment.owner == actor.actor_id
+                            || commitment.counterparty.as_deref() == Some(actor.actor_id.as_str())
+                            || commitment.known_to.iter().any(|id| id == &actor.actor_id)
+                    } else {
+                        Self::actor_has_scope(actor, &commitment.scope)
+                    })
+                    && !suppressions.contains_key(&usage_key(
+                        &actor.actor_id,
+                        RecallSource::Commitment,
+                        &commitment.commitment_id,
+                    ))
                     && commitment.due_at.is_some_and(|due_at| due_at <= horizon)
             })
             .cloned()
@@ -688,6 +1286,15 @@ impl GameMemory {
         actor_id: &str,
         window: i64,
     ) -> Result<Vec<CommitmentStepReminder>> {
+        self.due_commitment_steps_for(actor_id, window, RecallMode::Character)
+    }
+
+    fn due_commitment_steps_for(
+        &self,
+        actor_id: &str,
+        window: i64,
+        mode: RecallMode,
+    ) -> Result<Vec<CommitmentStepReminder>> {
         if window < 0 {
             return Err(MemoryError::InvalidInput(
                 "步骤到期提醒窗口 due_window 不能为负数".into(),
@@ -703,10 +1310,22 @@ impl GameMemory {
         let now = self.effective_game_time();
         let horizon = now.saturating_add(window);
         let effective_commitments = self.effective_commitments();
+        let suppressions = self.effective_actor_suppressions();
         let mut reminders = Vec::new();
         for commitment in effective_commitments.values() {
             if commitment.status != CommitmentStatus::Open
-                || !Self::actor_has_scope(actor, &commitment.scope)
+                || if mode == RecallMode::Character {
+                    commitment.owner != actor.actor_id
+                        && commitment.counterparty.as_deref() != Some(actor.actor_id.as_str())
+                        && !commitment.known_to.iter().any(|id| id == &actor.actor_id)
+                } else {
+                    !Self::actor_has_scope(actor, &commitment.scope)
+                }
+                || suppressions.contains_key(&usage_key(
+                    &actor.actor_id,
+                    RecallSource::Commitment,
+                    &commitment.commitment_id,
+                ))
             {
                 continue;
             }
@@ -756,9 +1375,49 @@ impl GameMemory {
         if !self.state.current.actors.contains_key(&actor_id) {
             return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
         }
+        let trigger_id = match request.trigger_id.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(MemoryError::InvalidInput(
+                    "trigger_id 不能为空字符串；不使用幂等请传 None".into(),
+                ));
+            }
+            Some(id) if id.len() > 256 => {
+                return Err(MemoryError::InvalidInput(
+                    "trigger_id 必须为 1~256 字节".into(),
+                ));
+            }
+            Some(id) => Some(id.to_string()),
+            None => None,
+        };
+        let cue = request.cue.as_deref().map(str::trim).map(str::to_string);
+        // 幂等签名绑定调用方原始请求（规范化 actor / cue），不绑定解析后的当前场景，
+        // 否则 SceneEnter 在场景改变后重放会被误判为同键异请求。
+        let request_sha256 = util::sha256_hex(serde_json::to_vec(&(
+            &actor_id,
+            request.trigger,
+            &cue,
+            request.due_window,
+            &request.options,
+        ))?);
+        let effective_receipts = self.effective_trigger_receipts();
+        let replay_receipt = match trigger_id.as_deref() {
+            Some(id) => {
+                if let Some(receipt) = effective_receipts.get(id) {
+                    if receipt.actor_id != actor_id || receipt.request_sha256 != request_sha256 {
+                        return Err(MemoryError::InvalidInput(format!(
+                            "trigger_id `{id}` 已用于另一角色或不同召回请求；拒绝静默复用"
+                        )));
+                    }
+                    Some(receipt.clone())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let mut options = request.options;
-        if let Some(cue) = request.cue {
-            options.query = cue.trim().to_string();
+        if let Some(cue) = cue {
+            options.query = cue;
         }
         if options.observed_only && !options.include_observations {
             return Err(MemoryError::InvalidInput(
@@ -794,9 +1453,27 @@ impl GameMemory {
             }
             _ => {}
         }
+        // 幂等重放不应因当前场景已切换而失败；回执只保证“无再次副作用”，
+        // 重放结果按当前有效场景重新组装，不承诺与首次逐字段相同。
+        if replay_receipt.is_some() {
+            options.scene_id = None;
+        }
         let bundle = self.recall_for(&actor_id, &options)?;
-        let reminders = self.due_commitments(&actor_id, request.due_window)?;
-        let step_reminders = self.due_commitment_steps(&actor_id, request.due_window)?;
+        let reminders = self.due_commitments_for(&actor_id, request.due_window, options.mode)?;
+        let step_reminders =
+            self.due_commitment_steps_for(&actor_id, request.due_window, options.mode)?;
+
+        if replay_receipt.is_some() {
+            return Ok(TriggeredRecall {
+                trigger: request.trigger,
+                bundle,
+                reminders,
+                step_reminders,
+                usage_recorded: 0,
+                trigger_id,
+                replayed: true,
+            });
+        }
 
         let mut usage = self.effective_usage();
         let turn = self.effective_turn();
@@ -811,6 +1488,8 @@ impl GameMemory {
                 recall_count: 0,
                 last_recalled_turn: turn,
                 last_recalled_game_time: now,
+                used_count: 0,
+                ignored_count: 0,
             });
             entry.recall_count = entry.recall_count.saturating_add(1);
             entry.last_recalled_turn = turn;
@@ -848,11 +1527,35 @@ impl GameMemory {
                     update,
                 );
             }
+            if let Some(id) = trigger_id.as_deref() {
+                pending.trigger_receipts.insert(
+                    id.to_string(),
+                    TriggerReceipt {
+                        trigger_id: id.to_string(),
+                        actor_id: actor_id.clone(),
+                        request_sha256,
+                        recalled_turn: turn,
+                        recalled_game_time: now,
+                    },
+                );
+            }
         } else {
             for update in updates {
                 next.current.memory_usage.insert(
                     usage_key(&update.actor_id, update.source, &update.memory_id),
                     update,
+                );
+            }
+            if let Some(id) = trigger_id.as_deref() {
+                next.current.trigger_receipts.insert(
+                    id.to_string(),
+                    TriggerReceipt {
+                        trigger_id: id.to_string(),
+                        actor_id: actor_id.clone(),
+                        request_sha256,
+                        recalled_turn: turn,
+                        recalled_game_time: now,
+                    },
                 );
             }
         }
@@ -864,6 +1567,8 @@ impl GameMemory {
             reminders,
             step_reminders,
             usage_recorded,
+            trigger_id,
+            replayed: false,
         })
     }
 
@@ -986,6 +1691,102 @@ impl GameMemory {
     // ------------------------------------------------------------------
     // 承诺计划步骤与历史
     // ------------------------------------------------------------------
+
+    /// 用证据结算一条承诺 / 计划（Fulfilled / Broken / Cancelled / Expired）。
+    ///
+    /// Fulfilled / Broken 至少需要一条已提交或本回合更早缓冲的 Episode 证据；
+    /// 原因与证据同时写入历史，避免“关系 / 承诺变了但不知道为什么”。
+    pub fn settle_commitment(
+        &mut self,
+        commitment_id: &str,
+        status: CommitmentStatus,
+        reason: &str,
+        evidence_episode_ids: Vec<String>,
+    ) -> Result<Commitment> {
+        let pending = self.pending_turn()?.clone();
+        let id = commitment_id.trim();
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "承诺结算 reason 必须为非空字符串".into(),
+            ));
+        }
+        if status == CommitmentStatus::Open {
+            return Err(MemoryError::InvalidInput(
+                "settle_commitment 不能把承诺结算为 Open".into(),
+            ));
+        }
+        let mut evidence = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in evidence_episode_ids {
+            let episode_id = raw.trim();
+            if episode_id.is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "承诺结算证据不能包含空字符串".into(),
+                ));
+            }
+            if !seen.insert(episode_id.to_string()) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "承诺结算证据重复引用 `{episode_id}`"
+                )));
+            }
+            self.require_pending_episode(episode_id)?;
+            if self
+                .effective_episode_corrections()
+                .contains_key(episode_id)
+            {
+                return Err(MemoryError::InvalidInput(format!(
+                    "承诺结算不能引用已撤回 / 更正的 Episode `{episode_id}`"
+                )));
+            }
+            evidence.push(episode_id.to_string());
+        }
+        if matches!(
+            status,
+            CommitmentStatus::Fulfilled | CommitmentStatus::Broken
+        ) && evidence.is_empty()
+        {
+            return Err(MemoryError::InvalidInput(
+                "Fulfilled / Broken 结算至少需要一条 Episode 证据".into(),
+            ));
+        }
+        let mut commitment = self
+            .find_commitment_in_pending(&pending, id)
+            .ok_or_else(|| MemoryError::NotFound(format!("承诺 `{id}` 不存在")))?;
+        if commitment.status == status {
+            return Ok(commitment);
+        }
+        if commitment.status != CommitmentStatus::Open {
+            return Err(MemoryError::InvalidInput(format!(
+                "承诺 `{id}` 已处于 {:?}；请新建承诺而不是改写历史结算",
+                commitment.status
+            )));
+        }
+        let from_status = commitment.status;
+        commitment.status = status;
+        commitment.last_resolution_reason = Some(reason.to_string());
+        commitment.updated_turn = pending.turn_id;
+        let mut event = self.make_commitment_event(
+            id,
+            CommitmentEventKind::StatusChanged,
+            Some(from_status),
+            status,
+            Some(reason.to_string()),
+            Some(format!("settled:{reason}")),
+            pending.turn_id,
+            pending.game_time,
+        );
+        event.evidence_episode_ids = evidence;
+        let mut next = self.state.clone();
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        next_pending
+            .commitment_upserts
+            .insert(id.to_string(), commitment.clone());
+        next_pending.commitment_events.push(event);
+        self.write_state(&next)?;
+        self.state = next;
+        Ok(commitment)
+    }
 
     fn find_commitment_in_pending(
         &self,

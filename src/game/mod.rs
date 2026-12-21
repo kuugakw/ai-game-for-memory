@@ -27,7 +27,7 @@ use crate::util;
 pub use model::*;
 
 const GAME_FORMAT: &str = "agfm-game-memory";
-const GAME_VERSION: u32 = 2;
+const GAME_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SaveSlot {
@@ -69,6 +69,16 @@ struct PendingTurn {
     usage_upserts: BTreeMap<String, MemoryUsage>,
     #[serde(default)]
     event_receipts: BTreeMap<String, EventReceipt>,
+    #[serde(default)]
+    summary_revisions: BTreeMap<String, Vec<StorySummaryRevision>>,
+    #[serde(default)]
+    episode_corrections: BTreeMap<String, EpisodeCorrection>,
+    #[serde(default)]
+    trigger_receipts: BTreeMap<String, TriggerReceipt>,
+    #[serde(default)]
+    actor_suppressions: BTreeMap<String, ActorMemorySuppression>,
+    #[serde(default)]
+    actor_suppression_deletes: BTreeSet<String>,
     #[serde(default)]
     commit_started: bool,
 }
@@ -421,6 +431,11 @@ impl GameMemory {
             commitment_events: Vec::new(),
             usage_upserts: BTreeMap::new(),
             event_receipts: BTreeMap::new(),
+            summary_revisions: BTreeMap::new(),
+            episode_corrections: BTreeMap::new(),
+            trigger_receipts: BTreeMap::new(),
+            actor_suppressions: BTreeMap::new(),
+            actor_suppression_deletes: BTreeSet::new(),
             commit_started: false,
         });
         self.write_state(&next)?;
@@ -612,6 +627,23 @@ impl GameMemory {
         self.remember(request)
     }
 
+    /// 写入该角色自己持有的一条信念（card = 一个可独立真假的命题），强制 holder=该角色、
+    /// scope=其私有 scope。Character 模式只召回这类知识，不会把世界事实自动当作角色知识。
+    pub fn remember_belief(
+        &mut self,
+        actor_id: &str,
+        mut request: RememberRequest,
+    ) -> Result<String> {
+        let actor_id = actor_id.trim();
+        if !self.state.current.actors.contains_key(actor_id) {
+            return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
+        }
+        request.holder = Some(actor_id.to_string());
+        request.scope = Self::private_scope(actor_id);
+        request.verified = false;
+        self.remember(request)
+    }
+
     /// 缓冲一条 Episode；未设置 ID 时由游戏层生成稳定 ID。
     pub fn record_episode(&mut self, request: EpisodeRequest) -> Result<String> {
         let request = self.prepare_episode_request(request)?;
@@ -768,6 +800,11 @@ impl GameMemory {
         let commitment_events_applied = pending.commitment_events.len();
         let usage_updates_applied = pending.usage_upserts.len();
         let event_receipts_applied = pending.event_receipts.len();
+        let summary_revisions_applied: usize =
+            pending.summary_revisions.values().map(Vec::len).sum();
+        let episode_corrections_applied = pending.episode_corrections.len();
+        let trigger_receipts_applied = pending.trigger_receipts.len();
+        let actor_suppressions_applied = pending.actor_suppressions.len();
         next.current.commitments.extend(pending.commitment_upserts);
         for key in &pending.relationship_deletes {
             next.current.relationships.remove(key);
@@ -787,6 +824,25 @@ impl GameMemory {
             .extend(pending.commitment_events);
         next.current.memory_usage.extend(pending.usage_upserts);
         next.current.event_receipts.extend(pending.event_receipts);
+        for (summary_id, revisions) in pending.summary_revisions {
+            next.current
+                .summary_revisions
+                .entry(summary_id)
+                .or_default()
+                .extend(revisions);
+        }
+        next.current
+            .episode_corrections
+            .extend(pending.episode_corrections);
+        next.current
+            .trigger_receipts
+            .extend(pending.trigger_receipts);
+        for key in &pending.actor_suppression_deletes {
+            next.current.actor_suppressions.remove(key);
+        }
+        next.current
+            .actor_suppressions
+            .extend(pending.actor_suppressions);
         next.current.turn = pending.turn_id;
         next.current.game_time = pending.game_time;
         next.pending = None;
@@ -804,6 +860,10 @@ impl GameMemory {
             commitment_events_applied,
             usage_updates_applied,
             event_receipts_applied,
+            summary_revisions_applied,
+            episode_corrections_applied,
+            trigger_receipts_applied,
+            actor_suppressions_applied,
         })
     }
 
@@ -929,6 +989,23 @@ impl GameMemory {
                 )));
             }
         }
+        let mut known_to = BTreeSet::new();
+        for raw in request.known_to {
+            let actor_id = raw.trim();
+            if actor_id.is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "承诺 known_to 不能包含空字符串".into(),
+                ));
+            }
+            if !self.state.current.actors.contains_key(actor_id) {
+                return Err(MemoryError::NotFound(format!(
+                    "承诺知情人 `{actor_id}` 不存在"
+                )));
+            }
+            if actor_id != owner && counterparty.as_deref() != Some(actor_id) {
+                known_to.insert(actor_id.to_string());
+            }
+        }
         let made_at = request.made_at.unwrap_or(pending.game_time);
         if made_at > pending.game_time {
             return Err(MemoryError::InvalidInput(
@@ -972,6 +1049,8 @@ impl GameMemory {
             created_turn: pending.turn_id,
             updated_turn: pending.turn_id,
             steps,
+            known_to: known_to.into_iter().collect(),
+            last_resolution_reason: None,
         };
         let event = self.make_commitment_event(
             &commitment_id,
@@ -1250,6 +1329,7 @@ impl GameMemory {
             to_status,
             reason,
             detail,
+            evidence_episode_ids: Vec::new(),
             turn,
             game_time,
         }
@@ -1536,14 +1616,20 @@ impl GameMemory {
         let receipts = self.effective_receipts();
         let effective_commitments = self.effective_commitments();
         let effective_relationships = self.effective_relationships();
+        let episode_corrections = self.effective_episode_corrections();
+        let suppressions = self.effective_actor_suppressions();
+        let character_mode = options.mode == RecallMode::Character;
 
         let mut knowledge = if options.max_knowledge == 0 || query.is_empty() {
             Vec::new()
         } else {
-            let view = KnowledgeView::new()
-                .scopes(actor.accessible_scopes.iter().cloned())
-                .facts()
-                .holder(actor.actor_id.clone());
+            let mut view = KnowledgeView::new().scopes(actor.accessible_scopes.iter().cloned());
+            if character_mode {
+                // Character 模式只承认角色自己持有的信念，不把 holder=None 的世界事实当成知识。
+                view = view.holder(actor.actor_id.clone());
+            } else {
+                view = view.facts().holder(actor.actor_id.clone());
+            }
             let search = SearchOptions::default()
                 // 先多取候选，再应用角色使用强度后重新截断；否则一条原本排在第
                 // max_knowledge 之后的高强度记忆永远无法通过角色熟悉度进入上下文。
@@ -1568,12 +1654,19 @@ impl GameMemory {
                 .total_cmp(&left.score)
                 .then_with(|| left.doc_id.cmp(&right.doc_id))
         });
+        knowledge.retain(|hit| {
+            !suppressions.contains_key(&cognition::usage_key(
+                &actor.actor_id,
+                RecallSource::Knowledge,
+                &hit.doc_id,
+            ))
+        });
         knowledge.truncate(options.max_knowledge);
 
         let mut episodes: Vec<(EpisodeHit, f64, String)> = Vec::new();
         if options.max_episodes > 0 {
             let mut by_id: HashMap<String, (EpisodeHit, f64, String)> = HashMap::new();
-            if !options.observed_only {
+            if !character_mode && !options.observed_only {
                 for scope in &actor.accessible_scopes {
                     let search = EpisodeSearchOptions::default()
                         // 场景 / 亲历 / 观察 / 使用强度 boost 发生在合并后的全局排序；先拿到
@@ -1681,7 +1774,7 @@ impl GameMemory {
                     by_id.insert(episode_id, (hit, rank, why));
                 }
             }
-            if options.observed_only {
+            if character_mode || options.observed_only {
                 by_id.retain(|episode_id, _| {
                     observations.values().any(|observation| {
                         observation.actor_id == actor.actor_id
@@ -1690,6 +1783,13 @@ impl GameMemory {
                     })
                 });
             }
+            by_id.retain(|episode_id, _| {
+                !suppressions.contains_key(&cognition::usage_key(
+                    &actor.actor_id,
+                    RecallSource::Episode,
+                    episode_id,
+                )) && !episode_corrections.contains_key(episode_id)
+            });
             episodes = by_id.into_values().collect();
             let sequence = |episode_id: &str| {
                 receipts
@@ -1749,7 +1849,20 @@ impl GameMemory {
             let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
             let planning = options.intent == RecallIntent::Planning;
             for commitment in effective_commitments.values() {
-                if !Self::actor_has_scope(actor, &commitment.scope) {
+                let audience = if character_mode {
+                    commitment.owner == actor.actor_id
+                        || commitment.counterparty.as_deref() == Some(actor.actor_id.as_str())
+                        || commitment.known_to.iter().any(|id| id == &actor.actor_id)
+                } else {
+                    Self::actor_has_scope(actor, &commitment.scope)
+                };
+                if !audience
+                    || suppressions.contains_key(&cognition::usage_key(
+                        &actor.actor_id,
+                        RecallSource::Commitment,
+                        &commitment.commitment_id,
+                    ))
+                {
                     continue;
                 }
                 if !include_closed && commitment.status != CommitmentStatus::Open {
@@ -1834,13 +1947,51 @@ impl GameMemory {
                 })
                 .then_with(|| left.to.cmp(&right.to))
         });
+        relationships.retain(|relationship| {
+            !suppressions.contains_key(&cognition::usage_key(
+                &actor.actor_id,
+                RecallSource::Relationship,
+                &format!("{}->{}", relationship.from, relationship.to),
+            ))
+        });
         relationships.truncate(options.max_relationships);
 
         let mut summaries: Vec<(StorySummary, f64)> = Vec::new();
         if options.max_summaries > 0 {
             let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
             for summary in effective_summaries.values() {
-                if !Self::actor_has_scope(actor, &summary.scope) || !summary.is_effective(now) {
+                let audience = if character_mode {
+                    Self::actor_has_scope(actor, &summary.scope)
+                        && summary.visible_to.iter().any(|id| id == &actor.actor_id)
+                } else {
+                    Self::actor_has_scope(actor, &summary.scope)
+                };
+                let evidence_visible = !character_mode
+                    || summary.episode_ids.iter().all(|episode_id| {
+                        let scope = self.effective_episode_scope(episode_id);
+                        scope.as_deref().is_some_and(|scope| {
+                            Self::actor_has_scope(actor, scope)
+                                || cognition::best_observation(
+                                    &observations,
+                                    &actor.actor_id,
+                                    episode_id,
+                                )
+                                .is_some()
+                        })
+                    });
+                if !audience
+                    || !evidence_visible
+                    || suppressions.contains_key(&cognition::usage_key(
+                        &actor.actor_id,
+                        RecallSource::Summary,
+                        &summary.summary_id,
+                    ))
+                    || summary
+                        .episode_ids
+                        .iter()
+                        .any(|id| episode_corrections.contains_key(id))
+                    || !summary.is_effective(now)
+                {
                     continue;
                 }
                 let rank = if query.is_empty() {
@@ -2130,6 +2281,7 @@ impl GameMemory {
                     to_status: CommitmentStatus::Expired,
                     reason: Some("due_at 已早于当前游戏时间".into()),
                     detail: Some("maintain:expired".into()),
+                    evidence_episode_ids: Vec::new(),
                     turn,
                     game_time,
                 });
@@ -2884,6 +3036,14 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
                 .as_ref()
                 .is_some_and(|actor| !snapshot.actors.contains_key(actor))
             || commitment
+                .known_to
+                .iter()
+                .any(|actor| !snapshot.actors.contains_key(actor))
+            || commitment
+                .last_resolution_reason
+                .as_deref()
+                .is_some_and(|reason| reason.trim().is_empty())
+            || commitment
                 .due_at
                 .is_some_and(|due| due < commitment.made_at_game_time)
         {
@@ -2959,6 +3119,15 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
                 .episode_ids
                 .iter()
                 .any(|item| item.trim().is_empty())
+            || summary
+                .visible_to
+                .iter()
+                .any(|actor| !snapshot.actors.contains_key(actor))
+            || {
+                let unique_visible: BTreeSet<&str> =
+                    summary.visible_to.iter().map(String::as_str).collect();
+                unique_visible.len() != summary.visible_to.len()
+            }
             || matches!((summary.valid_from, summary.valid_until), (Some(from), Some(until)) if from > until)
             || summary.created_turn == 0
             || summary.updated_turn < summary.created_turn
@@ -3007,6 +3176,18 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
         if event.event_id.trim().is_empty()
             || event.commitment_id.trim().is_empty()
             || event.from_status.is_none() && event.kind != CommitmentEventKind::Created
+            || event
+                .evidence_episode_ids
+                .iter()
+                .any(|id| id.trim().is_empty())
+            || {
+                let unique: BTreeSet<&str> = event
+                    .evidence_episode_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                unique.len() != event.evidence_episode_ids.len()
+            }
             || event.turn > snapshot.turn
             || event.game_time > snapshot.game_time
         {
@@ -3066,6 +3247,77 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
             ));
         }
     }
+    for (id, correction) in &snapshot.episode_corrections {
+        if correction.episode_id != *id
+            || correction.reason.trim().is_empty()
+            || correction.superseded_by.as_deref() == Some(id.as_str())
+            || correction.turn > snapshot.turn
+            || correction.game_time > snapshot.game_time
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的 Episode 更正记录 `{id}` 不合法"
+            )));
+        }
+    }
+    for (id, revisions) in &snapshot.summary_revisions {
+        if !snapshot.summaries.contains_key(id) {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的摘要历史引用了不存在的摘要 `{id}`"
+            )));
+        }
+        let mut last_revision = 0;
+        for revision in revisions {
+            let item = &revision.summary;
+            if item.summary_id != *id
+                || item.revision == 0
+                || item.revision < last_revision
+                || item.revision > snapshot.summaries[id].revision
+                || revision.recorded_turn == 0
+                || revision.recorded_turn > snapshot.turn
+                || revision.recorded_game_time > snapshot.game_time
+            {
+                return Err(MemoryError::Corrupt(format!(
+                    "game 状态中的摘要 `{id}` 历史版本不合法"
+                )));
+            }
+            last_revision = item.revision;
+        }
+    }
+    for (id, receipt) in &snapshot.trigger_receipts {
+        if receipt.trigger_id != *id
+            || receipt.actor_id.trim().is_empty()
+            || !snapshot.actors.contains_key(&receipt.actor_id)
+            || receipt.request_sha256.len() != 64
+            || !receipt
+                .request_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || receipt.recalled_turn > snapshot.turn
+            || receipt.recalled_game_time > snapshot.game_time
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的触发回执 `{id}` 不合法"
+            )));
+        }
+    }
+    for (key, suppression) in &snapshot.actor_suppressions {
+        if *key
+            != cognition::usage_key(
+                &suppression.actor_id,
+                suppression.source,
+                &suppression.memory_id,
+            )
+            || !snapshot.actors.contains_key(&suppression.actor_id)
+            || suppression.memory_id.trim().is_empty()
+            || suppression.reason.trim().is_empty()
+            || suppression.turn > snapshot.turn
+            || suppression.game_time > snapshot.game_time
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的角色遗忘记录 `{key}` 不合法"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -3075,7 +3327,7 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
             "game 状态 format 不是 {GAME_FORMAT}"
         )));
     }
-    if state.version != 1 && state.version != GAME_VERSION {
+    if state.version == 0 || state.version > GAME_VERSION {
         return Err(MemoryError::UnsupportedFormat(format!(
             "game 状态 version={}，当前支持 {GAME_VERSION}",
             state.version
@@ -3137,6 +3389,25 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
         projected
             .event_receipts
             .extend(pending.event_receipts.clone());
+        for (summary_id, revisions) in &pending.summary_revisions {
+            projected
+                .summary_revisions
+                .entry(summary_id.clone())
+                .or_default()
+                .extend(revisions.clone());
+        }
+        projected
+            .episode_corrections
+            .extend(pending.episode_corrections.clone());
+        projected
+            .trigger_receipts
+            .extend(pending.trigger_receipts.clone());
+        for key in &pending.actor_suppression_deletes {
+            projected.actor_suppressions.remove(key);
+        }
+        projected
+            .actor_suppressions
+            .extend(pending.actor_suppressions.clone());
         projected.turn = pending.turn_id;
         projected.game_time = pending.game_time;
         validate_snapshot(&projected)
@@ -3204,7 +3475,7 @@ mod tests {
         let bundle = game
             .recall_for(
                 "alice",
-                &RecallOptions::new("moon key").intent(RecallIntent::Planning),
+                &RecallOptions::world("moon key").intent(RecallIntent::Planning),
             )
             .unwrap();
         assert_eq!(bundle.episodes.len(), 1);
@@ -3252,7 +3523,7 @@ mod tests {
         assert_eq!(game.info().active_save_id.as_deref(), Some("slot"));
         assert!(game.state.pending_load.is_none());
         let bundle = game
-            .recall_for("alice", &RecallOptions::new("bridge"))
+            .recall_for("alice", &RecallOptions::world("bridge"))
             .unwrap();
         assert_eq!(bundle.knowledge.len(), 1);
         assert_eq!(bundle.knowledge[0].doc_id, "bridge_before");

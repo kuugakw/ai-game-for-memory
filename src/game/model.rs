@@ -91,6 +91,18 @@ pub enum RecallIntent {
     Reflection,
 }
 
+/// 召回的角色认知边界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallMode {
+    /// 角色认知：知识只取该角色持有的信念，Episode 只取 Active 观察，承诺按参与者 /
+    /// known_to，摘要按 visible_to，绝不把 `world` scope 的客观事实自动算作角色知识。
+    #[default]
+    Character,
+    /// 兼容 v0.4 的世界 / scope 视图：知识含客观事实，Episode 按 scope OR 观察。
+    World,
+}
+
 /// 一次角色召回请求。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallOptions {
@@ -100,6 +112,9 @@ pub struct RecallOptions {
     pub scene_id: Option<String>,
     /// 召回意图。
     pub intent: RecallIntent,
+    /// 认知边界；默认 Character。v0.4 的 scope 世界视图请显式 `.mode(RecallMode::World)`。
+    #[serde(default)]
+    pub mode: RecallMode,
     /// 最多返回知识数。
     pub max_knowledge: usize,
     /// 最多返回 Episode 数。
@@ -135,6 +150,7 @@ impl Default for RecallOptions {
             query: String::new(),
             scene_id: None,
             intent: RecallIntent::Auto,
+            mode: RecallMode::Character,
             max_knowledge: 5,
             max_episodes: 5,
             max_commitments: 5,
@@ -154,6 +170,20 @@ impl RecallOptions {
             query: query.into(),
             ..Self::default()
         }
+    }
+
+    /// v0.4 兼容的世界 / scope 视图；显式选择才返回 holder=None 的客观事实与 scope 内 Episode。
+    pub fn world(query: impl Into<String>) -> Self {
+        Self {
+            mode: RecallMode::World,
+            ..Self::new(query)
+        }
+    }
+
+    /// 设置认知边界。
+    pub fn mode(mut self, mode: RecallMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// 指定场景；不会自动创建场景。
@@ -548,6 +578,9 @@ pub struct CommitmentRequest {
     /// 计划步骤；初始均 Pending，同一承诺内 step_id 必须唯一。
     #[serde(default)]
     pub steps: Vec<CommitmentStepRequest>,
+    /// 除 owner / counterparty 外，明确知道此承诺的角色；Character 模式只向这些人召回。
+    #[serde(default)]
+    pub known_to: Vec<String>,
 }
 
 impl CommitmentRequest {
@@ -563,6 +596,7 @@ impl CommitmentRequest {
             made_at: None,
             due_at: None,
             steps: Vec::new(),
+            known_to: Vec::new(),
         }
     }
 
@@ -608,6 +642,16 @@ impl CommitmentRequest {
         I: IntoIterator<Item = CommitmentStepRequest>,
     {
         self.steps.extend(steps);
+        self
+    }
+
+    /// 指定额外知情人（owner / counterparty 始终可见）。
+    pub fn known_to<I, S>(mut self, actors: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.known_to.extend(actors.into_iter().map(Into::into));
         self
     }
 }
@@ -696,6 +740,12 @@ pub struct Commitment {
     /// 有序计划步骤；旧数据缺省为空。
     #[serde(default)]
     pub steps: Vec<CommitmentStep>,
+    /// 除 owner / counterparty 外明确知情的角色。
+    #[serde(default)]
+    pub known_to: Vec<String>,
+    /// 最近一次证据化结算的原因（Fulfilled / Broken / Cancelled）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_resolution_reason: Option<String>,
 }
 
 /// 角色对另一角色的三维态度。
@@ -915,6 +965,9 @@ pub struct CommitmentEvent {
     pub reason: Option<String>,
     /// 变更细节（例如步骤 ID / 新到期时间）。
     pub detail: Option<String>,
+    /// 支持本次状态变化的已提交 / 本回合缓冲 Episode 证据。
+    #[serde(default)]
+    pub evidence_episode_ids: Vec<String>,
     /// 发生回合。
     pub turn: u64,
     /// 发生游戏时间。
@@ -985,6 +1038,18 @@ pub struct TurnCommitReport {
     /// 新增的幂等事件回执数。
     #[serde(default)]
     pub event_receipts_applied: usize,
+    /// 新增的摘要历史快照数。
+    #[serde(default)]
+    pub summary_revisions_applied: usize,
+    /// 新增的 Episode 撤回 / 更正记录数。
+    #[serde(default)]
+    pub episode_corrections_applied: usize,
+    /// 新增的触发幂等回执数。
+    #[serde(default)]
+    pub trigger_receipts_applied: usize,
+    /// 新增的角色级遗忘 / 屏蔽数。
+    #[serde(default)]
+    pub actor_suppressions_applied: usize,
 }
 
 /// 由宿主显式触发的游戏时间整理策略。
@@ -1251,6 +1316,9 @@ pub struct StorySummaryRequest {
     pub valid_from: Option<i64>,
     /// 摘要有效结束游戏时间（含）。
     pub valid_until: Option<i64>,
+    /// 明确能读到这份摘要的角色。留空时按 scope 的当前角色集合自动推导并固化。
+    #[serde(default)]
+    pub visible_to: Vec<String>,
 }
 
 impl StorySummaryRequest {
@@ -1272,6 +1340,7 @@ impl StorySummaryRequest {
             tags: Vec::new(),
             valid_from: None,
             valid_until: None,
+            visible_to: Vec::new(),
         }
     }
 
@@ -1303,6 +1372,16 @@ impl StorySummaryRequest {
     pub fn valid_range(mut self, from: Option<i64>, until: Option<i64>) -> Self {
         self.valid_from = from;
         self.valid_until = until;
+        self
+    }
+
+    /// 指定能读到摘要的角色；每个读者都必须能通过 scope / Active 观察看到所有证据。
+    pub fn visible_to<I, S>(mut self, actors: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.visible_to.extend(actors.into_iter().map(Into::into));
         self
     }
 }
@@ -1346,6 +1425,20 @@ pub struct StorySummary {
     pub created_game_time: i64,
     /// 最近更新游戏时间。
     pub updated_game_time: i64,
+    /// 明确读者；空值表示 v0.4 旧摘要，只在 World 模式按 scope 可见。
+    #[serde(default)]
+    pub visible_to: Vec<String>,
+}
+
+/// 摘要某个修订版本的不可变快照，供回看角色过去相信过什么。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorySummaryRevision {
+    /// 当时完整的摘要（含状态、证据、读者等）。
+    pub summary: StorySummary,
+    /// 快照写入回合。
+    pub recorded_turn: u64,
+    /// 快照写入游戏时间。
+    pub recorded_game_time: i64,
 }
 
 impl StorySummary {
@@ -1372,17 +1465,29 @@ pub struct MemoryUsage {
     pub last_recalled_turn: u64,
     /// 最近一次触发召回的游戏时间。
     pub last_recalled_game_time: i64,
+    /// 宿主确认“实际用到了”的次数。
+    #[serde(default)]
+    pub used_count: u32,
+    /// 宿主确认“被返回但不应采用 / 无关”的次数。
+    #[serde(default)]
+    pub ignored_count: u32,
 }
 
 impl MemoryUsage {
-    /// 推算到 `current_turn` 的使用强度：`ln(1+次数) × 0.5^(回合年龄/8)`。
+    /// 推算到 `current_turn` 的使用强度。实际使用权重高于被返回，明确忽略会降权：
+    /// `ln(1 + recall_count + 2*used_count) × 0.5^(age/8) × clamp(1 + 0.15*used - 0.10*ignored, 0.25, 4)`。
     pub fn strength(&self, current_turn: u64) -> f32 {
         if self.recall_count == 0 {
             return 0.0;
         }
         let age = current_turn.saturating_sub(self.last_recalled_turn) as f32;
         let recency = 0.5_f32.powf(age / 8.0);
-        (self.recall_count as f32).ln_1p() * recency
+        let evidence = self
+            .recall_count
+            .saturating_add(self.used_count.saturating_mul(2)) as f32;
+        let feedback = (1.0 + 0.15 * self.used_count as f32 - 0.10 * self.ignored_count as f32)
+            .clamp(0.25, 4.0);
+        evidence.ln_1p() * recency * feedback
     }
 }
 
@@ -1417,6 +1522,9 @@ pub struct TriggerRecallRequest {
     pub due_window: i64,
     /// 具体召回选项。
     pub options: RecallOptions,
+    /// 可选调用方幂等键；同键同请求重放不再增加使用次数，同键异请求拒绝。
+    #[serde(default)]
+    pub trigger_id: Option<String>,
 }
 
 impl TriggerRecallRequest {
@@ -1428,6 +1536,7 @@ impl TriggerRecallRequest {
             cue: None,
             due_window: 0,
             options: RecallOptions::default(),
+            trigger_id: None,
         }
     }
 
@@ -1448,6 +1557,12 @@ impl TriggerRecallRequest {
         self.options = options;
         self
     }
+
+    /// 设置调用方触发幂等键。
+    pub fn id(mut self, trigger_id: impl Into<String>) -> Self {
+        self.trigger_id = Some(trigger_id.into());
+        self
+    }
 }
 
 /// 一次触发式召回的结果。
@@ -1463,6 +1578,85 @@ pub struct TriggeredRecall {
     pub step_reminders: Vec<CommitmentStepReminder>,
     /// 本次新写入的角色使用记录数。
     pub usage_recorded: usize,
+    /// 幂等键；未指定为 None。
+    pub trigger_id: Option<String>,
+    /// `true` 表示命中旧触发回执，本次未增加使用强度。
+    pub replayed: bool,
+}
+
+/// 触发召回的幂等回执；只保存请求绑定与时间，不复制整份召回结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerReceipt {
+    /// 调用方触发 ID。
+    pub trigger_id: String,
+    /// 被召回角色。
+    pub actor_id: String,
+    /// 规范化请求的 SHA-256。
+    pub request_sha256: String,
+    /// 首次触发回合。
+    pub recalled_turn: u64,
+    /// 首次触发游戏时间。
+    pub recalled_game_time: i64,
+}
+
+/// 宿主对一条已返回记忆的实际使用反馈。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryFeedback {
+    /// 角色确实在回答 / 决策中使用了它。
+    Used,
+    /// 被返回但不相关 / 不应采用。
+    Ignored,
+}
+
+/// 一条 Episode 的事实性撤回 / 更正；Episode 本体仍保留用于审计。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeCorrection {
+    /// 被撤回 / 更正的 Episode ID。
+    pub episode_id: String,
+    /// 是否用新事件替代。
+    pub superseded_by: Option<String>,
+    /// 原因。
+    pub reason: String,
+    /// 操作回合。
+    pub turn: u64,
+    /// 操作游戏时间。
+    pub game_time: i64,
+}
+
+/// 角色级的明确遗忘 / 屏蔽；不删共享存储，只对指定角色隐藏并停止加权。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorMemorySuppression {
+    /// 遗忘该记忆的角色。
+    pub actor_id: String,
+    /// 记忆来源。
+    pub source: RecallSource,
+    /// 记忆对象 ID。
+    pub memory_id: String,
+    /// 遗忘原因。
+    pub reason: String,
+    /// 操作回合。
+    pub turn: u64,
+    /// 操作游戏时间。
+    pub game_time: i64,
+}
+
+/// 游戏层一致性审计发现；审计只读，不自动修改记忆。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameAuditIssue {
+    /// 机器可读问题类别。
+    pub code: String,
+    /// 面向作者的说明。
+    pub message: String,
+    /// 相关对象 ID。
+    pub memory_ids: Vec<String>,
+}
+
+/// 游戏层一致性审计结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameAuditReport {
+    /// 发现的问题；空表示主要一致性检查通过，不代表内容真实。
+    pub issues: Vec<GameAuditIssue>,
 }
 
 /// 一条计划步骤到期提醒。
@@ -1579,4 +1773,16 @@ pub(crate) struct GameSnapshot {
     pub(crate) memory_usage: BTreeMap<String, MemoryUsage>,
     #[serde(default)]
     pub(crate) event_receipts: BTreeMap<String, EventReceipt>,
+    /// 每个摘要 ID 的历史修订快照。
+    #[serde(default)]
+    pub(crate) summary_revisions: BTreeMap<String, Vec<StorySummaryRevision>>,
+    /// Episode 的撤回 / 更正标记。
+    #[serde(default)]
+    pub(crate) episode_corrections: BTreeMap<String, EpisodeCorrection>,
+    /// 触发召回幂等回执。
+    #[serde(default)]
+    pub(crate) trigger_receipts: BTreeMap<String, TriggerReceipt>,
+    /// 角色级明确遗忘 / 屏蔽。
+    #[serde(default)]
+    pub(crate) actor_suppressions: BTreeMap<String, ActorMemorySuppression>,
 }

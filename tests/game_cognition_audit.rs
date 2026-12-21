@@ -1,4 +1,4 @@
-use std::fs;
+﻿use std::fs;
 
 use ai_game_for_memory::{
     CommitmentKind, CommitmentRequest, EpisodeRequest, EventIngestRequest, GameMemory, MemoryError,
@@ -95,7 +95,7 @@ fn observed_only_matches_participants_and_active_observations_are_unique() {
     game.commit_turn().unwrap();
 
     // participants 也是 Episode 检索字段；observed_only 不能丢掉仅由参与者命中的事件。
-    let participant_query = RecallOptions::new("carol").observed_only(true);
+    let participant_query = RecallOptions::world("carol").observed_only(true);
     let found = game.recall_for("alice", &participant_query).unwrap();
     assert_eq!(found.episodes.len(), 1);
     assert_eq!(found.episodes[0].episode.episode_id, "evt_lamp");
@@ -164,7 +164,7 @@ fn pending_recall_uses_effective_turn_time_commitments_relationships_and_usage_a
     game.trigger_recall(
         TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
             .cue("灯塔")
-            .options(RecallOptions::new("灯塔")),
+            .options(RecallOptions::world("灯塔")),
     )
     .unwrap();
 
@@ -186,7 +186,7 @@ fn pending_recall_uses_effective_turn_time_commitments_relationships_and_usage_a
     .unwrap();
 
     let before = game
-        .recall_for("alice", &RecallOptions::new("灯塔"))
+        .recall_for("alice", &RecallOptions::world("灯塔"))
         .unwrap();
     assert_eq!(before.game_time, 20);
     assert_eq!(before.intent, ai_game_for_memory::RecallIntent::Auto);
@@ -218,7 +218,7 @@ fn pending_recall_uses_effective_turn_time_commitments_relationships_and_usage_a
         .trigger_recall(
             TriggerRecallRequest::new("alice", RecallTriggerKind::CommitmentDue)
                 .due_window(1)
-                .options(RecallOptions::new("灯塔")),
+                .options(RecallOptions::world("灯塔")),
         )
         .unwrap();
     assert_eq!(triggered.bundle.game_time, 20);
@@ -231,7 +231,7 @@ fn pending_recall_uses_effective_turn_time_commitments_relationships_and_usage_a
         .iter()
         .any(|item| item.commitment_id == "cm_new"));
     let pending_after_trigger_reason = game
-        .recall_for("alice", &RecallOptions::new("灯塔"))
+        .recall_for("alice", &RecallOptions::world("灯塔"))
         .unwrap()
         .explanations
         .into_iter()
@@ -241,7 +241,7 @@ fn pending_recall_uses_effective_turn_time_commitments_relationships_and_usage_a
     game.commit_turn().unwrap();
 
     let after = game
-        .recall_for("alice", &RecallOptions::new("灯塔"))
+        .recall_for("alice", &RecallOptions::world("灯塔"))
         .unwrap();
     assert_eq!(after.game_time, 20);
     assert!(after

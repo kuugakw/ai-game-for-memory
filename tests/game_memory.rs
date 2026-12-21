@@ -78,7 +78,7 @@ fn actor_scopes_and_beliefs_are_enforced_in_recall_and_prompt() {
     game.commit_turn().unwrap();
 
     let alice_key = game
-        .recall_for("alice", &RecallOptions::new("silver key"))
+        .recall_for("alice", &RecallOptions::world("silver key"))
         .unwrap();
     assert!(!knowledge_ids(&alice_key).contains(&"alice_belief"));
     assert!(alice_key.knowledge.iter().any(|hit| {
@@ -95,7 +95,7 @@ fn actor_scopes_and_beliefs_are_enforced_in_recall_and_prompt() {
         .contains("The east gate opens at dawn"));
 
     let bob_key = game
-        .recall_for("bob", &RecallOptions::new("silver key"))
+        .recall_for("bob", &RecallOptions::world("silver key"))
         .unwrap();
     assert!(bob_key
         .knowledge
@@ -107,7 +107,7 @@ fn actor_scopes_and_beliefs_are_enforced_in_recall_and_prompt() {
         .contains("Alice hides the silver key"));
 
     let alice_belief = game
-        .recall_for("alice", &RecallOptions::new("duke"))
+        .recall_for("alice", &RecallOptions::world("duke"))
         .unwrap();
     assert_eq!(knowledge_ids(&alice_belief), vec!["alice_belief"]);
     let alice_prompt = alice_belief.render_prompt(512);
@@ -115,7 +115,9 @@ fn actor_scopes_and_beliefs_are_enforced_in_recall_and_prompt() {
     assert!(alice_prompt.text.contains("alice 的信念"));
     assert!(!alice_prompt.text.contains("Bob is a blacksmith"));
 
-    let bob_belief = game.recall_for("bob", &RecallOptions::new("duke")).unwrap();
+    let bob_belief = game
+        .recall_for("bob", &RecallOptions::world("duke"))
+        .unwrap();
     assert_eq!(knowledge_ids(&bob_belief), vec!["bob_belief"]);
     assert!(!bob_belief
         .render_prompt(512)
@@ -125,7 +127,7 @@ fn actor_scopes_and_beliefs_are_enforced_in_recall_and_prompt() {
     let planning = game
         .recall_for(
             "alice",
-            &RecallOptions::new("silver key").intent(RecallIntent::Planning),
+            &RecallOptions::world("silver key").intent(RecallIntent::Planning),
         )
         .unwrap();
     assert_eq!(planning.commitments.len(), 1);
@@ -168,11 +170,11 @@ fn extra_scopes_can_be_granted_and_revoked_for_shared_episodes() {
     game.commit_turn().unwrap();
 
     let alice = game
-        .recall_for("alice", &RecallOptions::new("heist"))
+        .recall_for("alice", &RecallOptions::world("heist"))
         .unwrap();
     assert_eq!(episode_ids(&alice), vec!["ep_heist"]);
     let bob = game
-        .recall_for("bob", &RecallOptions::new("heist"))
+        .recall_for("bob", &RecallOptions::world("heist"))
         .unwrap();
     assert_eq!(episode_ids(&bob), vec!["ep_heist"]);
     assert!(bob
@@ -180,13 +182,13 @@ fn extra_scopes_can_be_granted_and_revoked_for_shared_episodes() {
         .iter()
         .any(|item| item.reason.contains("亲历")));
     let carol = game
-        .recall_for("carol", &RecallOptions::new("heist"))
+        .recall_for("carol", &RecallOptions::world("heist"))
         .unwrap();
     assert!(carol.episodes.is_empty());
 
     game.revoke_scope("bob", "group:party").unwrap();
     assert!(game
-        .recall_for("bob", &RecallOptions::new("heist"))
+        .recall_for("bob", &RecallOptions::world("heist"))
         .unwrap()
         .episodes
         .is_empty());
@@ -224,12 +226,12 @@ fn pending_turn_survives_restart_and_discard_leaves_hub_untouched() {
         assert!(!info.commit_started);
         assert!(game.commitments(None).is_empty());
         assert!(game
-            .recall_for("alice", &RecallOptions::new("silver key"))
+            .recall_for("alice", &RecallOptions::world("silver key"))
             .unwrap()
             .knowledge
             .is_empty());
         assert!(game
-            .recall_for("alice", &RecallOptions::new("silver key"))
+            .recall_for("alice", &RecallOptions::world("silver key"))
             .unwrap()
             .episodes
             .is_empty());
@@ -259,7 +261,7 @@ fn pending_turn_survives_restart_and_discard_leaves_hub_untouched() {
     drop(game);
     let mut game = GameMemory::open(dir.path()).unwrap();
     let bob_bundle = game
-        .recall_for("alice", &RecallOptions::new("silver key"))
+        .recall_for("alice", &RecallOptions::world("silver key"))
         .unwrap();
     assert_eq!(knowledge_ids(&bob_bundle).len(), 1);
     assert_eq!(episode_ids(&bob_bundle), vec!["ep_pending"]);
@@ -273,7 +275,7 @@ fn pending_turn_survives_restart_and_discard_leaves_hub_untouched() {
     assert!(game.pending_turn_info().is_none());
     assert_eq!(game.info().turn, 1);
     assert!(game
-        .recall_for("alice", &RecallOptions::new("alternate outcome"))
+        .recall_for("alice", &RecallOptions::world("alternate outcome"))
         .unwrap()
         .episodes
         .is_empty());
@@ -345,7 +347,7 @@ fn game_save_and_load_bind_hub_memory_with_game_snapshot() {
     assert_eq!(game.info().turn, 2);
     assert_eq!(game.commitments(Some(CommitmentStatus::Fulfilled)).len(), 1);
     assert!(game
-        .recall_for("alice", &RecallOptions::new("bridge"))
+        .recall_for("alice", &RecallOptions::world("bridge"))
         .unwrap()
         .episodes
         .iter()
@@ -362,7 +364,7 @@ fn game_save_and_load_bind_hub_memory_with_game_snapshot() {
     assert_eq!(game.info().active_save_id.as_deref(), Some("slot_one"));
     assert_eq!(game.current_scene().unwrap().scene_id, "tavern");
     let restored = game
-        .recall_for("alice", &RecallOptions::new("bridge"))
+        .recall_for("alice", &RecallOptions::world("bridge"))
         .unwrap();
     assert!(restored
         .episodes
@@ -391,7 +393,7 @@ fn game_save_and_load_bind_hub_memory_with_game_snapshot() {
     assert_eq!(safety_loaded.turn, 2);
     assert_eq!(safety_loaded.game_time, 20);
     assert!(game
-        .recall_for("alice", &RecallOptions::new("repaired"))
+        .recall_for("alice", &RecallOptions::world("repaired"))
         .unwrap()
         .episodes
         .iter()
@@ -404,7 +406,7 @@ fn game_save_and_load_bind_hub_memory_with_game_snapshot() {
     assert_eq!(reopened.info().turn, 1);
     assert_eq!(reopened.current_scene().unwrap().scene_id, "tavern");
     assert!(reopened
-        .recall_for("alice", &RecallOptions::new("repaired"))
+        .recall_for("alice", &RecallOptions::world("repaired"))
         .unwrap()
         .episodes
         .is_empty());
@@ -453,7 +455,7 @@ fn maintenance_expires_due_promises_and_can_consolidate_episode() {
     let bundle = game
         .recall_for(
             "bob",
-            &RecallOptions::new("silver key").intent(RecallIntent::Planning),
+            &RecallOptions::world("silver key").intent(RecallIntent::Planning),
         )
         .unwrap();
     assert!(bundle.commitments.is_empty());
@@ -503,7 +505,7 @@ fn invalid_game_writes_are_rejected_before_they_can_partially_commit() {
         TurnMemoryOutcome::NeedsConfirmation
     );
     assert!(game
-        .recall_for("alice", &RecallOptions::new("south gate"))
+        .recall_for("alice", &RecallOptions::world("south gate"))
         .unwrap()
         .knowledge
         .iter()
@@ -530,13 +532,13 @@ fn unverified_statements_are_not_called_facts_and_confirmation_is_persisted() {
     game.commit_turn().unwrap();
 
     let before = game
-        .recall_for("bob", &RecallOptions::new("northern gate"))
+        .recall_for("bob", &RecallOptions::world("northern gate"))
         .unwrap()
         .render_prompt(512);
     assert!(before.text.contains("未确认陈述（不等于客观事实）"));
     assert!(!before.text.contains("已确认的客观事实"));
     let explanation = game
-        .recall_for("bob", &RecallOptions::new("northern gate"))
+        .recall_for("bob", &RecallOptions::world("northern gate"))
         .unwrap()
         .explanations
         .into_iter()
@@ -547,7 +549,7 @@ fn unverified_statements_are_not_called_facts_and_confirmation_is_persisted() {
     let confirmed = game.host_confirm_knowledge("gate_rumor").unwrap();
     assert!(confirmed.verified);
     let after = game
-        .recall_for("bob", &RecallOptions::new("northern gate"))
+        .recall_for("bob", &RecallOptions::world("northern gate"))
         .unwrap()
         .render_prompt(512);
     assert!(after.text.contains("已确认的客观事实"));
@@ -556,7 +558,7 @@ fn unverified_statements_are_not_called_facts_and_confirmation_is_persisted() {
     // 这是可信宿主确认“卡片被审查过”，不是 NPC 给自己背书；信念仍按可能不可靠渲染。
     assert!(game.host_confirm_knowledge("alice_suspects").is_ok());
     let belief_prompt = game
-        .recall_for("alice", &RecallOptions::new("steward"))
+        .recall_for("alice", &RecallOptions::world("steward"))
         .unwrap()
         .render_prompt(512);
     assert!(belief_prompt.text.contains("alice 的信念（可能不可靠）"));
@@ -565,7 +567,7 @@ fn unverified_statements_are_not_called_facts_and_confirmation_is_persisted() {
     let mut reopened = GameMemory::open(dir.path()).unwrap();
     assert!(
         reopened
-            .recall_for("bob", &RecallOptions::new("northern gate"))
+            .recall_for("bob", &RecallOptions::world("northern gate"))
             .unwrap()
             .knowledge
             .iter()
@@ -678,7 +680,7 @@ fn failed_load_clears_intent_and_keeps_game_memory_usable() {
     assert_eq!(game.info().turn, 1);
     assert_eq!(game.info().active_save_id, None);
     assert_eq!(
-        game.recall_for("alice", &RecallOptions::new("west bridge"))
+        game.recall_for("alice", &RecallOptions::world("west bridge"))
             .unwrap()
             .knowledge
             .len(),
@@ -749,7 +751,7 @@ fn future_episode_is_rejected_before_it_can_hide_behind_game_time() {
     let report = game.commit_turn().unwrap();
     assert_eq!(report.memory.len(), 1);
     assert!(game
-        .recall_for("alice", &RecallOptions::new("happened before"))
+        .recall_for("alice", &RecallOptions::world("happened before"))
         .unwrap()
         .episodes
         .iter()
@@ -783,7 +785,7 @@ fn buffer_rejects_confirm_overwrite_that_would_duplicate_target_perspective() {
     assert_eq!(game.pending_turn_info().unwrap().memory_operations, 0);
     assert!(game.discard_turn().unwrap());
     assert_eq!(
-        game.recall_for("alice", &RecallOptions::new("alpha"))
+        game.recall_for("alice", &RecallOptions::world("alpha"))
             .unwrap()
             .knowledge
             .iter()
@@ -823,7 +825,7 @@ fn scene_and_participation_boost_can_win_after_global_reranking() {
     let bundle = game
         .recall_for(
             "alice",
-            &RecallOptions::new("lantern glows").max_episodes(1),
+            &RecallOptions::world("lantern glows").max_episodes(1),
         )
         .unwrap();
     assert_eq!(bundle.episodes.len(), 1);
@@ -897,7 +899,7 @@ fn sequential_confirm_projection_is_validated_before_commit_started() {
     assert!(!game.pending_turn_info().unwrap().commit_started);
     assert!(game.discard_turn().unwrap());
     let bundle = game
-        .recall_for("alice", &RecallOptions::new("original"))
+        .recall_for("alice", &RecallOptions::world("original"))
         .unwrap();
     assert_eq!(bundle.knowledge.len(), 2);
     assert!(bundle.knowledge.iter().any(|hit| hit.text == "original X"));

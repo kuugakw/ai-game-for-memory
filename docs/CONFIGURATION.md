@@ -66,7 +66,7 @@ my_workspace/
     ├── behaviors/<stem>_<hash>.json
     ├── reviews/decision_<16hex>.json
     └── transitions.log
-├── game/state.json              # 仅 GameMemory：GAME_VERSION=2、当前认知/承诺/关系/存档槽/恢复意图
+├── game/state.json              # 仅 GameMemory：GAME_VERSION=3、当前认知/承诺/关系/存档槽/恢复意图
 ```
 
 **保证**
@@ -81,7 +81,7 @@ my_workspace/
 
 **格式版本**：当前 `SCHEMA_VERSION = 2`（v0.2.0 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
 
-`game/state.json` 是 `GameMemory` 的独立接入层文件，不参与底层 Hub 的 checkpoint / clear_all / doctor。v0.4 的 `GAME_VERSION = 2` 增加观察、摘要、关系 / 承诺历史、使用记录、事件回执、计划步骤与最近关系原因；v1 文件缺这些字段时按空 / 默认值加载并自动写回 v2。它的当前快照随 `save_game` 的每个保存槽整体复制，Hub checkpoint ID 只恢复底层业务记忆。
+`game/state.json` 是 `GameMemory` 的独立接入层文件，不参与底层 Hub 的 checkpoint / clear_all / doctor。v0.5 的 `GAME_VERSION = 3` 增加摘要修订历史、Episode 更正、触发幂等回执、角色遗忘、使用反馈、承诺知情人 / 结算原因与证据；v1 / v2 文件缺这些字段时按空 / 默认值加载并自动写回 v3。它的当前快照随 `save_game` 的每个保存槽整体复制，Hub checkpoint ID 只恢复底层业务记忆；它仍不包含宿主真实游戏状态。
 
 **不保证**
 
