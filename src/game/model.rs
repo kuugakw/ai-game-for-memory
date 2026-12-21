@@ -1069,6 +1069,15 @@ impl ObservationChannel {
             Self::Inferred => 0.02,
         }
     }
+
+    pub(super) fn precedence(self) -> u8 {
+        match self {
+            Self::Witnessed => 4,
+            Self::Read => 3,
+            Self::Heard => 2,
+            Self::Inferred => 1,
+        }
+    }
 }
 
 /// 角色观察的状态。

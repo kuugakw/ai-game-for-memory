@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.4.1 — 2026-12-21 · 游戏认知层语义审计修复
+
+- **幂等事件元数据绑定**：`ingest_event` 的重放检查原先只比 Episode 正文哈希，同键改 `source_event_id / parent_event_ids / sequence` 会被静默当成旧请求。现在同时比较规范化后的全部元数据，任一变化返回 `InvalidInput`；仅首尾空白规范化相等仍幂等。pending / committed 行为一致。
+- **pending 有效时间 / 叠加视图**：`recall_for`、`trigger_recall`、`due_commitments`、`due_commitment_steps` 在有未提交回合时统一使用 `pending.turn_id / pending.game_time`，并把 pending 的承诺 / 关系 / 观察 / 摘要 / 使用记录 / 回执叠进有效视图（尚未写 Hub 的知识 / Episode 仍只在 commit 后可见）。修正提交前使用强度年龄少一回合、摘要未来时间窗 / 到期承诺在 pending 时间下不生效、同回合新承诺 / 关系不可召回的不一致；discard 仍全部回滚，已提交 getter 仍只读 current。
+- **观察唯一性 / 确定性选优**：同一 `(actor, episode)` 只允许一条 Active 观察，多来源合并进 `source_note`，或先撤回再新建（旧记录保留审计）；v0.4.0 遗留的重复 Active 记录按渠道（亲历 > 读到 > 听说 > 推断）、置信度、获知时间、ID 固定优先级选一条，不再依赖 map 迭代次序。`observed_only` 的自建检索字段补上 `participants`，仅由参与者命中的事件不会再漏掉。
+- **pending 完整性**：`validate_state` 现在也把 pending 的观察 / 摘要 / 关系 / 承诺历史 / 使用 / 回执投影成“提交后快照”校验；损坏 pending 置信度等会在 open 就报 `Corrupt`，不再成功 commit 后下一次 open 才失败。
+- **已提交不变量 / 溢出**：Active 摘要不得带 `superseded_by` / 失效原因；失效摘要的替代必须存在且非自身；校验历史 / 使用 / 回执的回合与游戏时间界限、回执重复 Episode / 父 / 自指，以及当前关系键。摘要修订号用 `checked_add`，达到 `u32::MAX` 时返回 `InvalidInput` 而不是 debug panic / release 回绕。
+- **回归 / 验证**：新增 `tests/game_cognition_audit.rs` 5 个公共 API 回归；WSL Debian 与 Windows MSVC Rust 1.85.1：fmt、locked clippy、**205 项测试**（45 单元 + 159 集成 + 1 文档）、10 个示例、rustdoc `-D warnings`、Windows package 与 crates.io publish dry-run 通过；CI Windows + Ubuntu 在提交与 `v0.4.1` 标签通过。
+
 ## 0.4.0 — 2026-12-21 · 游戏认知与叙事记忆层
 
 - **角色观察 / 认知（`GameMemory`）**：新增 `Observation` 与 `observe / retract_observation / observations / get_observation`。同一 Episode 只存一次，角色以 `Witnessed / Heard / Read / Inferred` 获知，记录 source actor / note、confidence、learned_at、回合与撤回原因；来源须注册且非本人、获知时间在事件与当前回合之间、证据可已提交或本回合更早缓冲。撤回保留审计记录、重复幂等、同 ID 不复用。默认 Episode 可见性为 scope OR Active 观察；新增 `RecallOptions::observed_only / include_observations`，观察渠道 × 置信度参与排序，`RecallBundle.observations` 与提示解释标出“听说（来自谁、置信度）”。不复制事件、不自动判断真假或嵌套信念。

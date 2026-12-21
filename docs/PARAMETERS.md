@@ -60,10 +60,10 @@ assert!(prompt.estimated_tokens <= 480);
 - `RecallOptions::default().max_summaries = 2`；摘要证据 / 有效期 / `revision` 无自动摘要器。
 - 触发召回的渠道加权系数：亲历 `0.15`、读到 `0.10`、听说 `0.05`、推断 `0.02`，统一乘宿主 `confidence`；这是排序偏置，不是概率。
 - 角色使用强度：`ln(1 + recall_count) × 0.5^(回合年龄 / 8)`，其中年龄按已提交 / pending 回合号计；召回得分乘 `1 + 0.08 × strength`。知识先多取 `4 × max_knowledge` 候选再重排。
-- 提醒窗口 `due_window` 默认 0（只含已到期或此刻到期），`due_at <= 当前已提交时间 + window`；`maintain` 仍只把 `due_at < 当前时间` 的 Open 承诺标 Expired。步骤提醒只包含 Pending / Blocked 的步骤。
+- 提醒窗口 `due_window` 默认 0（只含已到期或此刻到期），`due_at <= 有效时间 + window`（有 pending 回合用 pending 游戏时间和承诺叠加，否则用最后已提交状态）；`maintain` 仍只把 `due_at < 当前时间` 的 Open 承诺标 Expired。步骤提醒只包含 Pending / Blocked 的步骤。
 - 摘要 / 关系 / 承诺历史没有自动压缩配额；阶段摘要、观察来源、关系原因与步骤状态均由宿主 / GM / 可选外部模型明确写入。
 
 ## 验证
 
 - `Config::default()` 单测锁定：`context_max_tokens=60000`、`conflict_threshold=0.55`、`hybrid_vector_weight=0.1`、`rag_top_k=5`。
-- 既有 200 项测试在 WSL Debian 与 Windows MSVC（Rust 1.85.1）通过；10 个示例、rustdoc `-D warnings`、package / publish dry-run 通过。参数默认变化没有改变 schema 或 API。
+- 既有 205 项测试在 WSL Debian 与 Windows MSVC（Rust 1.85.1）通过；10 个示例、rustdoc `-D warnings`、package / publish dry-run 通过。参数默认变化没有改变 schema 或 API。

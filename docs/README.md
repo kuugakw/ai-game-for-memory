@@ -26,6 +26,7 @@
 ## 版本
 
 - [更新记录](../CHANGELOG.md)
+- [v0.4.1 发布说明](release-notes-v0.4.1.md)：游戏认知层语义审计修复（幂等元数据、pending 有效时间 / 校验、观察唯一性）
 - [v0.4.0 发布说明](release-notes-v0.4.0.md)：角色观察 / 触发召回 / 叙事摘要 / 关系史与承诺计划 / 幂等事件
 - [v0.3.2 发布说明](release-notes-v0.3.2.md)：快照 / Episode 时间排序、长文件名与刷盘错误传播修复
 - [v0.3.1 发布说明](release-notes-v0.3.1.md)：按 `dsh-ai-for-memory` 实战默认校准检索 / 上下文参数

@@ -1508,7 +1508,7 @@ impl GameMemory {
             .actors
             .get(actor_id)
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
-        let now = self.state.current.game_time;
+        let now = self.effective_game_time();
         let scene = match options.scene_id.as_deref() {
             Some(scene_id) => Some(
                 self.state
@@ -1529,11 +1529,13 @@ impl GameMemory {
                 "observed_only=true 与 include_observations=false 不能同时使用".into(),
             ));
         }
-        let current_turn = self.state.current.turn;
+        let current_turn = self.effective_turn();
         let usage = self.effective_usage();
         let observations = self.effective_observations();
         let effective_summaries = self.effective_summaries();
         let receipts = self.effective_receipts();
+        let effective_commitments = self.effective_commitments();
+        let effective_relationships = self.effective_relationships();
 
         let mut knowledge = if options.max_knowledge == 0 || query.is_empty() {
             Vec::new()
@@ -1585,11 +1587,7 @@ impl GameMemory {
                         let observation = options
                             .include_observations
                             .then(|| {
-                                observations.values().find(|observation| {
-                                    observation.actor_id == actor.actor_id
-                                        && observation.episode_id == id
-                                        && observation.status == ObservationStatus::Active
-                                })
+                                cognition::best_observation(&observations, &actor.actor_id, &id)
                             })
                             .flatten();
                         let (rank, why) = score_episode_candidate(
@@ -1611,14 +1609,24 @@ impl GameMemory {
             // 主动观察可让角色知道不在其 scope 内的事件；只使用已提交 Episode。
             if options.include_observations {
                 let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
-                for observation in observations.values().filter(|observation| {
-                    observation.actor_id == actor.actor_id
-                        && observation.status == ObservationStatus::Active
-                }) {
-                    if by_id.contains_key(&observation.episode_id) {
+                let observed_episode_ids: BTreeSet<String> = observations
+                    .values()
+                    .filter(|observation| {
+                        observation.actor_id == actor.actor_id
+                            && observation.status == ObservationStatus::Active
+                    })
+                    .map(|observation| observation.episode_id.clone())
+                    .collect();
+                for episode_id in observed_episode_ids {
+                    if by_id.contains_key(&episode_id) {
                         continue;
                     }
-                    let Some(episode) = self.hub.get_episode(&observation.episode_id) else {
+                    let Some(observation) =
+                        cognition::best_observation(&observations, &actor.actor_id, &episode_id)
+                    else {
+                        continue;
+                    };
+                    let Some(episode) = self.hub.get_episode(&episode_id) else {
                         continue;
                     };
                     if episode.game_time > now
@@ -1631,11 +1639,12 @@ impl GameMemory {
                         (0.0, episode.summary.chars().take(120).collect::<String>())
                     } else {
                         let searchable = format!(
-                            "{} {} {} {}",
+                            "{} {} {} {} {}",
                             episode.summary,
                             episode.kind,
                             episode.location.as_deref().unwrap_or(""),
-                            episode.tags.join(" ")
+                            episode.tags.join(" "),
+                            episode.participants.join(" ")
                         );
                         let haystack: BTreeSet<String> =
                             text::tokenize(&searchable).into_iter().collect();
@@ -1669,7 +1678,7 @@ impl GameMemory {
                         &usage,
                         current_turn,
                     );
-                    by_id.insert(observation.episode_id.clone(), (hit, rank, why));
+                    by_id.insert(episode_id, (hit, rank, why));
                 }
             }
             if options.observed_only {
@@ -1739,7 +1748,7 @@ impl GameMemory {
         if options.max_commitments > 0 {
             let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
             let planning = options.intent == RecallIntent::Planning;
-            for commitment in self.state.current.commitments.values() {
+            for commitment in effective_commitments.values() {
                 if !Self::actor_has_scope(actor, &commitment.scope) {
                     continue;
                 }
@@ -1797,10 +1806,7 @@ impl GameMemory {
             commitments.truncate(options.max_commitments);
         }
 
-        let mut relationships: Vec<Relationship> = self
-            .state
-            .current
-            .relationships
+        let mut relationships: Vec<Relationship> = effective_relationships
             .values()
             .filter(|relationship| relationship.from == actor.actor_id)
             .cloned()
@@ -1938,13 +1944,7 @@ impl GameMemory {
         for (hit, rank, why) in &episodes {
             let id = &hit.episode.episode_id;
             let observation = options.include_observations.then(|| {
-                observations
-                    .values()
-                    .find(|item| {
-                        item.actor_id == actor.actor_id
-                            && item.episode_id == *id
-                            && item.status == ObservationStatus::Active
-                    })
+                cognition::best_observation(&observations, &actor.actor_id, id)
                     .map(|item| {
                         format!(
                             "；{}观察（来源 {:?} / {:?}，置信度 {:.2}，获知于 {}）",
@@ -2062,13 +2062,7 @@ impl GameMemory {
                     return None;
                 }
                 let id = &hit.episode.episode_id;
-                observations
-                    .values()
-                    .find(|observation| {
-                        observation.actor_id == actor.actor_id
-                            && observation.episode_id == *id
-                            && observation.status == ObservationStatus::Active
-                    })
+                cognition::best_observation(&observations, &actor.actor_id, id)
                     .map(|observation| (id.clone(), observation.clone()))
             })
             .collect();
@@ -2916,7 +2910,8 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
         validate_attitude(&relationship.attitude).map_err(|err| {
             MemoryError::Corrupt(format!("game 状态中的关系 `{key}` 不合法: {err}"))
         })?;
-        if relationship.from == relationship.to
+        if *key != format!("{}\n{}", relationship.from, relationship.to)
+            || relationship.from == relationship.to
             || !snapshot.actors.contains_key(&relationship.from)
             || !snapshot.actors.contains_key(&relationship.to)
         {
@@ -2935,6 +2930,15 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
             || !(observation.confidence.is_finite()
                 && (0.0..=1.0).contains(&observation.confidence))
             || observation.learned_at > snapshot.game_time
+            || observation.created_turn == 0
+            || observation.created_turn > observation.updated_turn
+            || observation.updated_turn > snapshot.turn
+            || (observation.status == ObservationStatus::Active
+                && (observation.retracted_turn.is_some()
+                    || observation.retraction_reason.is_some()))
+            || observation
+                .retracted_turn
+                .is_some_and(|turn| turn > snapshot.turn)
         {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的观察 `{id}` 不合法"
@@ -2956,12 +2960,21 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
                 .iter()
                 .any(|item| item.trim().is_empty())
             || matches!((summary.valid_from, summary.valid_until), (Some(from), Some(until)) if from > until)
-            || matches!(&summary.superseded_by, Some(replacement) if replacement == id)
+            || summary.created_turn == 0
+            || summary.updated_turn < summary.created_turn
+            || summary.updated_turn > snapshot.turn
+            || summary.updated_game_time < summary.created_game_time
+            || summary.updated_game_time > snapshot.game_time
+            || (summary.status == StorySummaryStatus::Active
+                && (summary.superseded_by.is_some() || summary.invalidation_reason.is_some()))
             || (summary.status == StorySummaryStatus::Invalidated
                 && summary
                     .invalidation_reason
                     .as_deref()
                     .is_none_or(|reason| reason.trim().is_empty()))
+            || summary.superseded_by.as_ref().is_some_and(|replacement| {
+                replacement == id || !snapshot.summaries.contains_key(replacement)
+            })
         {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的叙事摘要 `{id}` 不合法"
@@ -2982,6 +2995,8 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
                 .is_some_and(|attitude| validate_attitude(&attitude).is_err())
             || (event.kind == RelationshipEventKind::Removed && event.after.is_some())
             || (event.kind != RelationshipEventKind::Removed && event.after.is_none())
+            || event.turn > snapshot.turn
+            || event.game_time > snapshot.game_time
         {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的关系历史事件 #{index} 不合法"
@@ -2992,6 +3007,8 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
         if event.event_id.trim().is_empty()
             || event.commitment_id.trim().is_empty()
             || event.from_status.is_none() && event.kind != CommitmentEventKind::Created
+            || event.turn > snapshot.turn
+            || event.game_time > snapshot.game_time
         {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的承诺历史事件 #{index} 不合法"
@@ -3003,6 +3020,8 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
             || !snapshot.actors.contains_key(&usage.actor_id)
             || usage.memory_id.trim().is_empty()
             || usage.recall_count == 0
+            || usage.last_recalled_turn > snapshot.turn
+            || usage.last_recalled_game_time > snapshot.game_time
         {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的记忆使用记录 `{key}` 不合法"
@@ -3021,10 +3040,30 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
                 .parent_event_ids
                 .iter()
                 .any(|parent| parent.trim().is_empty())
+            || receipt
+                .parent_event_ids
+                .iter()
+                .any(|parent| parent == &receipt.episode_id)
+            || receipt.ingested_turn > snapshot.turn
+            || receipt.ingested_game_time > snapshot.game_time
         {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的事件回执 `{key}` 不合法"
             )));
+        }
+    }
+    let mut receipt_episodes = BTreeSet::new();
+    for receipt in snapshot.event_receipts.values() {
+        let mut parents = BTreeSet::new();
+        if !receipt_episodes.insert(receipt.episode_id.as_str())
+            || receipt
+                .parent_event_ids
+                .iter()
+                .any(|parent| !parents.insert(parent.as_str()))
+        {
+            return Err(MemoryError::Corrupt(
+                "game 状态中的事件回执存在重复 Episode 或重复因果父".into(),
+            ));
         }
     }
     Ok(())
@@ -3072,6 +3111,36 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
                 "game 未提交回合号 / 游戏时间与当前快照不一致".into(),
             ));
         }
+        // pending 的记录尚未进入 current，但 commit_turn 会直接合并；因此这里先投影出
+        // “提交后的快照”并做同一套校验，不能让损坏的 pending 成功提交、到下次 open 才报错。
+        let mut projected = state.current.clone();
+        projected
+            .commitments
+            .extend(pending.commitment_upserts.clone());
+        for key in &pending.relationship_deletes {
+            projected.relationships.remove(key);
+        }
+        projected
+            .relationships
+            .extend(pending.relationship_upserts.clone());
+        projected
+            .observations
+            .extend(pending.observation_upserts.clone());
+        projected.summaries.extend(pending.summary_upserts.clone());
+        projected
+            .relationship_events
+            .extend(pending.relationship_events.clone());
+        projected
+            .commitment_events
+            .extend(pending.commitment_events.clone());
+        projected.memory_usage.extend(pending.usage_upserts.clone());
+        projected
+            .event_receipts
+            .extend(pending.event_receipts.clone());
+        projected.turn = pending.turn_id;
+        projected.game_time = pending.game_time;
+        validate_snapshot(&projected)
+            .map_err(|err| MemoryError::Corrupt(format!("game pending 提交后状态不合法: {err}")))?;
     }
     Ok(())
 }

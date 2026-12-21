@@ -10,6 +10,30 @@ struct NormalizedSummary {
     tags: Vec<String>,
 }
 
+/// 同一个角色 / 事件在旧状态里若有多条 Active 观察，按固定优先级选一条：
+/// 渠道（亲历 > 读到 > 听说 > 推断）、置信度、获知时间、ID。新 API 不再允许新增重复项。
+pub(super) fn best_observation<'a>(
+    observations: &'a BTreeMap<String, Observation>,
+    actor_id: &str,
+    episode_id: &str,
+) -> Option<&'a Observation> {
+    observations
+        .values()
+        .filter(|observation| {
+            observation.actor_id == actor_id
+                && observation.episode_id == episode_id
+                && observation.status == ObservationStatus::Active
+        })
+        .max_by(|left, right| {
+            left.channel
+                .precedence()
+                .cmp(&right.channel.precedence())
+                .then_with(|| left.confidence.total_cmp(&right.confidence))
+                .then_with(|| left.learned_at.cmp(&right.learned_at))
+                .then_with(|| left.observation_id.cmp(&right.observation_id))
+        })
+}
+
 fn source_code(source: RecallSource) -> &'static str {
     match source {
         RecallSource::Knowledge => "k",
@@ -32,6 +56,39 @@ pub(super) fn usage_key(actor_id: &str, source: RecallSource, memory_id: &str) -
 }
 
 impl GameMemory {
+    pub(super) fn effective_turn(&self) -> u64 {
+        self.state
+            .pending
+            .as_ref()
+            .map_or(self.state.current.turn, |pending| pending.turn_id)
+    }
+
+    pub(super) fn effective_game_time(&self) -> i64 {
+        self.state
+            .pending
+            .as_ref()
+            .map_or(self.state.current.game_time, |pending| pending.game_time)
+    }
+
+    pub(super) fn effective_commitments(&self) -> BTreeMap<String, Commitment> {
+        let mut commitments = self.state.current.commitments.clone();
+        if let Some(pending) = &self.state.pending {
+            commitments.extend(pending.commitment_upserts.clone());
+        }
+        commitments
+    }
+
+    pub(super) fn effective_relationships(&self) -> BTreeMap<String, Relationship> {
+        let mut relationships = self.state.current.relationships.clone();
+        if let Some(pending) = &self.state.pending {
+            for key in &pending.relationship_deletes {
+                relationships.remove(key);
+            }
+            relationships.extend(pending.relationship_upserts.clone());
+        }
+        relationships
+    }
+
     pub(super) fn effective_usage(&self) -> BTreeMap<String, MemoryUsage> {
         let mut usage = self.state.current.memory_usage.clone();
         if let Some(pending) = &self.state.pending {
@@ -139,6 +196,15 @@ impl GameMemory {
             return Err(MemoryError::InvalidInput(
                 "观察引用的 episode_id 必须为非空字符串".into(),
             ));
+        }
+        if self.effective_observations().values().any(|observation| {
+            observation.actor_id == actor_id
+                && observation.episode_id == episode_id
+                && observation.status == ObservationStatus::Active
+        }) {
+            return Err(MemoryError::InvalidInput(format!(
+                "角色 `{actor_id}` 已有事件 `{episode_id}` 的 Active 观察；多个来源请合并进 source_note，或先撤回后重新观察"
+            )));
         }
         let (_, episode_game_time) = self.require_pending_episode(&episode_id)?;
         let learned_at = request.learned_at.unwrap_or(now);
@@ -425,6 +491,15 @@ impl GameMemory {
             episode_ids,
             tags,
         } = self.normalize_summary_request(request)?;
+        let revision = match &existing {
+            Some(item) => item.revision.checked_add(1).ok_or_else(|| {
+                MemoryError::InvalidInput(format!(
+                    "摘要 `{}` 的修订号已达到 u32 上限，不能再修订",
+                    item.summary_id
+                ))
+            })?,
+            None => 1,
+        };
         let summary_id = match (existing.as_ref(), requested_id.as_deref()) {
             (Some(existing), _) => existing.summary_id.clone(),
             (None, Some(id)) => {
@@ -457,7 +532,7 @@ impl GameMemory {
             status: StorySummaryStatus::Active,
             superseded_by: None,
             invalidation_reason: None,
-            revision: existing.as_ref().map_or(1, |item| item.revision + 1),
+            revision,
             created_turn: existing.as_ref().map_or(turn, |item| item.created_turn),
             updated_turn: turn,
             created_game_time: existing.as_ref().map_or(now, |item| item.created_game_time),
@@ -588,11 +663,9 @@ impl GameMemory {
             .actors
             .get(actor_id)
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
-        let horizon = self.state.current.game_time.saturating_add(window);
-        let mut due: Vec<Commitment> = self
-            .state
-            .current
-            .commitments
+        let horizon = self.effective_game_time().saturating_add(window);
+        let effective_commitments = self.effective_commitments();
+        let mut due: Vec<Commitment> = effective_commitments
             .values()
             .filter(|commitment| {
                 commitment.status == CommitmentStatus::Open
@@ -627,10 +700,11 @@ impl GameMemory {
             .actors
             .get(actor_id)
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
-        let now = self.state.current.game_time;
+        let now = self.effective_game_time();
         let horizon = now.saturating_add(window);
+        let effective_commitments = self.effective_commitments();
         let mut reminders = Vec::new();
-        for commitment in self.state.current.commitments.values() {
+        for commitment in effective_commitments.values() {
             if commitment.status != CommitmentStatus::Open
                 || !Self::actor_has_scope(actor, &commitment.scope)
             {
@@ -725,10 +799,8 @@ impl GameMemory {
         let step_reminders = self.due_commitment_steps(&actor_id, request.due_window)?;
 
         let mut usage = self.effective_usage();
-        let (turn, now) = self.state.pending.as_ref().map_or(
-            (self.state.current.turn, self.state.current.game_time),
-            |pending| (pending.turn_id, pending.game_time),
-        );
+        let turn = self.effective_turn();
+        let now = self.effective_game_time();
         let mut touched: BTreeSet<String> = BTreeSet::new();
         let mut bump = |source: RecallSource, memory_id: &str| {
             let key = usage_key(&actor_id, source, memory_id);
@@ -811,21 +883,6 @@ impl GameMemory {
             ));
         }
         let payload_sha256 = util::sha256_hex(serde_json::to_vec(&request.episode)?);
-        let existing = self.effective_receipts();
-        if let Some(receipt) = existing.get(&key) {
-            if receipt.payload_sha256 != payload_sha256 {
-                return Err(MemoryError::InvalidInput(format!(
-                    "idempotency_key `{key}` 已用于另一条 Episode 正文；拒绝静默复用"
-                )));
-            }
-            return Ok(EventIngestResult {
-                receipt: receipt.clone(),
-                replayed: true,
-            });
-        }
-        let pending = self.pending_turn()?.clone();
-        let turn = pending.turn_id;
-        let now = pending.game_time;
         let source_event_id = match request.source_event_id.as_deref().map(str::trim) {
             Some("") => {
                 return Err(MemoryError::InvalidInput(
@@ -849,8 +906,29 @@ impl GameMemory {
                     "parent_event_ids 重复引用 `{parent}`"
                 )));
             }
-            self.require_pending_episode(parent)?;
             parent_event_ids.push(parent.to_string());
+        }
+        let existing = self.effective_receipts();
+        if let Some(receipt) = existing.get(&key) {
+            if receipt.payload_sha256 != payload_sha256
+                || receipt.source_event_id != source_event_id
+                || receipt.parent_event_ids != parent_event_ids
+                || receipt.sequence != request.sequence
+            {
+                return Err(MemoryError::InvalidInput(format!(
+                    "idempotency_key `{key}` 已用于另一条 Episode 正文或不同的来源 / 父事件 / 序号；拒绝静默复用"
+                )));
+            }
+            return Ok(EventIngestResult {
+                receipt: receipt.clone(),
+                replayed: true,
+            });
+        }
+        let pending = self.pending_turn()?.clone();
+        let turn = pending.turn_id;
+        let now = pending.game_time;
+        for parent in &parent_event_ids {
+            self.require_pending_episode(parent)?;
         }
         let episode = self.prepare_episode_request(request.episode)?;
         let episode_id = episode
