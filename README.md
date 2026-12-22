@@ -1,9 +1,9 @@
-﻿# AI Game for Memory
+# AI Game for Memory
 
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.5.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.5.0)
+[![Release](https://img.shields.io/badge/release-0.6.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.6.0)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、JSON / JSONL 文件、无数据库、无网络依赖。
@@ -12,7 +12,7 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-当前版本 **0.5.0**：[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.5.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.5.0) · [更新记录](CHANGELOG.md)
+当前版本 **0.6.0**：[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.6.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.6.0) · [更新记录](CHANGELOG.md)
 
 ## 它是什么
 
@@ -29,13 +29,13 @@ MemoryHub — Rust 库 / agfm CLI
    └── 判断与窗口  context、decisions、behaviors：有界上下文、风险审查与做事方法
 ```
 
-做游戏循环时，可在 `MemoryHub` 之上使用 **`GameMemory`**：它把角色可见性、观察 / 听说 / 相信、触发式召回、章节 / 任务摘要、关系历史、承诺计划与提醒、显式回合和游戏存档绑成一个接入层。
+做游戏循环时，可在 `MemoryHub` 之上使用 **`GameMemory`**：它把角色可见性、观察 / 听说 / 相信、触发式召回、章节 / 任务摘要、公开 / 私下关系历史、阵营声望、地点图、自动角色遗忘、承诺计划与提醒、显式回合和游戏存档绑成一个接入层。
 
 ## 最小示例
 
 ```toml
 [dependencies]
-ai-game-for-memory = "0.5.0"
+ai-game-for-memory = "0.6.0"
 ```
 
 ```rust
@@ -59,14 +59,14 @@ cargo run --example game_memory   # 角色可见性 → 模型上下文 → 存�
 cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘要 → 关系史 → 计划提醒 → 幂等事件
 ```
 
-也可以安装命令行：`cargo install ai-game-for-memory --version 0.5.0 --locked`，用 `agfm --help` 查看全部命令。
+也可以安装命令行：`cargo install ai-game-for-memory --version 0.6.0 --locked`，用 `agfm --help` 查看全部命令。
 
 ## 能力概览
 
 - **分层记忆**：临时流水、分类归档、结构化知识、游戏事件 Episode、概念关系图、上下文窗口和宿主快照各司其职；全量检查点可恢复全部业务记忆并开时间线分支。
 - **本地检索**：BM25 + 128 维词袋哈希向量，RRF 排名融合；支持分类、标签、`scope / holder` 视角与知识游戏内有效期。
 - **来源治理**：知识带来源、证据、确认状态与修改历史；默认模型自述未确认，相似改写先返回 `needs_confirmation`。
-- **游戏语义**：`GameMemory` 提供角色 / 作用域可见性、按角色的观察来源 / 置信度 / 撤回、触发式召回与使用强度、可追溯可失效的叙事摘要、关系事件历史、承诺计划步骤与到期 / 步骤提醒、幂等事件入口与因果序号、显式回合提交、游戏存档整体回滚。
+- **游戏语义**：`GameMemory` 提供角色 / 作用域可见性、按角色的观察来源 / 置信度 / 撤回、触发式召回与使用强度、可追溯可失效的叙事摘要、公开 / 私下双态度及通道历史、阵营与声望、无向地点图最短路、按角色阈值预览 / 应用自动遗忘、承诺计划步骤与到期 / 步骤提醒、幂等事件入口与因果序号、显式回合提交、游戏存档整体回滚。
 - **判断与生命周期**：结构化的正反合决策审查、行为三态、重要度 / 强化 / 衰减与显式软归档、Episode 显式批量巩固。
 
 接口与行为细节都在专题文档里，主页不展开。
@@ -88,7 +88,7 @@ cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘
 
 ## 质量与边界
 
-当前发布在 Windows 与 Linux 上通过 **214 项测试**、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
+当前发布在 Windows 与 Linux 上通过 **218 项测试**、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
 
 ## 来源与许可
 
