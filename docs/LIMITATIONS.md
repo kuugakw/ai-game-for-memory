@@ -22,7 +22,7 @@
 16. 触发召回的按角色使用强度反馈加权公式（见 [参数](PARAMETERS.md)）与 8% 排序增益只影响召回排序，不会直接修改生命周期重要度。`recall_for` 只读；`trigger_recall` / `record_memory_feedback` 写使用记录并随回合提交 / 丢弃。`ActorForgettingPolicy` 的 `preview_actor_forgetting(_candidates)` / `apply_actor_forgetting` 是显式按角色阈值批量遗忘；仅覆盖已有使用记录的记忆，冷启动 `.unrecalled_min_age_turns` 只额外覆盖从未触发过 Episode 召回的旧 Active 观察，不覆盖知识 / 承诺 / 摘要 / 关系的“从未使用”，也不在后台自动运行。
 17. 幂等事件入口只在同一个 `GameMemory` workspace 去重；回执键与原始 Episode 请求正文绑定，同键不同正文明确拒绝。父事件必须已存在或本回合更早缓冲，`sequence` 只解同分 / 同游戏时间的召回先后，不替代游戏权威事件日志，也不提供跨进程分布式去重。自动 ID 由回合 / 游戏时间 / 域 / 非序号确定生成，便于相同输入重放，但不是事务提交号；安全槽 / 检查点名仍带随机后缀。
 18. `game/state.json` 是明文、无签名的宿主文件。重开校验会检查结构、语义、时间界限、摘要替代引用、事件回执重复，并把 pending 投影为提交后快照再校验；但无法证明一份被同时改写正文与哈希 / 证据引用的文件是“原版”，也不提供跨 Hub / game 文件的加密一致性证明。同 `(actor, episode)` 新 API 只允许一条 Active 观察；v0.4.0 遗留的重复项按固定优先级选一条，不自动合并或删除。回执哈希用于幂等绑定，不是事件来源真实性证明。
-19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；没有自动事实核验、嵌套信念或意图推断。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示（含转述来源失活、摘要读者证据不可见）不修数据。v0.7 `retell_observation` 是宿主显式转述，默认每手置信度乘 0.8 是固定权重而非校准概率，不自动判断谁会说 / 相信 / 撒谎；`retract_observation` 会级联撤回仍 Active 的转述后代，已经传播的 `Observation` 不会被改写为另一真相。游戏存档仍不包含宿主真实游戏状态。
+19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；没有自动事实核验、嵌套信念或意图推断。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示（含转述来源失活、摘要读者证据不可见）不修数据。v0.7 `retell_observation` 是宿主显式转述，默认每手置信度乘 0.8 是固定权重而非校准概率，不自动判断谁会说 / 相信 / 撒谎；`retract_observation` 会级联撤回仍 Active 的转述后代，已经传播的 `Observation` 不会被改写为另一真相。游戏存档仍不包含宿主真实游戏状态；`save_game_with_host_state` 只绑定并回传宿主自己的 `HostStateRef`（ID / revision / 可选 digest），不验证 digest 算法，也不提供跨记忆文件 / 宿主存档文件的原子提交或失败自动回滚。
 
 **后续可做（按价值排序）**
 

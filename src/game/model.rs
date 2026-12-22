@@ -322,6 +322,35 @@ pub struct PromptContext {
     pub omitted_ids: Vec<String>,
 }
 
+/// 宿主真实游戏存档的显式引用；只做绑定 / 核对，不把宿主状态复制进本库。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStateRef {
+    /// 宿主自己的存档槽 / 状态 ID（不透明字符串，不要求是本库 save_id）。
+    pub state_id: String,
+    /// 宿主存档的修订号 / 代数。
+    pub revision: u64,
+    /// 可选宿主校验和（例如 SHA-256）；本库只存储并回传，不解释或验证其算法。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+impl HostStateRef {
+    /// 创建宿主状态引用；ID 与可选 digest 必须已在宿主侧确定。
+    pub fn new(state_id: impl Into<String>, revision: u64) -> Self {
+        Self {
+            state_id: state_id.into(),
+            revision,
+            digest: None,
+        }
+    }
+
+    /// 附带宿主校验和；空字符串会被保存 API 拒绝。
+    pub fn digest(mut self, digest: impl Into<String>) -> Self {
+        self.digest = Some(digest.into());
+        self
+    }
+}
+
 /// 保存槽的公开摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveSlotInfo {
@@ -339,6 +368,9 @@ pub struct SaveSlotInfo {
     pub created_at: String,
     /// 是否为读档前自动保护槽（`__safety_*`）；默认不列入 `list_saves`。
     pub is_safety: bool,
+    /// 与此记忆槽绑定的宿主真实存档引用；v0.6 及以前旧槽为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_state: Option<HostStateRef>,
 }
 
 /// 保存结果。
@@ -356,6 +388,9 @@ pub struct GameSaveReport {
     pub game_time: i64,
     /// 保存时间。
     pub created_at: String,
+    /// 此槽绑定的宿主真实存档引用（原样回传）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_state: Option<HostStateRef>,
 }
 
 /// 读档结果。
@@ -373,6 +408,9 @@ pub struct GameLoadReport {
     pub safety_checkpoint: Option<String>,
     /// 可在 `GameMemory` 中整体读回的自动保护保存槽 ID。
     pub safety_save_id: Option<String>,
+    /// 恢复的记忆槽所绑定的宿主状态引用；宿主应在恢复自己的状态前 / 后核对。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_state: Option<HostStateRef>,
 }
 
 /// 结构化游戏层状态摘要。

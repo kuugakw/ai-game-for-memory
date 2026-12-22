@@ -387,7 +387,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **触发幂等 / 使用反馈**：`TriggerRecallRequest::id` 对 actor + trigger + cue + due_window + options 幂等，同键重放不增加使用计数、异请求拒绝；`TriggeredRecall` 有 `trigger_id / replayed`。`record_memory_feedback(Used/Ignored)` 与 `MemoryUsage.{used_count,ignored_count}` 区分“被返回”和“实际用到”；强度含反馈权重，不再只是 ln(召回次数) × 时间衰减。
 - **证据化承诺 / 知情人**：`settle_commitment` 对 Fulfilled / Broken 强制 Episode 证据、原因与历史证据字段；`CommitmentRequest.known_to` 控制 Character 下的读者。`audit_game_memory` 只读提示 world 事实未转信念、孤立观察、过期 Open 承诺、无证据结算、幽灵替代事件等。
 - **角色级遗忘**：`forget_memory_for_actor / restore_memory_for_actor / actor_suppressions` 按角色隐藏 / 恢复记忆，不删共享存储；v0.5 是显式遗忘，仍不自动按阈值后台归档。
-- **GAME_VERSION=3**：v1 / v2 旧状态自动加载缺省字段并写回；摘要历史、更正、触发回执、遗忘、反馈都随 commit / discard / save / load。仍不包含宿主真实游戏状态；关系只有私有数值态度，没有公开 / 私下双态度或阵营 / 声望图。
+- **GAME_VERSION=4（v0.7）**：v1 / v2 / v3 旧状态自动加载缺省字段并写回 v4；摘要历史、更正、触发回执、遗忘、反馈、公开 / 私下关系、阵营声望、地点图、转述 / 冷启动字段、保存槽宿主存档引用都随 commit / discard / save / load。仍不包含宿主真实游戏状态，`HostStateRef` 只做显式绑定核对；详细信息见 [游戏接入层](GAME_MEMORY.md)。
 
 ### 14b. `GameMemory` 游戏认知层（v0.4.0 兼容说明）
 

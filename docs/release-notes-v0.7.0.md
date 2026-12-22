@@ -33,10 +33,19 @@
 - `apply_actor_forgetting` 统一应用两类候选（只启用冷启动后）；仍写同一 `ActorMemorySuppression`，pending 生效、commit 持久、discard 回滚、restore 可恢复。默认不启用冷启动，行为与 v0.6 相同。
 - [游戏接入文档](GAME_MEMORY.md)、[已知限制](LIMITATIONS.md)、[设计说明](DESIGN.md) 已同步 v0.6 / v0.7 的新字段、语义与边界，不再写“没有双态度 / 阵营 / 自动策略”。
 
+## 宿主真实存档引用
+
+- 新增 `HostStateRef { state_id, revision, digest? }`：`HostStateRef::new(id, revision)`，可 `.digest(value)`。state_id 与可选 digest 必须是 1..=256 字节、无首尾空白的字符串；digest 是宿主自定义校验和，本库不解释算法。
+- 新增 `save_game_with_host_state(save_id, label, host_state)`；`GameSaveReport / GameLoadReport / SaveSlotInfo` 新增缺省兼容的 `host_state: Option<HostStateRef>`，保存与读档时原样回传。普通 `save_game` 与自动保护槽 `__safety_*` 不绑定宿主状态；用普通 save 覆盖同一记忆槽会清除旧绑定。
+- 旧 v0.6 槽缺 `host_state` 按 None 加载；持久化非法 ID / digest 在重开校验时拒绝为 `Corrupt`。`save_game_with_host_state` 在有 pending 回合时仍按原规则拒绝。
+- 因新增持久字段，`GAME_VERSION` 从 3 升为 **4**：v1 / v2 / v3 旧状态自动加载缺省并写回 v4；v0.6 等只支持 v3 的旧二进制会拒绝 v4，不会静默重写丢掉宿主绑定。`__safety_` 前缀由内部保存统一守卫，新 API 不能占用或覆盖自动保护槽。
+- 这只是跨存储的**显式绑定 / 核对**：不读取、复制或校验宿主文件，digest 不证明真实性，不提供记忆槽与宿主存档的原子提交或失败自动回滚。宿主仍需自己保存 / 恢复真实游戏状态，并在调用 `load_game` 前用返回引用核对。
+
 ## 验证（本地候选目标）
 
 - `tests/game_social_v07.rs` 8 个公共 API 回归：三手转述 / 置信度衰减 / chain / prompt / 撤回后禁止继续转述与重开；显式失效与 Episode 更正级联的摘要历史；旧摘要失效前补录；升级前已失效摘要读取补最终快照；伪造根源与已更正事件 Active 观察被校验拒绝；转述撤回级联与旧残留修复；摘要读者失证据审计；冷启动遗忘 opt-in / 预览 / apply / discard / commit。
-- 本地 Windows + WSL 跑 **226 项测试**、10 示例、rustdoc、clippy、package / publish dry-run。
+- 新增 `tests/game_host_binding_v07.rs` 2 个公共 API 回归：宿主引用保存 / 重开 / 读档 / 自动保护 / 普通 save 清旧绑定 / 旧槽兼容；非法输入与篡改持久化引用被拒绝。
+- 本地 Windows + WSL 跑 **228 项测试**、10 示例、rustdoc、clippy、package / publish dry-run。
 
 ## 仍不做 / 边界
 

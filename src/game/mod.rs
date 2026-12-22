@@ -27,7 +27,7 @@ use crate::util;
 pub use model::*;
 
 const GAME_FORMAT: &str = "agfm-game-memory";
-const GAME_VERSION: u32 = 3;
+const GAME_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SaveSlot {
@@ -2812,7 +2812,22 @@ impl GameMemory {
                 "save_id 前缀 `__safety_` 为自动保护槽保留".into(),
             ));
         }
-        self.save_game_internal(save_id, label, false)
+        self.save_game_internal(save_id, label, false, None)
+    }
+
+    /// 保存记忆并将宿主真实游戏存档引用绑定到此槽；宿主状态本体仍由宿主保存。
+    ///
+    /// `host_state` 可为 `HostStateRef::new(state_id, revision).digest(digest)`；本库验证
+    /// ID / digest 为规范化非空短字符串后原样持久化，并在 `GameLoadReport.host_state` /
+    /// `list_saves / get_save` 回传。它用于核对，不是跨两个存储的原子事务。
+    pub fn save_game_with_host_state(
+        &mut self,
+        save_id: &str,
+        label: Option<&str>,
+        host_state: HostStateRef,
+    ) -> Result<GameSaveReport> {
+        validate_host_state_ref(&host_state)?;
+        self.save_game_internal(save_id, label, false, Some(host_state))
     }
 
     fn save_game_internal(
@@ -2820,15 +2835,24 @@ impl GameMemory {
         save_id: &str,
         label: Option<&str>,
         is_safety: bool,
+        host_state: Option<HostStateRef>,
     ) -> Result<GameSaveReport> {
         let save_id = save_id.trim();
         if save_id.is_empty() {
             return Err(MemoryError::InvalidInput("save_id 必须为非空字符串".into()));
         }
+        if save_id.starts_with("__safety_") != is_safety {
+            return Err(MemoryError::InvalidInput(
+                "save_id 前缀 `__safety_` 为自动保护槽保留；普通保存不能使用".into(),
+            ));
+        }
         if self.state.pending.is_some() {
             return Err(MemoryError::InvalidInput(
                 "有未提交回合，不能存档；请先 commit_turn / discard_turn".into(),
             ));
+        }
+        if let Some(reference) = &host_state {
+            validate_host_state_ref(reference)?;
         }
         self.recover_pending_load()?;
         let label = label
@@ -2852,6 +2876,7 @@ impl GameMemory {
             game_time: self.state.current.game_time,
             created_at: checkpoint.created_at.clone(),
             is_safety,
+            host_state: host_state.clone(),
         };
         let mut next = self.state.clone();
         next.saves.insert(
@@ -2871,6 +2896,7 @@ impl GameMemory {
             turn: info.turn,
             game_time: info.game_time,
             created_at: info.created_at,
+            host_state: info.host_state,
         })
     }
 
@@ -2924,7 +2950,8 @@ impl GameMemory {
                 break candidate;
             }
         };
-        let safety = self.save_game_internal(&safety_id, Some("自动保护：读取存档之前"), true)?;
+        let safety =
+            self.save_game_internal(&safety_id, Some("自动保护：读取存档之前"), true, None)?;
         let mut intent = self.state.clone();
         intent.pending_load = Some(PendingLoad {
             save_id: save_id.clone(),
@@ -2951,6 +2978,7 @@ impl GameMemory {
         next.active_save_id = Some(save_id.clone());
         self.write_state(&next)?;
         self.state = next;
+        let host_state = slot.info.host_state;
         Ok(GameLoadReport {
             save_id,
             checkpoint_id: slot.info.checkpoint_id,
@@ -2958,6 +2986,7 @@ impl GameMemory {
             game_time: slot.info.game_time,
             safety_checkpoint: Some(safety.checkpoint_id),
             safety_save_id: Some(safety.save_id),
+            host_state,
         })
     }
 
@@ -3995,6 +4024,27 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
     Ok(())
 }
 
+fn validate_host_state_ref(reference: &HostStateRef) -> Result<()> {
+    if reference.state_id.is_empty()
+        || reference.state_id.trim() != reference.state_id
+        || reference.state_id.len() > 256
+    {
+        return Err(MemoryError::InvalidInput(
+            "host_state.state_id 必须为 1..=256 字节、无首尾空白的字符串".into(),
+        ));
+    }
+    if reference
+        .digest
+        .as_deref()
+        .is_some_and(|digest| digest.is_empty() || digest.trim() != digest || digest.len() > 256)
+    {
+        return Err(MemoryError::InvalidInput(
+            "host_state.digest 若提供必须为 1..=256 字节、无首尾空白的字符串".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_state(state: &GameStateFile) -> Result<()> {
     if state.format != GAME_FORMAT {
         return Err(MemoryError::Corrupt(format!(
@@ -4018,6 +4068,11 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
             return Err(MemoryError::Corrupt(format!(
                 "game 保存槽 `{id}` 与内嵌快照不一致"
             )));
+        }
+        if let Some(reference) = &slot.info.host_state {
+            validate_host_state_ref(reference).map_err(|err| {
+                MemoryError::Corrupt(format!("game 保存槽 `{id}` 的 host_state 不合法：{err}"))
+            })?;
         }
         validate_snapshot(&slot.snapshot)?;
     }

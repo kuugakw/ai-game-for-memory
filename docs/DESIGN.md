@@ -551,13 +551,13 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **整合边界**：`game/` 不属于 `MEMORY_DATA_TARGETS` / `clear_all` / doctor；GameMemory 通过保存槽自己
   保存 / 恢复它，底层 Hub 的 checkpoint 不会捕获游戏层状态。不要直接混用两者写同一 workspace，否则会绕过
   可见性、pending 与存档绑定；`doctor` 目前只诊断 Hub 数据。合法 game pending 在 open 时保留，需显式
-  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3；旧 v1 / v2 状态缺新字段按
-  empty / 默认步骤加载后写回 v3；Hub 的 `SCHEMA_VERSION` 仍是 2；重开时校验 current / 保存槽并把 pending
+  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3、v0.7 为 4；旧 v1 / v2 / v3 状态缺新字段按
+  empty / 默认步骤加载后写回 v4；Hub 的 `SCHEMA_VERSION` 仍是 2；重开时校验 current / 保存槽并把 pending
   投影为提交后快照再校验（观察置信度 / 摘要证据 / 状态 / 读者 / 有效替代 / 修订历史 / 历史时间 / 使用与反馈 /
-  回执 / 更正 / 遗忘），同时检查 Active 摘要不得带替代、失效摘要替代必须存在。v0.5 的
+  回执 / 更正 / 遗忘 / 公开立场 / 阵营声望 / 地点连接 / 转述链 / 宿主状态引用），同时检查 Active 摘要不得带替代、失效摘要替代必须存在。v0.5 的
   `settle_commitment` 要求 Fulfilled / Broken 有 Episode 证据并写承诺历史；`audit_game_memory` 只读检查
   world 事实未转信念、过期 Open 承诺、孤立观察 / 无证据结算等。摘要 / 观察 / 关系原因 / 步骤提醒都要求宿主或 GM 明确写入，
-  不自动从对话抽取；关系仍只有数值态度，没有阵营 / 声望图。
+  不自动从对话抽取；v0.6 / v0.7 的双态度、阵营声望、地点图、转述来源链与冷启动遗忘约束见 §3.15.1–§3.15.2，已不再只有私下数值态度。
 
 ### 3.15.1 v0.6 游戏生活层：双态度、阵营声望、地点图与按角色遗忘
 
@@ -591,6 +591,10 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **冷启动候选与使用记录候选分开输出**：旧 `preview_actor_forgetting` 保持使用记录语义；
   `preview_actor_forgetting_candidates` 可附带 `strength=None / last_recalled_turn=None` 的冷启动
   观察候选。apply 统一写同一种 suppression，因此 restore / discard / 跨进程重开语义不变。
+- **宿主状态引用不是跨存储事务**：`HostStateRef { state_id, revision, digest? }` 只作为保存槽的
+  附属元数据；普通 save / 自动保护槽不继承旧绑定，覆盖槽时旧引用一起清除。读档报告把它原样
+  回给宿主供核对。库不读取宿主文件、不定义 digest 算法、不能保证两个文件一起提交或回滚；
+  `host_state=None` 只代表未绑定，不代表任何宿主状态都匹配。
 
 ### 3.16 错误与体检
 
