@@ -4,6 +4,7 @@
 
 - 新增观察转述 / 谣言链：`RetellObservationRequest` / `retell_observation` / `observation_chain`，记录 `derived_from_observation_id / hop_count / origin_actor_id`，默认置信度每转一手乘 0.8，提示显示转述手数与根源；重开校验转述链一致。摘要失效 / Episode 更正级联失效也写入 `story_summary_history`（含旧版补录）。详见 [本地候选说明](docs/release-notes-v0.7.0.md)。**未推送、未打 tag、未发布**。
 - 审查修正：升级前已失效摘要读取时补最终 Invalidated 快照；直接观察伪造根源、已更正事件上 Active 观察被拒绝；更旧且无历史的摘要只能保留当前正文 / 证据 / 失效原因，无法还原失效前状态元数据。
+- 闭环补强：`retract_observation` 级联撤回仍 Active 的转述后代并支持幂等修复旧残留；审计新增转述来源失活、摘要读者证据不可见；自动遗忘支持显式冷启动旧观察候选与新 `preview_actor_forgetting_candidates`；游戏接入 / 限制 / 设计文档同步 v0.6 / v0.7。
 
 ## 0.6.0 — 2026-12-22 · 游戏生活层
 

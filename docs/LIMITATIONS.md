@@ -18,11 +18,11 @@
 12. 批量巩固是显式调用、原文复制，不做 LLM 摘要 / 新事实推断 / 自动确认，也不后台定时运行；它不自动抽概念或建边，不删除 Episode，I/O 失败时可能已巩固一部分（重试幂等）。`max_items` 是新尝试额度，未处理的冲突重复出现并可能占额度；成功关联仅以知识证据为准，改策略不会为已关联 Episode 另建知识。
 13. `GameMemory` 的观察 / 摘要 / 关系原因 / 计划步骤都是宿主或 GM 提供，库不自动从对话识别人物是否在场、谁撒谎或摘要真伪；`confidence` 是宿主声明的排序权重，不是校准概率。v0.5 默认 Character 只按 Active 观察取 Episode、只按 holder=actor 取知识；`RecallOptions::world` 才恢复 scope OR 观察。撤回观察不删 Episode；`retract_episode / correct_episode` 才会从召回隐藏事件并级联撤回其观察 / 失效引用摘要。取消某角色可见性用 `forget_memory_for_actor`。
 14. 叙事摘要只保存宿主给的文本、证据 ID、读者、修订与有效时间窗 / 显式失效；不做自动摘要或事实冲突检测，也不根据新观察自动失效（Episode 撤回 / 更正会级联失效引用摘要）。摘要的证据指向 Episode，不证明文本蕴含关系；`visible_to` 阻止读者读到无权限证据，不判断秘密该不该告诉谁。
-15. 关系仍只有三维有向数值态度（没有公开 / 私下双态度、关系类型、阵营 / 声望图或自动传播）；关系 / 承诺历史只追加、没有自动压缩 / 配额。`settle_commitment` 可强制 Fulfilled / Broken 的 Episode 证据，但步骤仍由宿主更新；`due_commitments` / `due_commitment_steps` 与触发式提醒只在调用时计算，不后台调度、不自动完成或判违约；重复 / 循环计划没有自动生成器。
-16. 触发召回的按角色使用强度使用反馈加权公式（见 [参数](PARAMETERS.md)）与 8% 的排序增益，只影响知识 / Episode / 承诺 / 关系 / 摘要的召回排序，不会直接修改生命周期重要度。`recall_for` 只读；`trigger_recall`（可按 trigger_id 幂等）与 `record_memory_feedback(Used/Ignored)` 写使用记录，有 pending 时随本回合提交 / 丢弃。`forget_memory_for_actor` 是显式隐藏，**没有**按角色阈值自动批量遗忘的后台策略。
+15. v0.6 起关系有私下 `attitude` 与公开 `public_attitude` 两套三维数值，另有显式阵营 / 成员 / 角色持有的声望、显式无向地点图；它们仍由宿主 / GM 写，不做自动态度传播、信誉推理、派系战争、地点坐标 / 自动切场景或路线规划。关系 / 承诺历史只追加、没有自动压缩 / 配额。`settle_commitment` 可强制 Fulfilled / Broken 的 Episode 证据，但步骤仍由宿主更新；到期提醒只在调用时计算，不后台调度、不自动完成或判违约。
+16. 触发召回的按角色使用强度反馈加权公式（见 [参数](PARAMETERS.md)）与 8% 排序增益只影响召回排序，不会直接修改生命周期重要度。`recall_for` 只读；`trigger_recall` / `record_memory_feedback` 写使用记录并随回合提交 / 丢弃。`ActorForgettingPolicy` 的 `preview_actor_forgetting(_candidates)` / `apply_actor_forgetting` 是显式按角色阈值批量遗忘；仅覆盖已有使用记录的记忆，冷启动 `.unrecalled_min_age_turns` 只额外覆盖从未触发过 Episode 召回的旧 Active 观察，不覆盖知识 / 承诺 / 摘要 / 关系的“从未使用”，也不在后台自动运行。
 17. 幂等事件入口只在同一个 `GameMemory` workspace 去重；回执键与原始 Episode 请求正文绑定，同键不同正文明确拒绝。父事件必须已存在或本回合更早缓冲，`sequence` 只解同分 / 同游戏时间的召回先后，不替代游戏权威事件日志，也不提供跨进程分布式去重。自动 ID 由回合 / 游戏时间 / 域 / 非序号确定生成，便于相同输入重放，但不是事务提交号；安全槽 / 检查点名仍带随机后缀。
 18. `game/state.json` 是明文、无签名的宿主文件。重开校验会检查结构、语义、时间界限、摘要替代引用、事件回执重复，并把 pending 投影为提交后快照再校验；但无法证明一份被同时改写正文与哈希 / 证据引用的文件是“原版”，也不提供跨 Hub / game 文件的加密一致性证明。同 `(actor, episode)` 新 API 只允许一条 Active 观察；v0.4.0 遗留的重复项按固定优先级选一条，不自动合并或删除。回执哈希用于幂等绑定，不是事件来源真实性证明。
-19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；没有自动事实核验、谣言传播、嵌套信念或意图推断。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示不修数据。角色遗忘是显式隐藏，响应使用强度反馈，但没有按角色重要性自动归档。关系仍无公开 / 私下双态度、阵营 / 声望图；游戏存档仍不包含宿主真实状态。
+19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；没有自动事实核验、嵌套信念或意图推断。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示（含转述来源失活、摘要读者证据不可见）不修数据。v0.7 `retell_observation` 是宿主显式转述，默认每手置信度乘 0.8 是固定权重而非校准概率，不自动判断谁会说 / 相信 / 撒谎；`retract_observation` 会级联撤回仍 Active 的转述后代，已经传播的 `Observation` 不会被改写为另一真相。游戏存档仍不包含宿主真实游戏状态。
 
 **后续可做（按价值排序）**
 
@@ -44,4 +44,4 @@
 - [ ] 基准数据（延迟、召回、体积）与规模压测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](DESIGN.md)；版本变化见 [`CHANGELOG.md`](../CHANGELOG.md)；
-本版摘要与升级注意见 [`docs/release-notes-v0.5.0.md`](release-notes-v0.5.0.md)；更早版本见 [更新记录](../CHANGELOG.md) 与 [文档索引](README.md)。
+当前已发布摘要见 [v0.6.0 发布说明](release-notes-v0.6.0.md)，下一版本本地候选见 [v0.7.0 本地候选说明](release-notes-v0.7.0.md)；更早版本见 [更新记录](../CHANGELOG.md) 与 [文档索引](README.md)。

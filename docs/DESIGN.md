@@ -1,4 +1,4 @@
-﻿# 设计说明（Rust 重写）
+# 设计说明（Rust 重写）
 
 > 面向维护者。用户文档见 [文档索引](README.md)，项目概览见 [主页](../README.md)。
 >
@@ -558,6 +558,39 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `settle_commitment` 要求 Fulfilled / Broken 有 Episode 证据并写承诺历史；`audit_game_memory` 只读检查
   world 事实未转信念、过期 Open 承诺、孤立观察 / 无证据结算等。摘要 / 观察 / 关系原因 / 步骤提醒都要求宿主或 GM 明确写入，
   不自动从对话抽取；关系仍只有数值态度，没有阵营 / 声望图。
+
+### 3.15.1 v0.6 游戏生活层：双态度、阵营声望、地点图与按角色遗忘
+
+- **公开与私下是两套状态，不是两个模型推断**：同一 `from → to` 记录同时保存私下 `attitude`
+  与可缺省 `public_attitude`；`RelationshipEvent.channel` 标明操作针对哪套状态，撤回分别写各自
+  `Removed`。公开 / 私下都只是宿主声明的数值，不自动传播、不推导阵营立场。
+- **阵营声望是角色持有的评价**：阵营成员列表与 `(actor, faction) → value` 声望分开存储；Character
+  提示只带所属阵营与该角色自己持有的评价，不把其他角色私下评价视为已知。阵营 / 声望不自动随
+  关系或事件变化。
+- **地点图只做显式拓扑**：节点 + 无向非负整数边；`shortest_location_distance` 用 Dijkstra，
+  不连通的节点为 `None`，`nearby_locations` 按 `(距离, ID)` 排序。不是坐标系统、场景切换器或
+  宿主世界地图，重开校验边对称 / 端点存在 / 无自环。
+- **自动遗忘策略也是显式的**：`ActorForgettingPolicy` 按角色使用记录强度、年龄与来源过滤，
+  `preview_*` 只读，apply 在 pending 写 `ActorMemorySuppression`；不删共享存储，commit 持久、
+  discard 回滚。`.unrecalled_min_age_turns` 仅扩展从未触发 Episode 召回的旧 Active 观察，不把
+  从未使用的知识 / 承诺 / 摘要 / 关系纳入冷启动；没有后台定时器或自动重建。
+
+### 3.15.2 v0.7 本地候选：转述来源链、失效生命周期与冷启动遗忘
+
+- **转述是有来源链的显式观察，不是自动谣言模拟**：`retell_observation` 从 Active 来源观察新建
+  听者的观察，沿用同一 Episode，记录 `derived_from_observation_id / hop_count / origin_actor_id`，
+  默认 Heard、置信度每手乘 0.8。仍受唯一 Active 约束；来源撤回 / 事件更正后拒绝继续转述。
+  重开校验手数连续、父 actor / Episode / 根源与时间一致；直接观察的根源只能是自己或旧缺省。
+- **撤回向转述后代传播**：`retract_observation(id)` 遍历所有传递后代（即使中间已经被撤回），
+  把仍 Active 的一并撤回，原因记“来源观察 … 已撤回”；幂等重试可修复旧 v0.7 数据残留，审计报告
+  `derived_observation_source_inactive`。已经形成的转述链保留用于追溯，不再从默认召回可见。
+- **摘要历史记录失效，不只记录正文改写**：显式失效与 Episode 级联失效追加相同 revision 的
+  Invalidated 快照；升级前缺快照的失效版本在读取历史时补出。旧无历史数据只能保留当前正文 /
+  证据 / 失效原因，不能伪造已丢失的旧状态元数据；召回仍对每位读者重新检查 scope 与 Active 证据，
+  审计提示 `summary_evidence_unavailable_to_reader`。
+- **冷启动候选与使用记录候选分开输出**：旧 `preview_actor_forgetting` 保持使用记录语义；
+  `preview_actor_forgetting_candidates` 可附带 `strength=None / last_recalled_turn=None` 的冷启动
+  观察候选。apply 统一写同一种 suppression，因此 restore / discard / 跨进程重开语义不变。
 
 ### 3.16 错误与体检
 

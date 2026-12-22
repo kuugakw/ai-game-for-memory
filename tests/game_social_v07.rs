@@ -1,8 +1,9 @@
 use std::fs;
 
 use ai_game_for_memory::{
-    EpisodeRequest, GameMemory, ObservationChannel, ObservationRequest, RecallOptions,
-    RetellObservationRequest, StorySummaryKind, StorySummaryRequest, StorySummaryStatus,
+    ActorForgettingPolicy, EpisodeRequest, GameMemory, ObservationChannel, ObservationRequest,
+    ObservationStatus, RecallOptions, RecallSource, RetellObservationRequest, StorySummaryKind,
+    StorySummaryRequest, StorySummaryStatus,
 };
 use serde_json::{json, Value};
 
@@ -126,7 +127,7 @@ fn summary_history_records_invalidation_and_correction_cascade() {
         Some("作者重写章节")
     );
 
-    game.begin_turn(12).unwrap();
+    game.begin_turn(13).unwrap();
     game.record_episode(EpisodeRequest::new(12, "会被撤回的章节证据").episode_id("evt_retracted"))
         .unwrap();
     game.set_story_summary(
@@ -280,4 +281,213 @@ fn validation_rejects_forged_direct_origin_and_active_observation_on_corrected_e
         Err(ai_game_for_memory::MemoryError::Corrupt(message))
             if message.contains("已撤回 / 更正")
     ));
+}
+
+#[test]
+fn retracting_rumor_source_cascades_descendants_and_repairs_legacy_active_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "码头的秘密货箱").episode_id("evt_rumor"))
+        .unwrap();
+    game.observe(
+        ObservationRequest::new("bob", "evt_rumor", ObservationChannel::Witnessed).id("obs_b"),
+    )
+    .unwrap();
+    game.retell_observation(RetellObservationRequest::new("obs_b", "alice").id("obs_a"))
+        .unwrap();
+    game.retell_observation(RetellObservationRequest::new("obs_a", "carol").id("obs_c"))
+        .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(11).unwrap();
+    let root = game
+        .retract_observation("obs_b", Some("Bob 承认自己只是猜测"))
+        .unwrap();
+    assert_eq!(
+        root.retraction_reason.as_deref(),
+        Some("Bob 承认自己只是猜测")
+    );
+    game.commit_turn().unwrap();
+    for observation in game.observations(None, true) {
+        assert_eq!(observation.status, ObservationStatus::Retracted);
+        if observation.observation_id != "obs_b" {
+            assert!(observation
+                .retraction_reason
+                .as_deref()
+                .unwrap()
+                .contains("来源观察 `obs_b` 已撤回"));
+        }
+    }
+    // 再次撤回已撤回的根是幂等成功，不改变链。
+    game.begin_turn(12).unwrap();
+    game.retract_observation("obs_b", None).unwrap();
+    game.commit_turn().unwrap();
+    assert!(game
+        .recall_for("carol", &RecallOptions::new("秘密货箱"))
+        .unwrap()
+        .episodes
+        .is_empty());
+    drop(game);
+
+    // 模拟旧 v0.7 状态：根与中间已撤回，但末端仍有遗留 Active；审计应提示且幂等撤回根可修复。
+    let path = dir.path().join("game").join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["current"]["observations"]["obs_c"]["status"] = json!("active");
+    state["current"]["observations"]["obs_c"]["retracted_turn"] = Value::Null;
+    state["current"]["observations"]["obs_c"]["retraction_reason"] = Value::Null;
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    let mut game = GameMemory::open(dir.path()).unwrap();
+    let audit = game.audit_game_memory();
+    assert!(audit.issues.iter().any(|issue| {
+        issue.code == "derived_observation_source_inactive"
+            && issue.memory_ids.contains(&"obs_c".to_string())
+    }));
+    game.begin_turn(13).unwrap();
+    let repaired = game
+        .retract_observation("obs_b", Some("重试时的新原因不应覆盖已记录历史"))
+        .unwrap();
+    assert_eq!(
+        repaired.retraction_reason.as_deref(),
+        Some("Bob 承认自己只是猜测")
+    );
+    game.commit_turn().unwrap();
+    let carol = game
+        .observations(Some("carol"), true)
+        .into_iter()
+        .find(|item| item.observation_id == "obs_c")
+        .unwrap();
+    assert_eq!(carol.status, ObservationStatus::Retracted);
+    assert!(carol
+        .retraction_reason
+        .as_deref()
+        .unwrap()
+        .contains("来源观察 `obs_b` 已撤回"));
+    assert!(carol
+        .retraction_reason
+        .as_deref()
+        .unwrap()
+        .contains("Bob 承认自己只是猜测"));
+    assert!(!carol
+        .retraction_reason
+        .as_deref()
+        .unwrap()
+        .contains("重试时的新原因"));
+}
+
+#[test]
+fn audit_flags_summary_reader_that_lost_visible_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(
+        EpisodeRequest::new(10, "只给 Alice 看的秘密")
+            .episode_id("evt_reader")
+            .scope(GameMemory::private_scope("alice")),
+    )
+    .unwrap();
+    game.observe(
+        ObservationRequest::new("bob", "evt_reader", ObservationChannel::Heard)
+            .source_actor("alice")
+            .id("obs_reader_bob"),
+    )
+    .unwrap();
+    game.set_story_summary(
+        StorySummaryRequest::new(
+            StorySummaryKind::Chapter,
+            "读者校验",
+            "Alice 和 Bob 都知道的秘密",
+            ["evt_reader"],
+        )
+        .id("ss_reader")
+        .visible_to(["alice", "bob"]),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(11).unwrap();
+    game.retract_observation("obs_reader_bob", Some("Bob 听错了"))
+        .unwrap();
+    let audit = game.audit_game_memory();
+    let issue = audit
+        .issues
+        .iter()
+        .find(|issue| issue.code == "summary_evidence_unavailable_to_reader")
+        .expect("summary reader should be flagged");
+    assert!(issue.memory_ids.contains(&"ss_reader".to_string()));
+    assert!(issue.memory_ids.contains(&"bob".to_string()));
+    assert!(!issue.memory_ids.contains(&"alice".to_string()));
+    let bob_summaries = game
+        .recall_for("bob", &RecallOptions::new("秘密"))
+        .unwrap()
+        .summaries;
+    assert!(bob_summaries.is_empty());
+}
+
+#[test]
+fn cold_start_actor_forgetting_is_opt_in_only_for_old_unrecalled_observations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "从未再被想起的旧事").episode_id("evt_cold"))
+        .unwrap();
+    game.observe(
+        ObservationRequest::new("alice", "evt_cold", ObservationChannel::Witnessed).id("obs_cold"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    for time in [20, 30, 40] {
+        game.begin_turn(time).unwrap();
+        game.commit_turn().unwrap();
+    }
+    game.begin_turn(50).unwrap();
+    let policy = ActorForgettingPolicy::new(0.6, 3).sources([RecallSource::Episode]);
+    assert!(game
+        .preview_actor_forgetting_candidates("alice", &policy)
+        .unwrap()
+        .is_empty());
+    assert!(game
+        .apply_actor_forgetting("alice", &policy)
+        .unwrap()
+        .is_empty());
+    let cold = policy.clone().unrecalled_min_age_turns(3);
+    let candidates = game
+        .preview_actor_forgetting_candidates("alice", &cold)
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].memory_id, "evt_cold");
+    assert_eq!(candidates[0].source, RecallSource::Episode);
+    assert_eq!(candidates[0].age_turns, 4);
+    assert_eq!(candidates[0].last_recalled_turn, None);
+    assert_eq!(candidates[0].strength, None);
+    // 旧的使用记录预览保持兼容：不把冷启动候选混进 MemoryUsage 列表。
+    assert!(game
+        .preview_actor_forgetting("alice", &cold)
+        .unwrap()
+        .is_empty());
+    let applied = game.apply_actor_forgetting("alice", &cold).unwrap();
+    assert_eq!(applied.len(), 1);
+    assert!(applied[0]
+        .reason
+        .contains("unrecalled observation age 4 >= 3"));
+    assert!(game
+        .recall_for("alice", &RecallOptions::new("旧事"))
+        .unwrap()
+        .episodes
+        .is_empty());
+    game.discard_turn().unwrap();
+    assert_eq!(
+        game.recall_for("alice", &RecallOptions::new("旧事"))
+            .unwrap()
+            .episodes
+            .len(),
+        1
+    );
+    game.begin_turn(50).unwrap();
+    game.apply_actor_forgetting("alice", &cold).unwrap();
+    game.commit_turn().unwrap();
+    assert_eq!(game.actor_suppressions(Some("alice")).len(), 1);
+    assert!(game
+        .recall_for("alice", &RecallOptions::new("旧事"))
+        .unwrap()
+        .episodes
+        .is_empty());
 }

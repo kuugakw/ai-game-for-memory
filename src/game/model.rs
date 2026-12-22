@@ -1741,7 +1741,8 @@ pub struct ActorMemorySuppression {
     pub game_time: i64,
 }
 
-/// 自动角色遗忘策略：只对已有使用记录的低强度旧记忆生效。
+/// 自动角色遗忘策略：默认只选择已有使用记录的低强度旧记忆；
+/// 可选 `unrecalled_min_age_turns` 额外覆盖从未触发 Episode 召回的旧 Active 观察。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorForgettingPolicy {
     /// 考虑的记忆来源。
@@ -1750,6 +1751,10 @@ pub struct ActorForgettingPolicy {
     pub min_age_turns: u64,
     /// 使用强度不高于此值才遗忘。
     pub max_strength: f32,
+    /// 可选冷启动遗忘：角色的 Active 观察从未触发过 Episode 召回时，
+    /// 按观察创建回合计时，至少经过这么多回合同样可遗忘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecalled_min_age_turns: Option<u64>,
 }
 
 impl ActorForgettingPolicy {
@@ -1765,6 +1770,7 @@ impl ActorForgettingPolicy {
             ],
             min_age_turns,
             max_strength,
+            unrecalled_min_age_turns: None,
         }
     }
 
@@ -1773,6 +1779,30 @@ impl ActorForgettingPolicy {
         self.sources = sources.into_iter().collect();
         self
     }
+
+    /// 启用冷启动遗忘：从未触发召回的 Active 观察，在创建回合达到阈值时也可遗忘。
+    /// 只影响 `sources` 含 `RecallSource::Episode` 的策略。
+    pub fn unrecalled_min_age_turns(mut self, turns: u64) -> Self {
+        self.unrecalled_min_age_turns = Some(turns);
+        self
+    }
+}
+
+/// 一次自动角色遗忘预览的候选：既有使用强度低的旧记忆，也有可选的冷启动观察。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActorForgettingCandidate {
+    /// 将对其隐藏记忆的角色。
+    pub actor_id: String,
+    /// 被考虑的召回来源。
+    pub source: RecallSource,
+    /// 来源内的记忆 ID（Episode 遗忘时是 episode_id）。
+    pub memory_id: String,
+    /// 最近一次触发召回的回合；从未召回为 None。
+    pub last_recalled_turn: Option<u64>,
+    /// 距最近召回（或对冷启动观察：距观察创建）的回合数。
+    pub age_turns: u64,
+    /// 当前使用强度；冷启动 / 从未召回为 None。
+    pub strength: Option<f32>,
 }
 
 /// 一个阵营及其成员。阵营本身在所有角色间可见，声望是角色持有的评价。

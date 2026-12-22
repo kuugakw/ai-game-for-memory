@@ -21,7 +21,7 @@ cargo run --locked --example game_memory
 cargo package --locked
 ```
 
-测试共 **223** 项（本地 v0.7.0 候选）：45 个单元测试 + 177 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
+测试共 **226** 项（本地 v0.7.0 候选）：45 个单元测试 + 180 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。覆盖包括：
 
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
 - 归档路由 / 幂等重放 / 强制分类 / 坏行容忍 / 过期文件清理；
@@ -42,7 +42,7 @@ cargo package --locked
 - 0.4.1 认知语义审计（`tests/game_cognition_audit.rs` 5 个公共 API 回归）：同幂等键改 source / parent / sequence（pending 或已提交）全部拒绝、仅空白规范化可重放；`observed_only` 查询仅命中 participants 也能找到，同 actor+episode 拒绝第二条 Active 观察、撤回后可新建且旧记录仍可审计；pending 回合的 recall / trigger / due 使用有效回合时间，看到 pending 新承诺 / 新关系 / 新摘要与未来时间窗，使用强度年龄不在 commit 前多算一回合且提交前后解释一致；损坏 pending 观察置信度在 open 就返回 `Corrupt` 而不是提交后才发现；Active 摘要幽灵 `superseded_by` 被拒绝、revision=u32::MAX 的再次修订返回错误不溢出。
 - 0.5 游戏认知与后果层（`tests/game_cognition_v05.rs` 9 个公共 API 回归）：默认 Character 只取角色信念 / 观察 / 知情人承诺 / visible_to 摘要且 World 显式兼容；私有证据不能进入 world 摘要，修订历史保存旧正文且读者隔离；Episode 更正隐藏旧事件、撤回旧观察、失效引用摘要并可给替代事件重新观察；触发同键重放不加使用次数 / 异请求拒绝，Used / Ignored 反馈进入强度和 pending 回滚；Fulfilled / Broken 强制证据与 known_to 知情圈；按角色遗忘 / 恢复；摘要历史、更正、触发回执、反馈、遗忘随 reopen 与 save/load 一起恢复；revoke_scope / 撤回观察后摘要访问重验且状态仍可重开；切换场景后同 trigger_id 重放、pending 审计不误报；结算证据之后被更正会由审计发现。旧 0.4 世界视图测试改为显式 `RecallOptions::world`。
 - 0.6 本地生活层（`tests/game_life_v06.rs` 4 个公共 API 回归）：私自态度与公开立场分离、公开 / 私下历史通道与提示；阵营成员 / 声望缓冲、按角色召回与持久化；地点图最短路 / 可达范围 / 链接校验；自动遗忘策略只选低强度旧使用记录、保留高使用反馈记忆、pending 生效并可 discard 回滚。
-- 0.7 本地社会层（`tests/game_social_v07.rs` 5 个公共 API 回归）：三手观察转述的置信度衰减、来源链 / 根源 / prompt、重复转述与撤回后禁转述、重开持久；显式摘要失效、Episode 更正级联失效与旧版补录的生命周期历史；升级前已失效摘要读取补最终快照；直接观察伪造根源与已更正事件上 Active 观察被校验拒绝。
+- 0.7 本地社会层（`tests/game_social_v07.rs` 8 个公共 API 回归）：三手观察转述的置信度衰减、来源链 / 根源 / prompt、重复转述与撤回后禁转述、重开持久；显式摘要失效、Episode 更正级联失效与旧版补录的生命周期历史；升级前已失效摘要读取补最终快照；直接观察伪造根源与已更正事件上 Active 观察被校验拒绝；转述来源撤回的传递级联 / 旧残留幂等修复与审计；摘要读者失去 scope / 证据的审计；冷启动遗忘 opt-in、候选预览、pending / discard / commit。
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。

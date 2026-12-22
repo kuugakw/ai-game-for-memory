@@ -511,38 +511,86 @@ impl GameMemory {
         observation_id: &str,
         reason: Option<&str>,
     ) -> Result<Observation> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn()?.clone();
         let id = observation_id.trim();
-        let mut observation = pending
-            .observation_upserts
+        let observations = self.effective_observations();
+        let observation = observations
             .get(id)
-            .or_else(|| self.state.current.observations.get(id))
             .cloned()
             .ok_or_else(|| MemoryError::NotFound(format!("观察 `{id}` 不存在")))?;
-        if observation.status == ObservationStatus::Retracted {
+        // 先找出所有仍 Active 的传递后代；即使根早已撤回，也允许幂等调用修复旧数据里
+        // 遗留的 Active 子观察。
+        let mut family = BTreeSet::from([id.to_string()]);
+        loop {
+            let added: Vec<String> = observations
+                .values()
+                .filter(|item| {
+                    !family.contains(&item.observation_id)
+                        && item
+                            .derived_from_observation_id
+                            .as_ref()
+                            .is_some_and(|parent| family.contains(parent))
+                })
+                .map(|item| item.observation_id.clone())
+                .collect();
+            if added.is_empty() {
+                break;
+            }
+            family.extend(added);
+        }
+        let mut to_retract: BTreeSet<String> = family
+            .into_iter()
+            .filter(|candidate| {
+                observations
+                    .get(candidate)
+                    .is_some_and(|item| item.status == ObservationStatus::Active)
+            })
+            .collect();
+        if to_retract.is_empty() {
             return Ok(observation);
         }
-        let reason = match reason.map(str::trim) {
-            Some("") => {
-                return Err(MemoryError::InvalidInput(
-                    "撤回原因不能是空字符串；不提供请传 None".into(),
-                ));
+        // 已撤回的根保持原原因；幂等重试传入的新 reason 不会覆盖已记录的历史，
+        // 后代修复说明也沿用原原因，避免根与后代的来源描述不一致。
+        let already_retracted = observation.status == ObservationStatus::Retracted;
+        let reason = if already_retracted {
+            None
+        } else {
+            match reason.map(str::trim) {
+                Some("") => {
+                    return Err(MemoryError::InvalidInput(
+                        "撤回原因不能是空字符串；不提供请传 None".into(),
+                    ));
+                }
+                value => value.map(str::to_string),
             }
-            value => value.map(str::to_string),
         };
-        observation.status = ObservationStatus::Retracted;
-        observation.updated_turn = pending.turn_id;
-        observation.retracted_turn = Some(pending.turn_id);
-        observation.retraction_reason = reason;
+        let target_reason = reason.or_else(|| observation.retraction_reason.clone());
+        let mut retracted_target = observation.clone();
         let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
-            .observation_upserts
-            .insert(id.to_string(), observation.clone());
+        let next_pending = next.pending.as_mut().expect("已确认打开回合");
+        for candidate in std::mem::take(&mut to_retract) {
+            let mut item = observations[&candidate].clone();
+            item.status = ObservationStatus::Retracted;
+            item.updated_turn = pending.turn_id;
+            item.retracted_turn = Some(pending.turn_id);
+            item.retraction_reason = if candidate == id {
+                target_reason.clone()
+            } else {
+                Some(match &target_reason {
+                    Some(root_reason) => {
+                        format!("来源观察 `{id}` 已撤回：{root_reason}")
+                    }
+                    None => format!("来源观察 `{id}` 已撤回"),
+                })
+            };
+            if candidate == id {
+                retracted_target = item.clone();
+            }
+            next_pending.observation_upserts.insert(candidate, item);
+        }
         self.write_state(&next)?;
         self.state = next;
-        Ok(observation)
+        Ok(retracted_target)
     }
 
     /// 已提交观察列表；可按角色过滤，默认跳过已撤回。
@@ -1321,13 +1369,38 @@ impl GameMemory {
             .collect()
     }
 
-    /// 预览按角色遗忘策略会隐藏的使用记录；只读，不改状态。
-    /// 只考虑已有触发使用记录的记忆；从未召回过的内容不在自动策略范围。
+    /// 预览由使用记录触发的按角色遗忘候选；只读，不改状态。
+    /// 只返回已有触发使用记录的记忆，保持旧返回类型兼容；要查看启用冷启动后的
+    /// 从未召回观察候选，请用 `preview_actor_forgetting_candidates`。
     pub fn preview_actor_forgetting(
         &self,
         actor_id: &str,
         policy: &ActorForgettingPolicy,
     ) -> Result<Vec<MemoryUsage>> {
+        let candidates = self.preview_actor_forgetting_candidates(actor_id, policy)?;
+        let usage = self.effective_usage();
+        Ok(candidates
+            .into_iter()
+            .filter(|candidate| candidate.strength.is_some())
+            .filter_map(|candidate| {
+                usage
+                    .get(&usage_key(
+                        &candidate.actor_id,
+                        candidate.source,
+                        &candidate.memory_id,
+                    ))
+                    .cloned()
+            })
+            .collect())
+    }
+
+    /// 预览所有会命中的候选：包含有使用记录的低强度旧记忆，以及策略显式启用时
+    /// `unrecalled_min_age_turns` 覆盖到的、从未触发 Episode 召回的 Active 观察。
+    pub fn preview_actor_forgetting_candidates(
+        &self,
+        actor_id: &str,
+        policy: &ActorForgettingPolicy,
+    ) -> Result<Vec<ActorForgettingCandidate>> {
         let actor_id = actor_id.trim();
         if !self.state.current.actors.contains_key(actor_id) {
             return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
@@ -1339,8 +1412,8 @@ impl GameMemory {
         }
         let turn = self.effective_turn();
         let suppressions = self.effective_actor_suppressions();
-        let mut candidates: Vec<MemoryUsage> = self
-            .effective_usage()
+        let usages = self.effective_usage();
+        let mut candidates: Vec<ActorForgettingCandidate> = usages
             .values()
             .filter(|usage| {
                 usage.actor_id == actor_id
@@ -1353,37 +1426,83 @@ impl GameMemory {
                         &usage.memory_id,
                     ))
             })
-            .cloned()
+            .map(|usage| ActorForgettingCandidate {
+                actor_id: usage.actor_id.clone(),
+                source: usage.source,
+                memory_id: usage.memory_id.clone(),
+                last_recalled_turn: Some(usage.last_recalled_turn),
+                age_turns: turn.saturating_sub(usage.last_recalled_turn),
+                strength: Some(usage.strength(turn)),
+            })
             .collect();
+        if policy.sources.contains(&RecallSource::Episode) {
+            if let Some(min_age) = policy.unrecalled_min_age_turns {
+                let observations = self.effective_observations();
+                let mut oldest_observation: BTreeMap<String, u64> = BTreeMap::new();
+                for observation in observations.values().filter(|item| {
+                    item.actor_id == actor_id && item.status == ObservationStatus::Active
+                }) {
+                    oldest_observation
+                        .entry(observation.episode_id.clone())
+                        .and_modify(|oldest| *oldest = (*oldest).min(observation.created_turn))
+                        .or_insert(observation.created_turn);
+                }
+                for (episode_id, created_turn) in oldest_observation {
+                    let key = usage_key(actor_id, RecallSource::Episode, &episode_id);
+                    let age_turns = turn.saturating_sub(created_turn);
+                    if !usages.contains_key(&key)
+                        && !suppressions.contains_key(&key)
+                        && age_turns >= min_age
+                    {
+                        candidates.push(ActorForgettingCandidate {
+                            actor_id: actor_id.to_string(),
+                            source: RecallSource::Episode,
+                            memory_id: episode_id,
+                            last_recalled_turn: None,
+                            age_turns,
+                            strength: None,
+                        });
+                    }
+                }
+            }
+        }
         candidates.sort_by(|left, right| {
-            left.strength(turn)
-                .total_cmp(&right.strength(turn))
+            left.strength
+                .unwrap_or(-1.0)
+                .total_cmp(&right.strength.unwrap_or(-1.0))
                 .then_with(|| left.source.cmp(&right.source))
                 .then_with(|| left.memory_id.cmp(&right.memory_id))
         });
         Ok(candidates)
     }
 
-    /// 应用角色遗忘策略；在当前 pending 回合把这些低强度旧记忆标为遗忘，commit 后生效。
+    /// 应用角色遗忘策略；在当前 pending 回合把这些低强度旧记忆（以及启用冷启动时从未召回的旧观察）
+    /// 标为遗忘，commit 后生效。
     pub fn apply_actor_forgetting(
         &mut self,
         actor_id: &str,
         policy: &ActorForgettingPolicy,
     ) -> Result<Vec<ActorMemorySuppression>> {
         let pending = self.pending_turn()?.clone();
-        let candidates = self.preview_actor_forgetting(actor_id, policy)?;
+        let candidates = self.preview_actor_forgetting_candidates(actor_id, policy)?;
         let mut suppressions = Vec::with_capacity(candidates.len());
-        for usage in candidates {
-            suppressions.push(ActorMemorySuppression {
-                actor_id: usage.actor_id.clone(),
-                source: usage.source,
-                memory_id: usage.memory_id.clone(),
-                reason: format!(
+        for candidate in candidates {
+            let reason = match candidate.strength {
+                Some(strength) => format!(
                     "actor forgetting policy: strength {:.3} <= {:.3}, age >= {} turns",
-                    usage.strength(pending.turn_id),
-                    policy.max_strength,
-                    policy.min_age_turns
+                    strength, policy.max_strength, policy.min_age_turns
                 ),
+                None => format!(
+                    "actor forgetting policy: unrecalled observation age {} >= {} turns",
+                    candidate.age_turns,
+                    policy.unrecalled_min_age_turns.unwrap_or_default()
+                ),
+            };
+            suppressions.push(ActorMemorySuppression {
+                actor_id: candidate.actor_id,
+                source: candidate.source,
+                memory_id: candidate.memory_id,
+                reason,
                 turn: pending.turn_id,
                 game_time: pending.game_time,
             });
@@ -1445,6 +1564,29 @@ impl GameMemory {
                 ],
             });
         }
+        for observation in observations.values().filter(|item| {
+            item.status == ObservationStatus::Active
+                && item
+                    .derived_from_observation_id
+                    .as_ref()
+                    .is_some_and(|parent| {
+                        observations
+                            .get(parent)
+                            .is_none_or(|source| source.status != ObservationStatus::Active)
+                    })
+        }) {
+            issues.push(GameAuditIssue {
+                code: "derived_observation_source_inactive".into(),
+                message: "Active 转述观察的来源观察已撤回 / 缺失；请撤回该转述（幂等 retract_observation 会同时处理仍 Active 的后代）。".into(),
+                memory_ids: vec![
+                    observation.observation_id.clone(),
+                    observation
+                        .derived_from_observation_id
+                        .clone()
+                        .unwrap_or_default(),
+                ],
+            });
+        }
         for summary in summaries.values().filter(|item| {
             item.status == StorySummaryStatus::Active
                 && (item
@@ -1467,6 +1609,41 @@ impl GameMemory {
                 message: message.into(),
                 memory_ids: vec![summary.summary_id.clone()],
             });
+        }
+        for summary in summaries.values().filter(|item| {
+            item.status == StorySummaryStatus::Active
+                && !item.visible_to.is_empty()
+                && !item
+                    .episode_ids
+                    .iter()
+                    .any(|id| corrections.contains_key(id))
+        }) {
+            let mut blocked_readers = Vec::new();
+            for reader_id in &summary.visible_to {
+                let Some(reader) = self.state.current.actors.get(reader_id) else {
+                    blocked_readers.push(reader_id.clone());
+                    continue;
+                };
+                let evidence_visible = summary.episode_ids.iter().all(|episode_id| {
+                    self.effective_episode_scope(episode_id)
+                        .is_some_and(|scope| {
+                            Self::actor_has_scope(reader, &scope)
+                                || best_observation(&observations, reader_id, episode_id).is_some()
+                        })
+                });
+                if !Self::actor_has_scope(reader, &summary.scope) || !evidence_visible {
+                    blocked_readers.push(reader_id.clone());
+                }
+            }
+            if !blocked_readers.is_empty() {
+                let mut ids = vec![summary.summary_id.clone()];
+                ids.extend(blocked_readers);
+                issues.push(GameAuditIssue {
+                    code: "summary_evidence_unavailable_to_reader".into(),
+                    message: "Active 摘要列出的部分读者无法访问摘要 scope 或全部证据（例如观察已撤回 / scope 已收回）；Character 召回会跳过整条摘要，请补观察 / 调整 visible_to 或修订摘要。".into(),
+                    memory_ids: ids,
+                });
+            }
         }
         for commitment in commitments.values().filter(|item| {
             item.status == CommitmentStatus::Open && item.due_at.is_some_and(|due| due < now)
