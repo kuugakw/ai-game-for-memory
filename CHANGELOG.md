@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.7.0 — 本地候选（未发布）
+
+- 新增观察转述 / 谣言链：`RetellObservationRequest` / `retell_observation` / `observation_chain`，记录 `derived_from_observation_id / hop_count / origin_actor_id`，默认置信度每转一手乘 0.8，提示显示转述手数与根源；重开校验转述链一致。摘要失效 / Episode 更正级联失效也写入 `story_summary_history`（含旧版补录）。详见 [本地候选说明](docs/release-notes-v0.7.0.md)。**未推送、未打 tag、未发布**。
+- 审查修正：升级前已失效摘要读取时补最终 Invalidated 快照；直接观察伪造根源、已更正事件上 Active 观察被拒绝；更旧且无历史的摘要只能保留当前正文 / 证据 / 失效原因，无法还原失效前状态元数据。
+
 ## 0.6.0 — 2026-12-22 · 游戏生活层
 
 - 新增关系公开 / 私下双态度与通道历史、阵营与声望、无向地点图最短路 / 邻近查询、按角色阈值自动遗忘与预览；角色级召回 / 提示与快照校验同步扩展。双平台 fmt / clippy / **218 项测试**、10 示例、rustdoc、package / publish dry-run 通过；独立审查修正了关系全量移除历史、地点排序和持久化校验缺口。详见 [发布说明](docs/release-notes-v0.6.0.md)。

@@ -3186,8 +3186,17 @@ impl RecallBundle {
                                     (None, Some(note)) => note.to_string(),
                                     (None, None) => "未注明来源".to_string(),
                                 };
+                                let relay = if observation.hop_count > 0 {
+                                    format!(
+                                        "，转述第 {} 手，根源 {}",
+                                        observation.hop_count,
+                                        observation.origin_actor_id.as_deref().unwrap_or("未知")
+                                    )
+                                } else {
+                                    String::new()
+                                };
                                 format!(
-                                    "{}（{source}，置信度 {:.2}）",
+                                    "{}（{source}，置信度 {:.2}{relay}）",
                                     observation.channel.label(),
                                     observation.confidence
                                 )
@@ -3414,6 +3423,9 @@ fn score_episode_candidate(
             observation.confidence,
             gain * 100.0
         ));
+        if observation.hop_count > 0 {
+            why.push_str(&format!("；转述第 {} 手", observation.hop_count));
+        }
     }
     let strength = GameMemory::usage_strength(
         usage,
@@ -3655,6 +3667,64 @@ fn validate_snapshot(snapshot: &GameSnapshot) -> Result<()> {
             return Err(MemoryError::Corrupt(format!(
                 "game 状态中的观察 `{id}` 不合法"
             )));
+        }
+        if observation.status == ObservationStatus::Active
+            && snapshot
+                .episode_corrections
+                .contains_key(&observation.episode_id)
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的 Active 观察 `{id}` 指向已撤回 / 更正的事件"
+            )));
+        }
+        if observation
+            .origin_actor_id
+            .as_ref()
+            .is_some_and(|origin| !snapshot.actors.contains_key(origin))
+        {
+            return Err(MemoryError::Corrupt(format!(
+                "game 状态中的观察 `{id}` 来源链根源角色不存在"
+            )));
+        }
+        match &observation.derived_from_observation_id {
+            None if observation.hop_count != 0 => {
+                return Err(MemoryError::Corrupt(format!(
+                    "game 状态中的直接观察 `{id}` 不能带转述手数"
+                )));
+            }
+            None => {
+                if observation
+                    .origin_actor_id
+                    .as_deref()
+                    .is_some_and(|origin| origin != observation.actor_id)
+                {
+                    return Err(MemoryError::Corrupt(format!(
+                        "game 状态中的直接观察 `{id}` 根源必须是观察者本人或旧数据缺省"
+                    )));
+                }
+            }
+            Some(parent_id) => {
+                let parent = snapshot.observations.get(parent_id).ok_or_else(|| {
+                    MemoryError::Corrupt(format!(
+                        "game 状态中的观察 `{id}` 引用不存在的转述父 `{parent_id}`"
+                    ))
+                })?;
+                let parent_origin = parent
+                    .origin_actor_id
+                    .as_deref()
+                    .unwrap_or(parent.actor_id.as_str());
+                if parent_id == id
+                    || parent.episode_id != observation.episode_id
+                    || observation.source_actor_id.as_deref() != Some(parent.actor_id.as_str())
+                    || parent.hop_count.checked_add(1) != Some(observation.hop_count)
+                    || observation.origin_actor_id.as_deref() != Some(parent_origin)
+                    || parent.learned_at > observation.learned_at
+                {
+                    return Err(MemoryError::Corrupt(format!(
+                        "game 状态中的观察 `{id}` 转述链不一致"
+                    )));
+                }
+            }
         }
     }
     for (id, summary) in &snapshot.summaries {

@@ -1259,6 +1259,64 @@ impl ObservationRequest {
     }
 }
 
+/// 从一个已存在的 Active 观察向另一角色转述 / 传播同一条事件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetellObservationRequest {
+    /// 转述所依据的说话者 / 作者观察 ID。
+    pub source_observation_id: String,
+    /// 听到 / 读到转述的角色。
+    pub listener_actor_id: String,
+    /// 可选显式新观察 ID。
+    pub observation_id: Option<String>,
+    /// 新渠道；默认 Heard。
+    pub channel: ObservationChannel,
+    /// 可选置信度；默认 `source.confidence × 0.8`，每多一手衰减。
+    pub confidence: Option<f32>,
+    /// 可选新来源说明（例如“Bob 在酒馆说”）。
+    pub source_note: Option<String>,
+}
+
+impl RetellObservationRequest {
+    /// 向 listener 转述 source_observation_id 对应的内容，默认渠道 Heard。
+    pub fn new(
+        source_observation_id: impl Into<String>,
+        listener_actor_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_observation_id: source_observation_id.into(),
+            listener_actor_id: listener_actor_id.into(),
+            observation_id: None,
+            channel: ObservationChannel::Heard,
+            confidence: None,
+            source_note: None,
+        }
+    }
+
+    /// 指定新观察 ID。
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.observation_id = Some(id.into());
+        self
+    }
+
+    /// 设置新渠道。
+    pub fn channel(mut self, channel: ObservationChannel) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    /// 覆盖默认衰减置信度。
+    pub fn confidence(mut self, confidence: f32) -> Self {
+        self.confidence = Some(confidence);
+        self
+    }
+
+    /// 设置新来源说明。
+    pub fn source_note(mut self, note: impl Into<String>) -> Self {
+        self.source_note = Some(note.into());
+        self
+    }
+}
+
 /// 一个角色对一条事件的具体获知记录。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
@@ -1288,6 +1346,15 @@ pub struct Observation {
     pub retracted_turn: Option<u64>,
     /// 撤回原因。
     pub retraction_reason: Option<String>,
+    /// 这条观察是从哪条观察转述 / 传播而来；直接观察为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from_observation_id: Option<String>,
+    /// 转述手数：直接观察为 0，每转述一次加 1。
+    #[serde(default)]
+    pub hop_count: u8,
+    /// 最初获知该事件的观察者；v0.5 旧数据为 None（按直接观察者处理）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_actor_id: Option<String>,
 }
 
 /// 叙事摘要种类。

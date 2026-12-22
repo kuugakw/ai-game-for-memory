@@ -1,0 +1,36 @@
+# AI Game for Memory v0.7.0（本地候选，未发布）
+
+本版只做本地提交与审查，**未 push、未打 tag、未发布**；公开最新版本仍是 v0.5.0。
+
+## 观察转述 / 谣言来源链
+
+- `Observation` 新增 `derived_from_observation_id / hop_count / origin_actor_id`：直接观察为手数 0、根源是自己；v0.5 旧数据缺省 None / 0。
+- 新增 `RetellObservationRequest::new(source_observation_id, listener_actor_id)` 与 `retell_observation`：
+  - 来源必须是 Active 观察；说话者由来源观察的 actor 推出，不能转述给已经 Active 持有同事件的角色；
+  - 默认渠道 Heard，置信度默认 `source.confidence × 0.8`，`hop_count + 1`，根源沿来源链继承；
+  - 记录 `derived_from_observation_id`，可设置显式 observation ID / confidence / source_note；
+  - 受同一 `(actor, episode)` 唯一 Active 观察约束，并在当前 pending 回合缓冲 / discard 回滚；
+  - 来源撤回 / 事件被更正后不能再继续转述，但已有转述链仍可审计。
+- 新增 `observation_chain(id)`：从最初观察到当前观察返回完整链，带环检测。
+- Character 召回 / prompt 对转述观察显示“转述第 N 手，根源 X”，分数解释也标注手数。
+- 重开校验：转述父事件 / actor / 手数连续、根源存在、获知时间、事件已更正后的旧链；直接观察不能带手数；v0.5 旧观察保持兼容。
+- 审查补强：直接观察的 `origin_actor_id` 必须是观察者本人或旧数据 None；已撤回 / 更正事件上的 Active 观察在重开时即拒绝；转述链重开往返与篡改拒绝有回归。
+
+## 摘要生命周期历史
+
+- `invalidate_story_summary` 的失效现在追加 `StorySummaryRevision` 快照（相同 revision、状态 Invalidated、原因、回合 / 时间）。
+- Episode 撤回 / 更正导致的摘要自动失效同样写入历史。
+- v0.4 / v0.5 旧摘要若没有历史，在首次失效前先补录其 Active 正文，再记录失效版本。
+- `story_summary_history` 现在能回看“过去相信的正文”以及“何时因何失效”；同一 revision 允许 Active → Invalidated 的相同修订号快照。
+- 审查补强：升级前**已经失效**的旧摘要若缺少最终失效快照，读取历史时补出当前 Invalidated 版本（v0.5 的 Active 快照 + 失效版本可完整回看；更旧且完全无历史的记录至少保留正文 / 证据 / 失效原因，无法还原旧状态元数据）。
+
+## 验证（本地候选目标）
+
+- 新增 `tests/game_social_v07.rs` 5 个公共 API 回归：三手转述 / 置信度衰减 / chain / prompt / 撤回后禁止继续转述与重开；显式失效与 Episode 更正级联的摘要历史；旧摘要失效前补录；升级前已失效摘要读取补最终快照；伪造根源与已更正事件 Active 观察被校验拒绝。
+- 本地 Windows + WSL 跑 **223 项测试**、10 示例、rustdoc、clippy、package / publish dry-run。
+
+## 仍不做 / 边界
+
+- 转述仅由宿主显式调用，不自动推断谁会说、是否撒谎或听众是否相信；confidence 是宿主 / 固定衰减权重，不是校准概率。
+- 转述置信度默认乘 0.8 是固定规则；可显式覆盖，但不按来源可信度 / 关系自动计算。
+- 未新增自动谣言传播、来源信誉学习、会话摘要自动生成；摘要失效历史只记录显式失效 / Episode 级联，不自动因普通观察撤回令摘要失效。
