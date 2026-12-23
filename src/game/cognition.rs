@@ -252,6 +252,14 @@ impl GameMemory {
             )));
         }
         let (_, episode_game_time) = self.require_pending_episode(&episode_id)?;
+        if self
+            .effective_episode_corrections()
+            .contains_key(&episode_id)
+        {
+            return Err(MemoryError::InvalidInput(format!(
+                "Episode `{episode_id}` 已撤回 / 更正，不能重新观察旧内容"
+            )));
+        }
         let learned_at = request.learned_at.unwrap_or(now);
         if learned_at > now {
             return Err(MemoryError::InvalidInput(
@@ -374,6 +382,26 @@ impl GameMemory {
             return Err(MemoryError::InvalidInput(format!(
                 "来源观察 `{source_id}` 已撤回，不能继续转述"
             )));
+        }
+        let mut ancestor_id = source.derived_from_observation_id.clone();
+        let mut visited = BTreeSet::new();
+        while let Some(parent_id) = ancestor_id {
+            if !visited.insert(parent_id.clone()) {
+                return Err(MemoryError::Corrupt(format!(
+                    "观察转述链存在环：`{parent_id}`"
+                )));
+            }
+            let parent = observations.get(&parent_id).ok_or_else(|| {
+                MemoryError::Corrupt(format!(
+                    "来源观察 `{source_id}` 的祖先 `{parent_id}` 不存在"
+                ))
+            })?;
+            if parent.status != ObservationStatus::Active {
+                return Err(MemoryError::InvalidInput(format!(
+                    "来源观察 `{source_id}` 的祖先 `{parent_id}` 已撤回，不能继续转述"
+                )));
+            }
+            ancestor_id = parent.derived_from_observation_id.clone();
         }
         if !self.state.current.actors.contains_key(listener_id) {
             return Err(MemoryError::NotFound(format!(
@@ -716,8 +744,7 @@ impl GameMemory {
         let effective = self.effective_episode_corrections();
         if let Some(existing) = effective.get(id) {
             if existing.reason == reason
-                && (replacement.is_none()
-                    || existing.superseded_by == replacement.as_ref().map(|item| item.0.clone()))
+                && existing.superseded_by == replacement.as_ref().map(|item| item.0.clone())
             {
                 return Ok(existing.clone());
             }
@@ -1564,27 +1591,41 @@ impl GameMemory {
                 ],
             });
         }
-        for observation in observations.values().filter(|item| {
-            item.status == ObservationStatus::Active
-                && item
-                    .derived_from_observation_id
-                    .as_ref()
-                    .is_some_and(|parent| {
-                        observations
-                            .get(parent)
-                            .is_none_or(|source| source.status != ObservationStatus::Active)
-                    })
-        }) {
+        let mut inactive_retell_sources = Vec::new();
+        for observation in observations
+            .values()
+            .filter(|item| item.status == ObservationStatus::Active)
+        {
+            let Some(parent_id) = &observation.derived_from_observation_id else {
+                continue;
+            };
+            let mut cursor = Some(parent_id.clone());
+            let mut visited = BTreeSet::new();
+            let mut unavailable = None;
+            while let Some(id) = cursor {
+                if !visited.insert(id.clone()) {
+                    unavailable = Some(id);
+                    break;
+                }
+                match observations.get(&id) {
+                    Some(source) if source.status == ObservationStatus::Active => {
+                        cursor = source.derived_from_observation_id.clone();
+                    }
+                    _ => {
+                        unavailable = Some(id);
+                        break;
+                    }
+                }
+            }
+            if let Some(unavailable_id) = unavailable {
+                inactive_retell_sources.push((observation.observation_id.clone(), unavailable_id));
+            }
+        }
+        for (observation_id, unavailable_id) in inactive_retell_sources {
             issues.push(GameAuditIssue {
                 code: "derived_observation_source_inactive".into(),
-                message: "Active 转述观察的来源观察已撤回 / 缺失；请撤回该转述（幂等 retract_observation 会同时处理仍 Active 的后代）。".into(),
-                memory_ids: vec![
-                    observation.observation_id.clone(),
-                    observation
-                        .derived_from_observation_id
-                        .clone()
-                        .unwrap_or_default(),
-                ],
+                message: "Active 转述观察的来源链包含已撤回 / 缺失 / 成环的祖先；请撤回该转述（幂等 retract_observation 会同时处理仍 Active 的后代）。".into(),
+                memory_ids: vec![observation_id, unavailable_id],
             });
         }
         for summary in summaries.values().filter(|item| {
@@ -1693,6 +1734,29 @@ impl GameMemory {
                 code: "settlement_evidence_corrected".into(),
                 message: "承诺的 Fulfilled / Broken 结算引用了之后被撤回 / 更正的事件；请复核并重新决定结果（不要静默当作仍有证据）。".into(),
                 memory_ids: stale_settlement_events,
+            });
+        }
+        let mut corrected_relationship_events = Vec::new();
+        for event in self.state.current.relationship_events.iter().chain(
+            self.state
+                .pending
+                .as_ref()
+                .into_iter()
+                .flat_map(|pending| pending.relationship_events.iter()),
+        ) {
+            if event
+                .episode_id
+                .as_ref()
+                .is_some_and(|episode_id| corrections.contains_key(episode_id))
+            {
+                corrected_relationship_events.push(event.event_id.clone());
+            }
+        }
+        if !corrected_relationship_events.is_empty() {
+            issues.push(GameAuditIssue {
+                code: "relationship_evidence_corrected".into(),
+                message: "关系变化历史仍引用之后被撤回 / 更正的事件证据；请复核并重新记录关系，不要继续把旧事件当作有效依据。".into(),
+                memory_ids: corrected_relationship_events,
             });
         }
         for correction in corrections.values() {

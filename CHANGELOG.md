@@ -1,12 +1,13 @@
 # 更新记录
 
-## 0.7.0 — 本地候选（未发布）
+## 0.7.0 — 2026-12-23 · 来源链、宿主存档引用与审查收口
 
-- 新增观察转述 / 谣言链：`RetellObservationRequest` / `retell_observation` / `observation_chain`，记录 `derived_from_observation_id / hop_count / origin_actor_id`，默认置信度每转一手乘 0.8，提示显示转述手数与根源；重开校验转述链一致。摘要失效 / Episode 更正级联失效也写入 `story_summary_history`（含旧版补录）。详见 [本地候选说明](docs/release-notes-v0.7.0.md)。**未推送、未打 tag、未发布**。
+- 新增观察转述 / 谣言链：`RetellObservationRequest` / `retell_observation` / `observation_chain`，记录 `derived_from_observation_id / hop_count / origin_actor_id`，默认置信度每转一手乘 0.8，提示显示转述手数与根源；重开校验转述链一致。摘要失效 / Episode 更正级联失效也写入 `story_summary_history`（含旧版补录）。详见 [v0.7.0 发布说明](docs/release-notes-v0.7.0.md)。
 - 审查修正：升级前已失效摘要读取时补最终 Invalidated 快照；直接观察伪造根源、已更正事件上 Active 观察被拒绝；更旧且无历史的摘要只能保留当前正文 / 证据 / 失效原因，无法还原失效前状态元数据。
 - 闭环补强：`retract_observation` 级联撤回仍 Active 的转述后代并支持幂等修复旧残留；审计新增转述来源失活、摘要读者证据不可见；自动遗忘支持显式冷启动旧观察候选与新 `preview_actor_forgetting_candidates`；游戏接入 / 限制 / 设计文档同步 v0.6 / v0.7。
 - 宿主存档引用：新增 `HostStateRef` 与 `save_game_with_host_state`，保存 / 读档报告与槽摘要原样回传；普通覆盖 / 自动保护槽清理旧绑定；重开校验非空 ID / 可选 digest。只做绑定核对，不包含或原子提交宿主真实状态。
 - 存储版本：`GAME_VERSION` 从 3 升为 **4**；v1 / v2 / v3 状态缺省加载并写回 v4，旧二进制会拒绝 v4 而非静默丢弃新增字段。保留 `__safety_` 前缀由内部保存统一守卫，普通宿主绑定保存不能占用或覆盖自动保护槽。
+- 发布前修正确认的问题：撤回 / 更正 Episode 后 `observe` 不再能重新挂 Active 观察，`commit_turn` 写 Hub 前先校验提交后投影（旧路径会成功提交出无法重开的状态）；关系变化拒绝已撤回 / 更正证据，审计新增 `relationship_evidence_corrected`；更正后同原因纯撤回不再误判幂等；自动保护槽持久化 `host_state` 必须为 None；转述要求整条祖先链 Active，审计识别任意祖先失活。中断读档恢复新增 `GameMemory::take_recovery_report()` 回传目标 `host_state` 及新格式原安全槽（旧格式安全槽字段为 None）；策略参数明确不持久化；CI 与测试文档补齐第 10 个 `game_cognition` 示例。双平台 fmt / clippy / **233 项测试**、10 示例、rustdoc、package / publish dry-run 通过。
 
 ## 0.6.0 — 2026-12-22 · 游戏生活层
 

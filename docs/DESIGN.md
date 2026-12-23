@@ -452,10 +452,10 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 - **角色与可见性**：持久 `ActorProfile { actor_id, display_name, accessible_scopes }`；actor ID 必须规范唯一
   （小写 / NFKC / 单空格），注册时默认授予 `world` 与 `actor:<id>`，`grant_scope / revoke_scope` 管理
-  `group:party` 等但保留 `actor:*` 私有 scope 不可授予。`recall_for` 的 Episode 搜索逐个
-  使用角色可访问 scope；知识使用 `KnowledgeView.scopes(allowed).facts().holder(actor)`，只含可访问 scope 的
-  holder=None 已确认 / 未确认陈述与本角色信念；holder 必须能访问写入 scope。承诺 / 计划只在可访问 scope 内，
-  关系只取 `from == actor` 的出边。`GameMemory` 不暴露 `&mut MemoryHub`，但调用方传 actor_id、宿主仍能读
+  `group:party` 等但保留 `actor:*` 私有 scope 不可授予。当前默认 `RecallMode::Character` 下，`recall_for`
+  的知识只取 `holder=actor` 的信念，Episode 只按该角色 Active 观察，承诺按 owner / counterparty / known_to，
+  关系取 `from == actor` 的出边。显式 `RecallOptions::world` 才使用 v0.4 的 scope / holder=None 客观事实 /
+  observed-only Episode 视图。`GameMemory` 不暴露 `&mut MemoryHub`，但调用方传 actor_id、宿主仍能读
   workspace 文件；这是 API 约束，不做身份认证，不是进程安全边界。
 - **角色观察（0.4）**：`Observation` 独立于 Episode，字段为 actor / episode / channel
   （Witnessed / Heard / Read / Inferred）/ source_actor / source_note / confidence / learned_at /
@@ -477,8 +477,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   再加主动观察独有的 Episode（observed-only 自建词面匹配也包含 participants），按同地点 +15%、角色亲历 +10%、在场者相关 +5%、渠道权重 × 置信度、
   角色使用强度 ×(1+0.08×strength) 加权（查询非空乘 BM25，空查询按游戏时间 / 重要度 / 强度 / 因果序号浏览）。
   `Planning` 在 `max_commitments` 内优先可访问 Open 承诺并按到期优先；其他意图用查询词过滤承诺；`Auto`
-  固定等同 Dialogue，不自动推断。`RecallExplanation` 逐条记录
-  scope / holder / 得分 / 加权 / 观察来源 / 使用强度 / 到期 / 步骤进度 / 关系原因，`RecallBundle` 另带
+  固定等同 Dialogue，不自动推断。`RecallExplanation { id, source, reason }` 只有 `id / source` 是结构化字段；
+  `reason` 是面向人的非稳定解释文本，其中可能包含 scope / holder / 得分 / 加权 / 观察来源 / 使用强度 / 到期 /
+  步骤进度 / 关系原因。`RecallBundle` 原始条目提供业务字段与各自命中分，但不保证可还原全部加权分量。`RecallBundle` 另带
   `observations`（Episode→该角色最佳 Active 观察）与 `summaries`。pending 的承诺 / 关系 / 观察 / 摘要 /
   使用记录 / 回执 / 更正 / 遗忘叠进有效视图，discard 全部回滚；尚未写 Hub 的知识 / Episode 仍只在 commit 后可见。
 - **触发式召回与使用强度（0.4）**：`recall_for` 只读；`trigger_recall(trigger, cue, due_window, options)`
@@ -575,15 +576,17 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   discard 回滚。`.unrecalled_min_age_turns` 仅扩展从未触发 Episode 召回的旧 Active 观察，不把
   从未使用的知识 / 承诺 / 摘要 / 关系纳入冷启动；没有后台定时器或自动重建。
 
-### 3.15.2 v0.7 本地候选：转述来源链、失效生命周期与冷启动遗忘
+### 3.15.2 v0.7：转述来源链、失效生命周期与冷启动遗忘
 
 - **转述是有来源链的显式观察，不是自动谣言模拟**：`retell_observation` 从 Active 来源观察新建
   听者的观察，沿用同一 Episode，记录 `derived_from_observation_id / hop_count / origin_actor_id`，
-  默认 Heard、置信度每手乘 0.8。仍受唯一 Active 约束；来源撤回 / 事件更正后拒绝继续转述。
-  重开校验手数连续、父 actor / Episode / 根源与时间一致；直接观察的根源只能是自己或旧缺省。
+  默认 Heard、置信度每手乘 0.8。仍受唯一 Active 约束；来源或整条祖先链撤回 / 缺失、事件更正后拒绝继续转述，
+  已撤回 / 更正事件也拒绝重新 `observe`。重开校验手数连续、父 actor / Episode / 根源与时间一致；直接观察的根源只能是自己或旧缺省。
+  `commit_turn` 在写 Hub 前先按重开同一规则校验提交后的投影，避免把不一致 pending 成功提交成无法重开的状态。
 - **撤回向转述后代传播**：`retract_observation(id)` 遍历所有传递后代（即使中间已经被撤回），
-  把仍 Active 的一并撤回，原因记“来源观察 … 已撤回”；幂等重试可修复旧 v0.7 数据残留，审计报告
+  把仍 Active 的一并撤回，原因记“来源观察 … 已撤回”；幂等重试可修复旧 v0.7 数据残留，审计遍历完整祖先链并报告
   `derived_observation_source_inactive`。已经形成的转述链保留用于追溯，不再从默认召回可见。
+  关系证据同样拒绝已更正 Episode；若存量关系史的事件证据之后失效，审计给 `relationship_evidence_corrected`。
 - **摘要历史记录失效，不只记录正文改写**：显式失效与 Episode 级联失效追加相同 revision 的
   Invalidated 快照；升级前缺快照的失效版本在读取历史时补出。旧无历史数据只能保留当前正文 /
   证据 / 失效原因，不能伪造已丢失的旧状态元数据；召回仍对每位读者重新检查 scope 与 Active 证据，
@@ -593,7 +596,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   观察候选。apply 统一写同一种 suppression，因此 restore / discard / 跨进程重开语义不变。
 - **宿主状态引用不是跨存储事务**：`HostStateRef { state_id, revision, digest? }` 只作为保存槽的
   附属元数据；普通 save / 自动保护槽不继承旧绑定，覆盖槽时旧引用一起清除。读档报告把它原样
-  回给宿主供核对。库不读取宿主文件、不定义 digest 算法、不能保证两个文件一起提交或回滚；
+  回给宿主供核对；中断后 `open / with_config` 自动续完的读档通过 `take_recovery_report()` 提供同一报告
+  （新格式含原安全槽；旧格式缺该字段时为 None），不会静默丢掉目标宿主引用。安全槽的持久化 `host_state` 必须为 None。库不读取宿主文件、
+  不定义 digest 算法、不能保证两个文件一起提交或回滚；
   `host_state=None` 只代表未绑定，不代表任何宿主状态都匹配。
 
 ### 3.16 错误与体检
@@ -661,11 +666,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 6. 测试策略
 
-- 单元测试贴着实现（45）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界）/ `dedup_id` /
+- 单元测试贴着实现（46）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界）/ `dedup_id` /
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（168）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（186）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /
@@ -698,15 +703,15 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   规范唯一 ID / 保留私有 scope / holder 访问一致性、未确认标签 / 可信宿主确认持久化、prompt 预算、
   pending 回合重启继续 / discard 无副作用、游戏存档同时恢复 Hub 与游戏快照、自动保护槽可整体读回、
   同步读档失败清意图、顺序 confirm 投影 / 待写入哈希碰撞 / 向量预检、场景 + 亲历全局重排、未来 Episode 拒绝、
-  关系删除后中性调整、承诺重谈、到期承诺 / 巩固整理、非法游戏写入与 NeedsConfirmation；`src/game/mod.rs` 两个模块内测试模拟
-  部分提交后重试与部分读档后重启续完。
+  关系删除后中性调整、承诺重谈、到期承诺 / 巩固整理、非法游戏写入与 NeedsConfirmation；`src/game/mod.rs` 三个模块内测试模拟
+  部分提交后重试、提交前投影拒绝与部分读档后重启续完（含恢复报告）。
   `tests/game_cognition.rs` 覆盖 0.4 角色认知层：观察渠道 / 来源 / 置信度 / 来源校验 / 同回合观察 /
   observed_only / scope OR 观察 / 撤回与重启；触发召回的默认意图 / cue 校验 / per-actor 使用强度重排 /
   同回合累计与 discard 回滚 / 已提交立即写入 / 重启持久；章节摘要的证据必填 / 修订 revision /
   superseded_by / 失效后禁止复活 / 有效时间窗；关系 before-after 历史与原因、计划步骤状态与承诺历史、
   承诺与步骤到期提醒边界、到期过期历史；幂等事件的 pending / committed 重放、同键冲突、父因果、sequence
   排序、重启回执；全部新字段随 save_game / load_game 一起恢复；同一输入自动 ID 可复现；新字段坏数据
-  reopen 报 Corrupt；v1 游戏状态缺字段默认迁移到 v2。
+  reopen 报 Corrupt；v1 游戏状态缺字段默认迁移到当前 GAME_VERSION（v4）。
   `tests/game_cognition_audit.rs` 覆盖 0.4.1 语义修正：同幂等键修改 source / parent / sequence 在 pending /
   committed 都拒绝、规范化空白可重放；observed_only 命中 participants、同 actor+episode 只允许一条 Active
   观察、撤回后新建可被选中；pending recall / trigger / due 使用有效回合时间及 pending 承诺 / 关系 / 摘要
@@ -715,6 +720,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `tests/game_cognition_v05.rs` 覆盖默认 Character 认知边界 / World 兼容、事实级 belief、私有证据读者校验与
   摘要修订历史、Episode 更正与观察 / 摘要级联、触发幂等与 Used/Ignored 反馈、证据化承诺结算与 known_to、
   角色遗忘恢复，以及新集合 reopen / save-load。
+  `tests/game_life_v06.rs` 覆盖公开 / 私下双态度、阵营声望、地点图与角色遗忘；`tests/game_social_v07.rs`
+  覆盖转述来源链、撤回传播、摘要 / 关系证据生命周期、冷启动遗忘与审查回归；`tests/game_host_binding_v07.rs`
+  覆盖宿主状态引用保存 / 中断恢复 / 自动保护槽与篡改拒绝。
   `tests/memory_checkpoints.rs` 覆盖全量层恢复与索引重建、自动保护、分支隔离 / 切换、父链删除保护、
   损坏副本拒绝、损坏 manifest 不阻断主 workspace / 新基线、清空注册表与无效目标不产生副作用；
   CLI 测试覆盖 checkpoint create/list/restore/branches。

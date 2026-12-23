@@ -265,12 +265,14 @@ fn episode_correction_hides_old_event_cascades_summaries_and_can_be_reobserved()
         .iter()
         .all(|issue| issue.code != "orphaned_active_observation"));
 
-    // 同一撤回结果重复调用幂等；仍不恢复旧事件。
+    // 已有“更正并保留替代事件”的结果；同原因的纯撤回是不同结果，必须冲突，
+    // 不能被误判为幂等而保留替代事件。
     game.begin_turn(21).unwrap();
-    let repeated = game
-        .retract_episode("evt_old", "现场记录方向写反了")
-        .unwrap();
-    assert_eq!(repeated, correction);
+    assert!(matches!(
+        game.retract_episode("evt_old", "现场记录方向写反了"),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+            if message.contains("不能再次改成不同结果")
+    ));
     game.discard_turn().unwrap();
 }
 

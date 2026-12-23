@@ -38,6 +38,10 @@ struct SaveSlot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingLoad {
     save_id: String,
+    #[serde(default)]
+    safety_save_id: Option<String>,
+    #[serde(default)]
+    safety_checkpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +119,7 @@ pub struct GameMemory {
     hub: MemoryHub,
     state: GameStateFile,
     state_path: PathBuf,
+    recovery_report: Option<GameLoadReport>,
 }
 
 impl GameMemory {
@@ -141,10 +146,20 @@ impl GameMemory {
             hub,
             state,
             state_path,
+            recovery_report: None,
         };
         game.write_state(&game.state)?;
         game.recover_pending_load()?;
         Ok(game)
+    }
+
+    /// 取走最近一次**自动完成的中断读档**恢复报告；不持久化，取出后清空。
+    ///
+    /// `open / with_config` 按 `pending_load` 恢复，或其它方法在操作前自动完成遗留恢复时，
+    /// 会存入 `GameLoadReport`（含 `host_state` 与原读档的安全槽 ID，若旧格式未记录后者则为
+    /// None）。正常 `load_game` 成功时直接返回报告并清空这里的旧恢复报告，不重复入队。
+    pub fn take_recovery_report(&mut self) -> Option<GameLoadReport> {
+        self.recovery_report.take()
     }
 
     /// 底层 workspace 根目录。
@@ -737,6 +752,10 @@ impl GameMemory {
         let pending = self.state.pending.clone().ok_or_else(|| {
             MemoryError::InvalidInput("当前没有打开的回合；请先 begin_turn".into())
         })?;
+        // pending 写入 API 可以逐步拼出一个最终不一致的快照；在写 Hub / 置
+        // commit_started 之前先按 open 的同一套规则校验“提交后投影”，防止成功提交
+        // 后留下库自己无法重开的状态。
+        validate_state(&self.state)?;
         if !pending.commit_started {
             self.preflight_pending_knowledge(&pending)?;
             let mut started = self.state.clone();
@@ -1278,6 +1297,11 @@ impl GameMemory {
             }
             Some(id) => {
                 self.require_pending_episode(id)?;
+                if self.effective_episode_corrections().contains_key(id) {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "关系变化不能引用已撤回 / 更正的 Episode `{id}`"
+                    )));
+                }
                 Some(id.to_string())
             }
             None => None,
@@ -2955,6 +2979,8 @@ impl GameMemory {
         let mut intent = self.state.clone();
         intent.pending_load = Some(PendingLoad {
             save_id: save_id.clone(),
+            safety_save_id: Some(safety.save_id.clone()),
+            safety_checkpoint: Some(safety.checkpoint_id.clone()),
         });
         self.write_state(&intent)?;
         self.state = intent;
@@ -2978,6 +3004,7 @@ impl GameMemory {
         next.active_save_id = Some(save_id.clone());
         self.write_state(&next)?;
         self.state = next;
+        self.recovery_report = None;
         let host_state = slot.info.host_state;
         Ok(GameLoadReport {
             save_id,
@@ -3018,9 +3045,18 @@ impl GameMemory {
         next.current = slot.snapshot;
         next.pending = None;
         next.pending_load = None;
-        next.active_save_id = Some(intent.save_id);
+        next.active_save_id = Some(intent.save_id.clone());
         self.write_state(&next)?;
         self.state = next;
+        self.recovery_report = Some(GameLoadReport {
+            save_id: intent.save_id,
+            checkpoint_id: slot.info.checkpoint_id,
+            turn: slot.info.turn,
+            game_time: slot.info.game_time,
+            safety_checkpoint: intent.safety_checkpoint,
+            safety_save_id: intent.safety_save_id,
+            host_state: slot.info.host_state,
+        });
         Ok(())
     }
 
@@ -4073,6 +4109,11 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
             validate_host_state_ref(reference).map_err(|err| {
                 MemoryError::Corrupt(format!("game 保存槽 `{id}` 的 host_state 不合法：{err}"))
             })?;
+            if slot.info.is_safety {
+                return Err(MemoryError::Corrupt(format!(
+                    "game 自动保护槽 `{id}` 不能携带 host_state"
+                )));
+            }
         }
         validate_snapshot(&slot.snapshot)?;
     }
@@ -4082,6 +4123,18 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
                 "game 恢复意图引用了不存在的保存槽 `{}`",
                 intent.save_id
             )));
+        }
+        let valid_safety = match (&intent.safety_save_id, &intent.safety_checkpoint) {
+            (None, None) => true,
+            (Some(save_id), Some(checkpoint_id)) => state.saves.get(save_id).is_some_and(|slot| {
+                slot.info.is_safety && slot.info.checkpoint_id == *checkpoint_id
+            }),
+            _ => false,
+        };
+        if !valid_safety {
+            return Err(MemoryError::Corrupt(
+                "game 恢复意图的安全保护槽引用不完整或不一致".into(),
+            ));
         }
     }
     if let Some(pending) = &state.pending {
@@ -4227,7 +4280,9 @@ mod tests {
         )
         .unwrap();
         game.commit_turn().unwrap();
-        game.save_game("slot", None).unwrap();
+        let host_state = HostStateRef::new("host-slot-a", 7).digest("host-digest");
+        game.save_game_with_host_state("slot", None, host_state.clone())
+            .unwrap();
         game.begin_turn(20).unwrap();
         game.remember(
             RememberRequest::new("The bridge is destroyed", "world").doc_id("bridge_after"),
@@ -4235,10 +4290,15 @@ mod tests {
         .unwrap();
         game.commit_turn().unwrap();
         let slot = game.state.saves.get("slot").unwrap().clone();
+        let safety = game
+            .save_game_internal("__safety_recovery", Some("自动保护：恢复报告"), true, None)
+            .unwrap();
 
         // 模拟：恢复意图已写盘且 MemoryHub 已恢复到目标，但最终游戏快照写入前进程退出。
         game.state.pending_load = Some(PendingLoad {
             save_id: "slot".into(),
+            safety_save_id: Some(safety.save_id.clone()),
+            safety_checkpoint: Some(safety.checkpoint_id.clone()),
         });
         game.write_state(&game.state).unwrap();
         game.hub
@@ -4249,15 +4309,105 @@ mod tests {
             .unwrap();
         drop(game);
 
-        let game = GameMemory::open(dir.path()).unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
         assert_eq!(game.info().turn, 1);
         assert_eq!(game.info().game_time, 10);
         assert_eq!(game.info().active_save_id.as_deref(), Some("slot"));
         assert!(game.state.pending_load.is_none());
+        let recovered = game.take_recovery_report().unwrap();
+        assert_eq!(recovered.save_id, "slot");
+        assert_eq!(recovered.checkpoint_id, slot.info.checkpoint_id);
+        assert_eq!(recovered.turn, 1);
+        assert_eq!(recovered.game_time, 10);
+        assert_eq!(
+            recovered.safety_save_id.as_deref(),
+            Some(safety.save_id.as_str())
+        );
+        assert_eq!(
+            recovered.safety_checkpoint.as_deref(),
+            Some(safety.checkpoint_id.as_str())
+        );
+        assert_eq!(recovered.host_state.as_ref(), Some(&host_state));
+        assert!(game.take_recovery_report().is_none());
         let bundle = game
             .recall_for("alice", &RecallOptions::world("bridge"))
             .unwrap();
         assert_eq!(bundle.knowledge.len(), 1);
         assert_eq!(bundle.knowledge[0].doc_id, "bridge_before");
+
+        // 旧 v0.7 写出的 pending_load 只有 save_id；缺省读取后安全槽字段为 None，
+        // 仍可完成恢复并报告目标 host_state。
+        game.state.pending_load = Some(PendingLoad {
+            save_id: "slot".into(),
+            safety_save_id: None,
+            safety_checkpoint: None,
+        });
+        game.write_state(&game.state).unwrap();
+        drop(game);
+        let path = dir.path().join("game").join("state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let pending = state["pending_load"].as_object_mut().unwrap();
+        assert!(pending.remove("safety_save_id").is_some());
+        assert!(pending.remove("safety_checkpoint").is_some());
+        std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        let mut reopened = GameMemory::open(dir.path()).unwrap();
+        let legacy_report = reopened.take_recovery_report().unwrap();
+        assert_eq!(legacy_report.host_state.as_ref(), Some(&host_state));
+        assert!(legacy_report.safety_save_id.is_none());
+        assert!(legacy_report.safety_checkpoint.is_none());
+    }
+
+    #[test]
+    fn commit_turn_rejects_projected_snapshot_that_would_not_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(10).unwrap();
+        game.record_episode(EpisodeRequest::new(10, "old").episode_id("ev_old"))
+            .unwrap();
+        game.record_episode(EpisodeRequest::new(10, "live").episode_id("ev_live"))
+            .unwrap();
+        game.commit_turn().unwrap();
+        game.begin_turn(20).unwrap();
+        game.correct_episode(
+            "ev_old",
+            EpisodeRequest::new(20, "replacement").episode_id("ev_replacement"),
+            "corrected",
+        )
+        .unwrap();
+        game.commit_turn().unwrap();
+        game.begin_turn(30).unwrap();
+        game.observe(
+            ObservationRequest::new("alice", "ev_live", ObservationChannel::Witnessed)
+                .id("obs_valid"),
+        )
+        .unwrap();
+        // 模拟：缓冲区后来被旧 writer / 损坏输入污染，使提交投影不再满足重开规则。
+        game.state
+            .pending
+            .as_mut()
+            .unwrap()
+            .observation_upserts
+            .get_mut("obs_valid")
+            .unwrap()
+            .episode_id = "ev_old".into();
+        assert!(matches!(
+            game.commit_turn(),
+            Err(MemoryError::Corrupt(message))
+                if message.contains("pending 提交后状态不合法")
+        ));
+        assert!(!game.state.pending.as_ref().unwrap().commit_started);
+        game.state
+            .pending
+            .as_mut()
+            .unwrap()
+            .observation_upserts
+            .get_mut("obs_valid")
+            .unwrap()
+            .episode_id = "ev_live".into();
+        game.commit_turn().unwrap();
+        drop(game);
+        GameMemory::open(dir.path()).unwrap();
     }
 }

@@ -2,8 +2,8 @@ use std::fs;
 
 use ai_game_for_memory::{
     ActorForgettingPolicy, EpisodeRequest, GameMemory, ObservationChannel, ObservationRequest,
-    ObservationStatus, RecallOptions, RecallSource, RetellObservationRequest, StorySummaryKind,
-    StorySummaryRequest, StorySummaryStatus,
+    ObservationStatus, RecallOptions, RecallSource, RelationshipContext, RelationshipRequest,
+    RetellObservationRequest, StorySummaryKind, StorySummaryRequest, StorySummaryStatus,
 };
 use serde_json::{json, Value};
 
@@ -329,9 +329,13 @@ fn retracting_rumor_source_cascades_descendants_and_repairs_legacy_active_child(
         .is_empty());
     drop(game);
 
-    // 模拟旧 v0.7 状态：根与中间已撤回，但末端仍有遗留 Active；审计应提示且幂等撤回根可修复。
+    // 模拟旧 v0.7 状态：根已撤回，但直接父 obs_a 与末端 obs_c 仍有遗留 Active。
+    // 这样 retell / 审计不能只检查直接父节点，必须沿链看到根 obs_b 已撤回。
     let path = dir.path().join("game").join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["current"]["observations"]["obs_a"]["status"] = json!("active");
+    state["current"]["observations"]["obs_a"]["retracted_turn"] = Value::Null;
+    state["current"]["observations"]["obs_a"]["retraction_reason"] = Value::Null;
     state["current"]["observations"]["obs_c"]["status"] = json!("active");
     state["current"]["observations"]["obs_c"]["retracted_turn"] = Value::Null;
     state["current"]["observations"]["obs_c"]["retraction_reason"] = Value::Null;
@@ -341,8 +345,18 @@ fn retracting_rumor_source_cascades_descendants_and_repairs_legacy_active_child(
     assert!(audit.issues.iter().any(|issue| {
         issue.code == "derived_observation_source_inactive"
             && issue.memory_ids.contains(&"obs_c".to_string())
+            && issue.memory_ids.contains(&"obs_b".to_string())
     }));
+    game.register_actor("dave", "Dave").unwrap();
     game.begin_turn(13).unwrap();
+    assert!(matches!(
+        game.retell_observation(
+            RetellObservationRequest::new("obs_c", "dave").id("obs_d")
+        ),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+            if message.contains("祖先") && message.contains("已撤回")
+    ));
+    assert!(game.get_observation("obs_d").is_none());
     let repaired = game
         .retract_observation("obs_b", Some("重试时的新原因不应覆盖已记录历史"))
         .unwrap();
@@ -490,4 +504,158 @@ fn cold_start_actor_forgetting_is_opt_in_only_for_old_unrecalled_observations() 
         .unwrap()
         .episodes
         .is_empty());
+}
+
+#[test]
+fn retracted_or_corrected_episode_cannot_be_observed_again_before_or_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "later retracted").episode_id("ev_retract"))
+        .unwrap();
+    game.record_episode(EpisodeRequest::new(10, "later corrected").episode_id("ev_correct"))
+        .unwrap();
+    game.observe(
+        ObservationRequest::new("alice", "ev_retract", ObservationChannel::Witnessed)
+            .id("obs_retract"),
+    )
+    .unwrap();
+    game.observe(
+        ObservationRequest::new("alice", "ev_correct", ObservationChannel::Witnessed)
+            .id("obs_correct"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    drop(game);
+
+    let mut game = GameMemory::open(dir.path()).unwrap();
+    game.begin_turn(20).unwrap();
+    game.retract_episode("ev_retract", "bad record").unwrap();
+    game.correct_episode(
+        "ev_correct",
+        EpisodeRequest::new(20, "corrected").episode_id("ev_replacement"),
+        "replace record",
+    )
+    .unwrap();
+    for (episode_id, observation_id) in [
+        ("ev_retract", "obs_retract_again"),
+        ("ev_correct", "obs_correct_again"),
+    ] {
+        assert!(matches!(
+            game.observe(
+                ObservationRequest::new("alice", episode_id, ObservationChannel::Inferred)
+                    .id(observation_id)
+            ),
+            Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+                if message.contains("不能重新观察旧内容")
+        ));
+        assert!(game.get_observation(observation_id).is_none());
+    }
+    game.observe(
+        ObservationRequest::new("alice", "ev_replacement", ObservationChannel::Witnessed)
+            .id("obs_replacement"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    drop(game);
+
+    let mut game = GameMemory::open(dir.path()).unwrap();
+    assert_eq!(
+        game.get_observation("obs_replacement").unwrap().status,
+        ObservationStatus::Active
+    );
+    assert_eq!(
+        game.get_observation("obs_retract").unwrap().status,
+        ObservationStatus::Retracted
+    );
+    game.begin_turn(30).unwrap();
+    assert!(matches!(
+        game.observe(
+            ObservationRequest::new("alice", "ev_retract", ObservationChannel::Inferred)
+                .id("obs_retract_later")
+        ),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn relationship_changes_reject_corrected_evidence_and_audit_existing_stale_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "trust evidence").episode_id("ev_trust"))
+        .unwrap();
+    game.record_episode(EpisodeRequest::new(10, "corrected evidence").episode_id("ev_later"))
+        .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(20).unwrap();
+    game.set_relationship_with_context(
+        RelationshipRequest::new("alice", "bob"),
+        RelationshipContext::new()
+            .reason("trust")
+            .episode("ev_trust"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(30).unwrap();
+    game.retract_episode("ev_trust", "misremembered").unwrap();
+    game.correct_episode(
+        "ev_later",
+        EpisodeRequest::new(30, "replacement evidence").episode_id("ev_later_v2"),
+        "corrected",
+    )
+    .unwrap();
+    assert!(game
+        .audit_game_memory()
+        .issues
+        .iter()
+        .any(|issue| issue.code == "relationship_evidence_corrected"));
+    for episode_id in ["ev_trust", "ev_later"] {
+        assert!(matches!(
+            game.set_relationship_with_context(
+                RelationshipRequest::new("bob", "alice"),
+                RelationshipContext::new()
+                    .reason("should fail")
+                    .episode(episode_id)
+            ),
+            Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+                if message.contains("不能引用已撤回 / 更正")
+        ));
+    }
+    game.commit_turn().unwrap();
+    let audit = game.audit_game_memory();
+    assert!(audit.issues.iter().any(|issue| {
+        issue.code == "relationship_evidence_corrected"
+            && issue.memory_ids.len() == 1
+            && issue.memory_ids[0].starts_with("rh_")
+    }));
+}
+
+#[test]
+fn plain_retraction_after_correction_with_same_reason_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "original").episode_id("ev_original"))
+        .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(20).unwrap();
+    let corrected = game
+        .correct_episode(
+            "ev_original",
+            EpisodeRequest::new(20, "replacement").episode_id("ev_new"),
+            "same reason",
+        )
+        .unwrap();
+    assert_eq!(corrected.superseded_by.as_deref(), Some("ev_new"));
+    assert!(matches!(
+        game.retract_episode("ev_original", "same reason"),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+            if message.contains("不能再次改成不同结果")
+    ));
+    game.commit_turn().unwrap();
+    assert_eq!(
+        game.episode_corrections()[0].superseded_by.as_deref(),
+        Some("ev_new")
+    );
 }

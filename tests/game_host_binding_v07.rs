@@ -103,3 +103,22 @@ fn host_state_reference_rejects_invalid_input_and_tampered_persisted_value() {
         Err(MemoryError::Corrupt(message)) if message.contains("保存槽") && message.contains("host_state")
     ));
 }
+
+#[test]
+fn safety_slot_rejects_persisted_host_state_even_when_reference_shape_is_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.save_game_with_host_state("bound", None, HostStateRef::new("host-a", 7))
+        .unwrap();
+    let loaded = game.load_game("bound").unwrap();
+    let safety_id = loaded.safety_save_id.unwrap();
+    drop(game);
+    let path = dir.path().join("game").join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["saves"][safety_id]["info"]["host_state"] = json!({"state_id": "host-a", "revision": 7});
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    assert!(matches!(
+        GameMemory::open(dir.path()),
+        Err(MemoryError::Corrupt(message)) if message.contains("自动保护槽") && message.contains("host_state")
+    ));
+}

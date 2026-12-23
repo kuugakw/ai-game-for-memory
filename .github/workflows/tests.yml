@@ -39,6 +39,7 @@ jobs:
       - run: cargo run --locked --quiet --example game_graph
       - run: cargo run --locked --quiet --example game_consolidate
       - run: cargo run --locked --quiet --example game_memory
+      - run: cargo run --locked --quiet --example game_cognition
       - run: cargo package --locked
       - name: Published-tag package dry run
         if: startsWith(github.ref, 'refs/tags/v')
