@@ -4634,7 +4634,9 @@ mod tests {
             ))
             .unwrap();
         let mut nearly_full = game.state.clone();
-        nearly_full.pending.as_mut().unwrap().observation_upserts = (0..MAX_PENDING_GAME_MUTATIONS)
+        // 两次 record_episode + 1022 条观察恰好达到上限；只再加一条观察就越界。
+        nearly_full.pending.as_mut().unwrap().observation_upserts = (0..MAX_PENDING_GAME_MUTATIONS
+            - 2)
             .map(|index| {
                 let mut observation = template.clone();
                 let id = format!("synthetic_obs_{index}");
@@ -4642,6 +4644,10 @@ mod tests {
                 (id, observation)
             })
             .collect();
+        assert_eq!(
+            pending_mutation_count(&nearly_full),
+            MAX_PENDING_GAME_MUTATIONS
+        );
         game.write_state_unchecked(&nearly_full).unwrap();
         game.state = nearly_full;
         let before_disk = fs::read(&game.state_path).unwrap();
