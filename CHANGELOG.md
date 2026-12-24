@@ -1,6 +1,6 @@
 # 更新记录
 
-## 0.8.0 — 未发布 · 恢复隔离、安全与多 NPC 扩展
+## 0.8.0 — 2026-12-24 · 恢复隔离、安全与多 NPC 扩展
 
 - **恢复事务失败隔离**：`restore_memory_checkpoint` / `clear_all` 的回滚失败后 `MemoryHub` 进入 poisoned 状态，所有后续写 API / 事务 / `close` 拒绝执行，`poisoned_reason()` 可查；必须 drop 后重新 `open` 让下一次恢复完成，不能再接受会被延迟回滚删除的新写入。
 - **可见性 fail-closed**：Character 召回、World `observed_only` 与摘要证据可见性都要求 Active 观察的整条转述祖先链都 Active；遗留断链数据仍可打开、审计和用幂等撤回修复，但修复前不再被召回。

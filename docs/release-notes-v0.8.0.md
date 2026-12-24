@@ -1,7 +1,7 @@
-# AI Game for Memory v0.8.0（未发布）
+# AI Game for Memory v0.8.0
 
-本版是针对 v0.7.0 安全 / 工程复审的修复提交，**尚未提交到远端、未打 tag、未发布 crates.io**。
-其中时间 API 的公开返回类型发生破坏性变化，下一正式版本按 0.x semver 使用 **0.8.0**，不能作为 0.7.1 发布。
+本版发布于 **2026-12-24**，在 v0.7.0 之上完成安全 / 工程复审修复，并加入多 NPC 在线扩展。
+其中时间 API 的公开返回类型发生破坏性变化，按 0.x semver 使用 **0.8.0**，不能作为 0.7.1 升级。
 
 ## 恢复与数据完整性
 
@@ -40,10 +40,10 @@
 - 新增 `SECURITY.md`，说明私有漏洞报告、支持范围、标签 / 文件威胁模型与当前未签名的发布验证边界。
 - README MSRV 徽章改为 1.85.1+；依赖清单同步移除 chrono。
 
-## 仍未自动完成的安全发布配置
+## 发布验证边界
 
 - annotated tag / 发布 artifact 签名需要维护者自己的 GPG / SSH 签名身份。
-- crates.io Trusted Publishing 与 provenance 需要在 crates.io 账户页注册可信发布者和 GitHub environment，再添加发布 job；本轮不携带凭据、不更改远端配置，也不发布。
+- 当前未配置 crates.io Trusted Publishing / provenance，也不提供预编译二进制；请以 Git 标签、crates.io SHA-256 校验和与源码包内 `.cargo_vcs_info.json` 的提交对应关系为准。
 
 ## 验证
 

@@ -3,7 +3,7 @@
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85.1%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.7.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.7.0)
+[![Release](https://img.shields.io/badge/release-0.8.0-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.8.0)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、JSON / JSONL 文件、无数据库、无网络依赖。
@@ -12,7 +12,7 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-当前版本 **0.7.0**：[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.7.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.7.0) · [更新记录](CHANGELOG.md)
+当前版本 **0.8.0**：[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.8.0) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.8.0) · [更新记录](CHANGELOG.md)
 
 ## 它是什么
 
@@ -35,7 +35,7 @@ MemoryHub — Rust 库 / agfm CLI
 
 ```toml
 [dependencies]
-ai-game-for-memory = "0.7.0"
+ai-game-for-memory = "0.8.0"
 ```
 
 ```rust
@@ -59,7 +59,7 @@ cargo run --example game_memory   # 角色可见性 → 模型上下文 → 存�
 cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘要 → 关系史 → 计划提醒 → 幂等事件
 ```
 
-也可以安装命令行：`cargo install ai-game-for-memory --version 0.7.0 --locked`，用 `agfm --help` 查看全部命令。
+也可以安装命令行：`cargo install ai-game-for-memory --version 0.8.0 --locked`，用 `agfm --help` 查看全部命令。
 
 ## 能力概览
 
@@ -88,7 +88,7 @@ cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘
 
 ## 质量与边界
 
-当前发布在 Windows 与 Linux 上通过 **233 项测试**、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
+当前发布在 Windows 与 Linux 上通过 **257 项测试**、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
 
 ## 来源与许可
 
