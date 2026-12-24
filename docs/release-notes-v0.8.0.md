@@ -1,0 +1,43 @@
+# AI Game for Memory v0.8.0（未发布）
+
+本版是针对 v0.7.0 安全 / 工程复审的修复提交，**尚未提交到远端、未打 tag、未发布 crates.io**。
+其中时间 API 的公开返回类型发生破坏性变化，下一正式版本按 0.x semver 使用 **0.8.0**，不能作为 0.7.1 发布。
+
+## 恢复与数据完整性
+
+- 恢复检查点或 `clear_all` 在回滚失败后，`MemoryHub` 会被隔离；`poisoned_reason()` 返回原因。此后所有会改变状态的 API（包括 `close` 和 `clear_all`）返回错误，必须 drop 后重新 `open` 完成恢复，防止错误返回之后已确认的新写入被下一次打开静默回滚。
+- 所有 `MemoryHub` 公开变更入口统一经过隔离检查；新增模块内回归验证隔离实例拒绝 stage / remember / checkpoint / clear_all / close，重新打开后恢复可用。
+- 恢复事务的 registry 备份使用原子写 + fsync，回滚前检查备份的 format / version，损坏备份不会覆盖正式注册表。JSONL 追加逐条无 fsync 的既有边界不变。
+
+## 可见性与语义
+
+- 转述召回改为 fail-closed：`best_observation` 要求整条祖先链存在且 Active。旧 / 损坏状态留下的断链 Active 后代仍可 open、审计并幂等修复，但修复前不会再被 Character 召回或充当摘要证据。
+- `settle_commitment` 只在状态、原因、证据集合都与已有结算一致时幂等成功；同状态但新原因 / 新证据明确返回 `InvalidInput`。
+- `invalidate_story_summary` 对已失效摘要比较完整结果，仅同原因、同替代时幂等；不同请求返回冲突。 pending 与本回合先前更新也使用最新状态，不再被旧 committed 值绕过。
+- `record_memory_feedback` 与召回 / trigger 一样拒绝未完成 `pending_load` 的恢复窗口，避免已确认反馈在恢复时丢失。
+
+## 资源边界与平台
+
+- `GameMemory::MAX_GAME_STATE_BYTES = 32 MiB`，`MAX_PENDING_GAME_MUTATIONS = 1024`；每次状态写前计算完整序列化字节与 pending 变化条目数，新增长超限返回 `InvalidInput`，不写入磁盘、不更新内存。旧 v0.7 已合法写出的超大状态仍可 open：实例获得按原文件大小 / 条目数为准的只减不增兼容预算，能 discard / commit 但不能继续增长；中断恢复收尾与旧 GAME_VERSION 升级不受新预算阻断。
+- 该上限把模型驱动逐条缓冲造成的写放大限制在有限范围；尚未做单字段配额、批量 WAL 或组提交，`MemoryHub` 直接层仍以可信宿主为前提。
+- `util::safe_stem` 不再原样输出 Windows 保留设备名；已加哈希并保留可逆 / 稳定规则。
+- 地点最短路用 i128 累加；`shortest_location_distance` 对超过 `i64` 的结果返回 `InvalidInput` 而非误报不可达；`nearby_locations` 在 i128 中按半径筛选，只排除半径外的远点，不会让溢出远点使整个查询失败。
+- 检查点 manifest 为合法 UTF-8 路径保持旧格式；Unix 非 UTF-8 路径存原生字节，Windows 未配对代理项存 UTF-16 code units，恢复与 doctor 共用严格相对路径校验。
+
+## 时间与供应链
+
+- 移除 `chrono`（RustSec unmaintained，`RUSTSEC-2026-0543`），改用 `jiff = 1.1.1`（MSRV 1.85，OSV 无已知公告）。曾评估 `time` 但未采用：0.3.45 受 `RUSTSEC-2026-0009` 影响，其修复版要求 Rust 1.88。**破坏性 API**：`util::now_local()` / `format_timestamp()` 使用 `jiff::ZonedDateTime`；存盘时间字符串使用 UTC RFC-3339 绝对时刻。Rust 调用者需随日期类型一起迁移。
+- `tests.yml` 的 `actions/checkout`、`dtolnay/rust-toolchain`、`Swatinem/rust-cache` 全部 pin 到 40 位 commit SHA；新增独立的 RustSec audit job（只读 contents + checks write）及 Cargo / Actions Dependabot。
+- 新增 `SECURITY.md`，说明私有漏洞报告、支持范围、标签 / 文件威胁模型与当前未签名的发布验证边界。
+- README MSRV 徽章改为 1.85.1+；依赖清单同步移除 chrono。
+
+## 仍未自动完成的安全发布配置
+
+- annotated tag / 发布 artifact 签名需要维护者自己的 GPG / SSH 签名身份。
+- crates.io Trusted Publishing 与 provenance 需要在 crates.io 账户页注册可信发布者和 GitHub environment，再添加发布 job；本轮不携带凭据、不更改远端配置，也不发布。
+
+## 验证
+
+- Windows MSVC 与 WSL Debian / Rust 1.85.1：fmt、clippy、**244 项测试**、rustdoc、10 示例、package / publish dry-run。
+- 新增回归覆盖恢复隔离、祖先链 fail-closed 召回、完整结果幂等、反馈 pending_load、资源上限与旧大状态只减不增迁移、Windows 设备名、i128 距离溢出 / nearby 筛选、DST fold / gap、非 UTF-8 检查点实际恢复路径。
+- 对 73 个锁定依赖的 OSV 批量查询无已知公告；不再依赖 chrono 或受 DoS 公告影响的 time。

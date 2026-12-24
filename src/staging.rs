@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Local, Timelike};
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -201,8 +201,8 @@ impl StagingLog {
     }
 
     /// 某时刻所属的小时键，如 `20261217T1900`。
-    fn hour_key_at(dt: DateTime<Local>, roll_hours: u32) -> String {
-        let hour = (dt.hour() / roll_hours) * roll_hours;
+    fn hour_key_at(dt: &ZonedDateTime, roll_hours: u32) -> String {
+        let hour = (u32::try_from(dt.hour()).unwrap_or(0) / roll_hours) * roll_hours;
         format!(
             "{:04}{:02}{:02}T{:02}00",
             dt.year(),
@@ -216,7 +216,7 @@ impl StagingLog {
         self.staging_dir.join(format!("staging_{hour_key}.jsonl"))
     }
 
-    fn ensure_open(&mut self, now: DateTime<Local>) -> Result<()> {
+    fn ensure_open(&mut self, now: &ZonedDateTime) -> Result<()> {
         let hour_key = Self::hour_key_at(now, self.roll_hours);
         if let Some(open) = &self.current {
             if open.hour_key == hour_key {
@@ -257,7 +257,7 @@ impl StagingLog {
     #[allow(clippy::too_many_arguments)]
     fn append_at(
         &mut self,
-        now: DateTime<Local>,
+        now: ZonedDateTime,
         content: &str,
         coarse_type: CoarseType,
         source: &str,
@@ -268,7 +268,7 @@ impl StagingLog {
         if content.is_empty() {
             return Err(MemoryError::InvalidInput("content 必须为非空字符串".into()));
         }
-        self.ensure_open(now)?;
+        self.ensure_open(&now)?;
         let (index, source_key, path, start_len) = {
             let open = self.current.as_ref().expect("ensure_open 之后一定存在");
             (
@@ -482,21 +482,30 @@ fn count_non_empty_lines(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::civil::DateTime;
+    use jiff::tz::TimeZone;
 
-    fn at(year: i32, month: u32, day: u32, hour: u32) -> DateTime<Local> {
-        Local
-            .with_ymd_and_hms(year, month, day, hour, 30, 0)
-            .single()
-            .expect("本地时间必须有效")
+    fn at(year: i32, month: u32, day: u32, hour: u32) -> ZonedDateTime {
+        DateTime::new(
+            i16::try_from(year).expect("year"),
+            i8::try_from(month).expect("month"),
+            i8::try_from(day).expect("day"),
+            i8::try_from(hour).expect("hour"),
+            30,
+            0,
+            0,
+        )
+        .expect("civil datetime")
+        .to_zoned_datetime(TimeZone::UTC)
+        .expect("UTC zoned datetime")
     }
 
     #[test]
     fn hour_key_aligns_to_roll_window() {
         let dt = at(2026, 12, 17, 19);
-        assert_eq!(StagingLog::hour_key_at(dt, 1), "20261217T1900");
-        assert_eq!(StagingLog::hour_key_at(dt, 6), "20261217T1800");
-        assert_eq!(StagingLog::hour_key_at(dt, 24), "20261217T0000");
+        assert_eq!(StagingLog::hour_key_at(&dt, 1), "20261217T1900");
+        assert_eq!(StagingLog::hour_key_at(&dt, 6), "20261217T1800");
+        assert_eq!(StagingLog::hour_key_at(&dt, 24), "20261217T0000");
     }
 
     #[test]
@@ -569,7 +578,7 @@ mod tests {
         let mut log = StagingLog::new(dir.path(), 1).unwrap();
         // 同一个小时键（本地时间）重新打开同一个文件
         let now = util::now_local();
-        let key = StagingLog::hour_key_at(now, 1);
+        let key = StagingLog::hour_key_at(&now, 1);
         let path = dir
             .path()
             .join("staging")
@@ -598,7 +607,7 @@ mod tests {
     fn partial_tail_is_repaired_before_append() {
         let dir = tempfile::tempdir().unwrap();
         let now = util::now_local();
-        let key = StagingLog::hour_key_at(now, 1);
+        let key = StagingLog::hour_key_at(&now, 1);
         let path = dir
             .path()
             .join("staging")

@@ -29,6 +29,41 @@ pub use model::*;
 const GAME_FORMAT: &str = "agfm-game-memory";
 const GAME_VERSION: u32 = 4;
 
+/// 单个游戏工作区 `state.json` 的持久化上限。每次缓冲写入都会检查，
+/// 包含已提交快照、存档槽与完整 pending；超限返回 `InvalidInput` 且不改变状态。
+pub const MAX_GAME_STATE_BYTES: usize = 32 * 1024 * 1024;
+/// 单个未提交回合允许的显式变化条目上限，避免模型驱动的逐条全量重写形成无界 O(N²) 写放大。
+pub const MAX_PENDING_GAME_MUTATIONS: usize = 1024;
+
+fn pending_mutation_count(state: &GameStateFile) -> usize {
+    state.pending.as_ref().map_or(0, |pending| {
+        pending
+            .memory_ops
+            .len()
+            .saturating_add(pending.commitment_upserts.len())
+            .saturating_add(pending.relationship_upserts.len())
+            .saturating_add(pending.relationship_deletes.len())
+            .saturating_add(pending.observation_upserts.len())
+            .saturating_add(pending.summary_upserts.len())
+            .saturating_add(pending.relationship_events.len())
+            .saturating_add(pending.commitment_events.len())
+            .saturating_add(pending.usage_upserts.len())
+            .saturating_add(pending.event_receipts.len())
+            .saturating_add(
+                pending
+                    .summary_revisions
+                    .values()
+                    .map(Vec::len)
+                    .sum::<usize>(),
+            )
+            .saturating_add(pending.episode_corrections.len())
+            .saturating_add(pending.trigger_receipts.len())
+            .saturating_add(pending.actor_suppressions.len())
+            .saturating_add(pending.actor_suppression_deletes.len())
+            .saturating_add(pending.faction_reputation_upserts.len())
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SaveSlot {
     info: SaveSlotInfo,
@@ -120,6 +155,11 @@ pub struct GameMemory {
     state: GameStateFile,
     state_path: PathBuf,
     recovery_report: Option<GameLoadReport>,
+    /// 当前实例允许写出的状态上限。默认是 [`MAX_GAME_STATE_BYTES`]；为兼容
+    /// v0.7 已合法写出的超大状态，打开时只会抬到该旧文件的实际大小，之后不得再增长。
+    state_write_limit: usize,
+    /// 当前实例允许的 pending 条目上限；同样允许旧文件保持原有规模并逐步缩小。
+    pending_mutation_limit: usize,
 }
 
 impl GameMemory {
@@ -134,21 +174,30 @@ impl GameMemory {
         let dir = hub.workspace().join("game");
         fs::create_dir_all(&dir)?;
         let state_path = dir.join("state.json");
-        let state = match util::read_json_file::<GameStateFile>(&state_path)? {
+        let (state, original_version) = match util::read_json_file::<GameStateFile>(&state_path)? {
             Some(mut state) => {
                 validate_state(&state)?;
+                let original_version = state.version;
                 state.version = GAME_VERSION;
-                state
+                (state, Some(original_version))
             }
-            None => GameStateFile::new(),
+            None => (GameStateFile::new(), None),
         };
+        let state_write_limit = Self::encode_state(&state)?.len().max(MAX_GAME_STATE_BYTES);
+        let pending_mutation_limit = pending_mutation_count(&state).max(MAX_PENDING_GAME_MUTATIONS);
         let mut game = Self {
             hub,
             state,
             state_path,
             recovery_report: None,
+            state_write_limit,
+            pending_mutation_limit,
         };
-        game.write_state(&game.state)?;
+        // 没有已有文件或需要从旧 GAME_VERSION 升级时才写。当前版本文件原样保留，
+        // 不能因为新增长预算而让本来合法的旧 workspace 在 open 阶段就永久失败。
+        if original_version != Some(GAME_VERSION) {
+            game.write_state_unchecked(&game.state)?;
+        }
         game.recover_pending_load()?;
         Ok(game)
     }
@@ -167,8 +216,42 @@ impl GameMemory {
         self.hub.workspace()
     }
 
-    fn write_state(&self, state: &GameStateFile) -> Result<()> {
-        util::write_json_atomic(&self.state_path, state)
+    fn encode_state(state: &GameStateFile) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(state)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    /// 写状态并执行本实例预算。默认预算即公开常量；旧版已超限文件仅获准保持 / 缩小，
+    /// 不允许继续增长，因此不会在 open 后失去 discard / commit 的自救路径。
+    fn write_state(&mut self, state: &GameStateFile) -> Result<()> {
+        let mutations = pending_mutation_count(state);
+        if mutations > self.pending_mutation_limit {
+            return Err(MemoryError::InvalidInput(format!(
+                "未提交回合的变化条目数 {mutations} 超过上限 {}；请先 commit_turn / discard_turn 后拆分回合",
+                self.pending_mutation_limit
+            )));
+        }
+        let bytes = Self::encode_state(state)?;
+        if bytes.len() > self.state_write_limit {
+            return Err(MemoryError::InvalidInput(format!(
+                "游戏状态大小 {} 字节超过上限 {} 字节；请缩减单条正文 / 集合或拆分存档",
+                bytes.len(),
+                self.state_write_limit
+            )));
+        }
+        util::write_atomic(&self.state_path, &bytes)?;
+        // 每次成功写回后按实际状态收紧；旧超限文件只能逐步缩小，不能先减后增，
+        // 也不能在 commit / discard 后继续使用旧的大额度。
+        self.state_write_limit = bytes.len().max(MAX_GAME_STATE_BYTES);
+        self.pending_mutation_limit = mutations.max(MAX_PENDING_GAME_MUTATIONS);
+        Ok(())
+    }
+
+    /// 仅用于首次创建、旧 GAME_VERSION 升级与中断恢复收尾：这些写不增长新的用户输入，
+    /// 必须能在新预算之外完成，否则旧 workspace 会卡在无法 open 的状态。
+    fn write_state_unchecked(&self, state: &GameStateFile) -> Result<()> {
+        util::write_atomic(&self.state_path, &Self::encode_state(state)?)
     }
 
     fn next_auto_id(
@@ -200,6 +283,15 @@ impl GameMemory {
             .pending
             .as_ref()
             .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合；请先 begin_turn".into()))
+    }
+
+    fn ensure_no_pending_load(&self) -> Result<()> {
+        if self.state.pending_load.is_some() {
+            return Err(MemoryError::Corrupt(
+                "存在未完成的读档恢复；请重新打开 GameMemory 或重试 load_game".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 当前角色作用域的私有命名。
@@ -1995,8 +2087,7 @@ impl GameMemory {
         self.state.current.locations.values().cloned().collect()
     }
 
-    /// 两地点最短距离；同一地点为 0，不可达返回 None。
-    pub fn shortest_location_distance(&self, from: &str, to: &str) -> Result<Option<i64>> {
+    fn shortest_location_distance_i128(&self, from: &str, to: &str) -> Result<Option<i128>> {
         let from = from.trim();
         let to = to.trim();
         if !self.state.current.locations.contains_key(from)
@@ -2007,7 +2098,9 @@ impl GameMemory {
         if from == to {
             return Ok(Some(0));
         }
-        let mut dist: BTreeMap<String, i64> = BTreeMap::new();
+        // 边权各自是 i64 不代表一条合法路径的和仍是 i64；用 i128 累加，
+        // 超过公开返回类型时显式报错，不能把真实存在的远路静默当成不可达。
+        let mut dist: BTreeMap<String, i128> = BTreeMap::new();
         let mut unvisited: BTreeSet<String> =
             self.state.current.locations.keys().cloned().collect();
         dist.insert(from.to_string(), 0);
@@ -2020,7 +2113,7 @@ impl GameMemory {
             unvisited.remove(&current);
             let base = dist[&current];
             for (next, weight) in &self.state.current.locations[&current].links {
-                if let Some(distance) = base.checked_add(*weight) {
+                if let Some(distance) = base.checked_add(i128::from(*weight)) {
                     if dist.get(next).is_none_or(|old| distance < *old) {
                         dist.insert(next.clone(), distance);
                     }
@@ -2028,6 +2121,17 @@ impl GameMemory {
             }
         }
         Ok(dist.get(to).copied())
+    }
+
+    /// 两地点最短距离；同一地点为 0，不可达返回 None。
+    pub fn shortest_location_distance(&self, from: &str, to: &str) -> Result<Option<i64>> {
+        match self.shortest_location_distance_i128(from, to)? {
+            Some(distance) if distance > i128::from(i64::MAX) => Err(MemoryError::InvalidInput(
+                "地点最短距离超出 i64 范围；请降低边长或拆分地点图".into(),
+            )),
+            Some(distance) => Ok(Some(distance as i64)),
+            None => Ok(None),
+        }
     }
 
     /// 给定最大路程内的其他地点，按距离 / ID 排序。
@@ -2046,9 +2150,9 @@ impl GameMemory {
             if location_id == from {
                 continue;
             }
-            if let Some(distance) = self.shortest_location_distance(from, location_id)? {
-                if distance <= max_distance {
-                    nearby.push((location_id.clone(), distance));
+            if let Some(distance) = self.shortest_location_distance_i128(from, location_id)? {
+                if distance <= i128::from(max_distance) {
+                    nearby.push((location_id.clone(), distance as i64));
                 }
             }
         }
@@ -2083,11 +2187,7 @@ impl GameMemory {
     /// 只返回该角色可访问 scope，以及“客观事实 + 该角色自己的信念”；它不会把其他角色的
     /// `holder` 信念混入。`scope / holder` 仍是宿主声明标签，本保证针对通过 GameMemory 的 API。
     pub fn recall_for(&self, actor_id: &str, options: &RecallOptions) -> Result<RecallBundle> {
-        if self.state.pending_load.is_some() {
-            return Err(MemoryError::Corrupt(
-                "存在未完成的读档恢复；请重新打开 GameMemory 或重试 load_game".into(),
-            ));
-        }
+        self.ensure_no_pending_load()?;
         let actor_id = actor_id.trim();
         let actor = self
             .state
@@ -3036,7 +3136,7 @@ impl GameMemory {
             if !hub_restore_outcome_unknown(&err) {
                 let mut cleared = self.state.clone();
                 cleared.pending_load = None;
-                self.write_state(&cleared)?;
+                self.write_state_unchecked(&cleared)?;
                 self.state = cleared;
             }
             return Err(err);
@@ -3046,8 +3146,14 @@ impl GameMemory {
         next.pending = None;
         next.pending_load = None;
         next.active_save_id = Some(intent.save_id.clone());
-        self.write_state(&next)?;
+        self.write_state_unchecked(&next)?;
         self.state = next;
+        // 旧版中断读档可能恢复到比原 state.json 更大的快照；该既有目标状态
+        // 不应被新预算卡死，但之后同样只能保持或缩小，不能借恢复无限增长。
+        self.state_write_limit = Self::encode_state(&self.state)?
+            .len()
+            .max(MAX_GAME_STATE_BYTES);
+        self.pending_mutation_limit = MAX_PENDING_GAME_MUTATIONS;
         self.recovery_report = Some(GameLoadReport {
             save_id: intent.save_id,
             checkpoint_id: slot.info.checkpoint_id,
@@ -4237,7 +4343,8 @@ mod tests {
             }
         }
         game.state.pending.as_mut().unwrap().commit_started = true;
-        game.write_state(&game.state).unwrap();
+        let snapshot = game.state.clone();
+        game.write_state(&snapshot).unwrap();
         drop(game);
 
         let mut game = GameMemory::open(dir.path()).unwrap();
@@ -4300,7 +4407,8 @@ mod tests {
             safety_save_id: Some(safety.save_id.clone()),
             safety_checkpoint: Some(safety.checkpoint_id.clone()),
         });
-        game.write_state(&game.state).unwrap();
+        let snapshot = game.state.clone();
+        game.write_state(&snapshot).unwrap();
         game.hub
             .restore_memory_checkpoint(
                 &slot.info.checkpoint_id,
@@ -4342,7 +4450,8 @@ mod tests {
             safety_save_id: None,
             safety_checkpoint: None,
         });
-        game.write_state(&game.state).unwrap();
+        let snapshot = game.state.clone();
+        game.write_state(&snapshot).unwrap();
         drop(game);
         let path = dir.path().join("game").join("state.json");
         let mut state: serde_json::Value =
@@ -4409,5 +4518,104 @@ mod tests {
         game.commit_turn().unwrap();
         drop(game);
         GameMemory::open(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn game_state_budget_rejects_oversized_write_without_buffering() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(10).unwrap();
+        let oversized = "x".repeat(MAX_GAME_STATE_BYTES + 1);
+        assert!(matches!(
+            game.remember(RememberRequest::new(oversized, "world").doc_id("too_big")),
+            Err(MemoryError::InvalidInput(message)) if message.contains("超过上限")
+        ));
+        assert!(game.state.pending.as_ref().unwrap().memory_ops.is_empty());
+        assert!(game.hub.get_knowledge("too_big").is_none());
+        game.discard_turn().unwrap();
+        drop(game);
+        let reopened = GameMemory::open(dir.path()).unwrap();
+        assert!(reopened.hub.get_knowledge("too_big").is_none());
+    }
+
+    #[test]
+    fn pending_mutation_budget_rejects_malformed_oversized_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(10).unwrap();
+        game.remember(RememberRequest::new("small", "world").doc_id("one"))
+            .unwrap();
+        let mut projected = game.state.clone();
+        let pending = projected.pending.as_mut().unwrap();
+        let first = pending.memory_ops[0].clone();
+        pending.memory_ops = vec![first; MAX_PENDING_GAME_MUTATIONS + 1];
+        assert!(matches!(
+            game.write_state(&projected),
+            Err(MemoryError::InvalidInput(message)) if message.contains("变化条目数")
+        ));
+        assert_eq!(game.state.pending.as_ref().unwrap().memory_ops.len(), 1);
+    }
+
+    #[test]
+    fn feedback_rejects_unfinished_load_even_before_looking_up_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.state.pending_load = Some(PendingLoad {
+            save_id: "unfinished".into(),
+            safety_save_id: None,
+            safety_checkpoint: None,
+        });
+        assert!(matches!(
+            game.record_memory_feedback(
+                "alice",
+                RecallSource::Knowledge,
+                "anything",
+                MemoryFeedback::Used
+            ),
+            Err(MemoryError::Corrupt(message)) if message.contains("未完成的读档恢复")
+        ));
+        assert!(game.state.pending_load.is_some());
+        assert!(game.state.current.memory_usage.is_empty());
+    }
+
+    #[test]
+    fn legacy_oversized_pending_opens_and_can_still_discard_but_not_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(10).unwrap();
+        let mut legacy = game.state.clone();
+        legacy.version = 3;
+        legacy.pending.as_mut().unwrap().memory_ops = (0..=MAX_PENDING_GAME_MUTATIONS)
+            .map(|index| PendingMemoryOp::Remember {
+                request: Box::new(
+                    RememberRequest::new("legacy small item", "world")
+                        .doc_id(format!("legacy_{index}")),
+                ),
+            })
+            .collect();
+        game.write_state_unchecked(&legacy).unwrap();
+        drop(game);
+
+        let mut reopened = GameMemory::open(dir.path()).unwrap();
+        assert_eq!(reopened.state.version, GAME_VERSION);
+        assert_eq!(
+            reopened.state.pending.as_ref().unwrap().memory_ops.len(),
+            MAX_PENDING_GAME_MUTATIONS + 1
+        );
+        assert!(matches!(
+            reopened.remember(RememberRequest::new("one more", "world").doc_id("one_more")),
+            Err(MemoryError::InvalidInput(message)) if message.contains("超过上限")
+        ));
+        reopened.discard_turn().unwrap();
+        assert_eq!(reopened.pending_mutation_limit, MAX_PENDING_GAME_MUTATIONS);
+        assert!(reopened.state_write_limit >= MAX_GAME_STATE_BYTES);
+        assert!(reopened.state_write_limit < 2 * MAX_GAME_STATE_BYTES);
+        drop(reopened);
+        let final_game = GameMemory::open(dir.path()).unwrap();
+        assert!(final_game.state.pending.is_none());
+        assert!(final_game.hub.get_knowledge("legacy_0").is_none());
     }
 }

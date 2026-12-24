@@ -145,7 +145,12 @@ pub struct MemoryRestoreReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CheckpointFile {
     /// 相对 workspace 的路径；只允许 [`MEMORY_DATA_TARGETS`] 之下的普通相对路径。
+    /// 非 UTF-8 路径会在 `path` 中保留 lossy 展示文本，真实路径由下面两个平台字段无损保存。
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_bytes: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_wide: Option<Vec<u16>>,
     pub size: u64,
     pub sha256: String,
 }
@@ -172,6 +177,23 @@ pub(crate) struct CheckpointRegistry {
     pub active_branch: String,
     pub next_sequence: u64,
     pub branches: BTreeMap<String, BranchRecord>,
+}
+
+fn validate_registry(registry: &CheckpointRegistry, path: &Path) -> Result<()> {
+    if registry.format != REGISTRY_FORMAT || registry.version != REGISTRY_VERSION {
+        return Err(MemoryError::Corrupt(format!(
+            "{} 不是受支持的检查点分支注册表",
+            path.display()
+        )));
+    }
+    if !registry.branches.contains_key(&registry.active_branch) {
+        return Err(MemoryError::Corrupt(format!(
+            "{} 的 active_branch `{}` 不存在",
+            path.display(),
+            registry.active_branch
+        )));
+    }
+    Ok(())
 }
 
 /// 检查点元数据、不可变 manifest 与实际文件的存储。
@@ -254,12 +276,7 @@ impl MemoryCheckpointStore {
                     serde_json::from_slice(&bytes).map_err(|err| {
                         MemoryError::Corrupt(format!("解析 {} 失败: {err}", path.display()))
                     })?;
-                if registry.format != REGISTRY_FORMAT || registry.version != REGISTRY_VERSION {
-                    return Err(MemoryError::Corrupt(format!(
-                        "{} 不是受支持的检查点分支注册表",
-                        path.display()
-                    )));
-                }
+                validate_registry(&registry, &path)?;
                 registry
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -279,13 +296,6 @@ impl MemoryCheckpointStore {
             }
             Err(err) => return Err(err.into()),
         };
-        if !registry.branches.contains_key(&registry.active_branch) {
-            return Err(MemoryError::Corrupt(format!(
-                "{} 的 active_branch `{}` 不存在",
-                path.display(),
-                registry.active_branch
-            )));
-        }
         let max_sequence = checkpoints
             .values()
             .map(|manifest| manifest.checkpoint.sequence)
@@ -639,19 +649,21 @@ fn copy_path(
     }
     let bytes = fs::read(source)?;
     util::write_atomic(destination, &bytes)?;
-    let relative = relative
+    let relative_text = relative
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
+    let (path_bytes, path_wide) = encoded_manifest_path(relative);
     files.push(CheckpointFile {
-        path: relative,
+        path: relative_text,
+        path_bytes,
+        path_wide,
         size: bytes.len() as u64,
         sha256: util::sha256_hex(&bytes),
     });
     Ok(())
 }
 
-fn checked_relative_path(raw: &str) -> Option<PathBuf> {
-    let path = Path::new(raw);
+fn checked_relative_os_path(path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
         return None;
     }
@@ -670,6 +682,63 @@ fn checked_relative_path(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// 仅在路径没有合法 Unicode 表示时保存原生编码：Unix 用字节，Windows 用 UTF-16 code units。
+/// 正常 UTF-8 路径仍只写旧 `path` 字段，已有 v0.7 manifest 完全兼容。
+fn encoded_manifest_path(path: &Path) -> (Option<Vec<u8>>, Option<Vec<u16>>) {
+    if path.to_str().is_some() {
+        return (None, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        (Some(path.as_os_str().as_bytes().to_vec()), None)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        (None, Some(path.as_os_str().encode_wide().collect()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        (None, None)
+    }
+}
+
+fn manifest_file_relative(file: &CheckpointFile) -> Option<PathBuf> {
+    let decoded = match (&file.path_bytes, &file.path_wide) {
+        (Some(bytes), None) => decode_unix_path(bytes),
+        (None, Some(wide)) => decode_windows_path(wide),
+        (None, None) => Some(PathBuf::from(&file.path)),
+        (Some(_), Some(_)) => None,
+    }?;
+    checked_relative_os_path(&decoded)
+}
+
+#[cfg(unix)]
+fn decode_unix_path(bytes: &[u8]) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(not(unix))]
+fn decode_unix_path(_bytes: &[u8]) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn decode_windows_path(wide: &[u16]) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+    Some(PathBuf::from(OsString::from_wide(wide)))
+}
+
+#[cfg(not(windows))]
+fn decode_windows_path(_wide: &[u16]) -> Option<PathBuf> {
+    None
 }
 
 fn remove_path(path: &Path) -> io::Result<()> {
@@ -702,6 +771,7 @@ pub(crate) struct RestoreTransaction {
     tx_dir: PathBuf,
     manifest_path: PathBuf,
     manifest: RestoreTxManifest,
+    rollback_failed: bool,
 }
 
 impl RestoreTransaction {
@@ -727,9 +797,12 @@ impl RestoreTransaction {
                 }
             }
             let registry_path = workspace.join(CHECKPOINTS_DIR).join(REGISTRY_FILE);
-            let had_registry_file = match fs::metadata(&registry_path) {
+            let had_registry_file = match fs::symlink_metadata(&registry_path) {
                 Ok(metadata) if metadata.is_file() => {
-                    fs::copy(&registry_path, tx_dir.join(REGISTRY_BACKUP))?;
+                    let bytes = fs::read(&registry_path)?;
+                    // 回滚会用这份原始字节覆盖正式注册表；必须像其它原子状态一样
+                    // fsync，不能只用 fs::copy 留在页缓存里等待掉电丢失。
+                    util::write_atomic(&tx_dir.join(REGISTRY_BACKUP), &bytes)?;
                     true
                 }
                 Ok(_) => {
@@ -754,7 +827,7 @@ impl RestoreTransaction {
             let incoming = tx_dir.join("incoming");
             let mut seen = HashSet::new();
             for file in files {
-                let relative = checked_relative_path(&file.path).ok_or_else(|| {
+                let relative = manifest_file_relative(file).ok_or_else(|| {
                     MemoryError::Corrupt(format!("检查点含非法相对路径 `{}`", file.path))
                 })?;
                 if !seen.insert(relative.clone()) {
@@ -783,6 +856,7 @@ impl RestoreTransaction {
                 tx_dir: tx_dir.clone(),
                 manifest_path,
                 manifest,
+                rollback_failed: false,
             })
         })();
         if result.is_err() {
@@ -838,7 +912,9 @@ impl RestoreTransaction {
     }
 
     fn rollback(&mut self, workspace: &Path) -> Result<()> {
-        rollback_tx_dir(workspace, &self.tx_dir, &self.manifest)
+        let result = rollback_tx_dir(workspace, &self.tx_dir, &self.manifest);
+        self.rollback_failed = result.is_err();
+        result
     }
 
     fn commit(&mut self) -> Result<()> {
@@ -849,6 +925,11 @@ impl RestoreTransaction {
     fn cleanup(&self) {
         let _ = fs::remove_dir_all(&self.tx_dir);
         let _ = fs::remove_dir(workspace_tx_root(&self.tx_dir));
+    }
+
+    /// 只以实际回滚结果为准；事务目录清理失败不改变“数据已经恢复”的事实。
+    pub(crate) fn rollback_failed(&self) -> bool {
+        self.rollback_failed
     }
 }
 
@@ -890,10 +971,23 @@ fn rollback_tx_dir(workspace: &Path, tx_dir: &Path, manifest: &RestoreTxManifest
     let registry_result = if manifest.had_registry_file {
         let saved = tx_dir.join(REGISTRY_BACKUP);
         match fs::read(&saved) {
-            Ok(bytes) => util::write_atomic(&registry_path, &bytes).map_err(|err| match err {
-                MemoryError::Io(io) => io,
-                other => io::Error::other(other.to_string()),
-            }),
+            Ok(bytes) => {
+                let valid = serde_json::from_slice::<CheckpointRegistry>(&bytes)
+                    .map_err(|err| err.to_string())
+                    .and_then(|registry| {
+                        validate_registry(&registry, &saved).map_err(|err| err.to_string())
+                    });
+                match valid {
+                    Ok(()) => util::write_atomic(&registry_path, &bytes).map_err(|err| match err {
+                        MemoryError::Io(io) => io,
+                        other => io::Error::other(other.to_string()),
+                    }),
+                    Err(reason) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("registry 回滚备份已损坏，拒绝覆盖正式注册表：{reason}"),
+                    )),
+                }
+            }
             Err(err) => Err(err),
         }
     } else {
@@ -911,9 +1005,17 @@ fn rollback_tx_dir(workspace: &Path, tx_dir: &Path, manifest: &RestoreTxManifest
     if let Some(err) = first_error {
         return Err(MemoryError::Io(err));
     }
-    let _ = fs::remove_dir_all(tx_dir);
-    let _ = fs::remove_dir(workspace.join(RESTORE_TX_ROOT));
-    Ok(())
+    // 数据与 registry 已恢复，但若事务目录没删干净，下一次 open 仍会看到
+    // Preparing 事务并可能删掉之后的新写入。把清理失败作为回滚失败交给
+    // 调用方隔离实例，是保守且不会丢数据的处理。
+    match fs::remove_dir_all(tx_dir) {
+        Ok(()) => {
+            let _ = fs::remove_dir(workspace.join(RESTORE_TX_ROOT));
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MemoryError::Io(err)),
+    }
 }
 
 /// 打开 workspace 前恢复中断的全量恢复事务：已提交保留新状态；未提交则恢复旧状态与旧注册表。
@@ -1087,7 +1189,7 @@ pub(crate) fn diagnose(root: &Path) -> (usize, Vec<(PathBuf, String)>) {
         }
         let data = path.join(DATA_DIR);
         for file in manifest.files {
-            let safe_path = checked_relative_path(&file.path).map(|relative| data.join(relative));
+            let safe_path = manifest_file_relative(&file).map(|relative| data.join(relative));
             let Some(file_path) = safe_path else {
                 issues.push((
                     manifest_path.clone(),
@@ -1214,5 +1316,63 @@ mod tests {
         );
         assert_eq!(store.len(), 1);
         assert!(!workspace.join(RESTORE_TX_ROOT).exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn manifest_roundtrips_non_utf8_relative_paths_losslessly() {
+        #[cfg(unix)]
+        let leaf = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(vec![b'b', b'a', b'd', b'_', 0xff])
+        };
+        #[cfg(windows)]
+        let leaf = {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[0x0062, 0x0061, 0x0064, 0x005f, 0xD800])
+        };
+        let relative = Path::new("snapshots").join(leaf);
+        assert!(relative.to_str().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join(&relative);
+        write_file(dir.path(), "snapshots/placeholder.json", b"{}");
+        fs::write(&full, b"non-utf8-payload").unwrap();
+        let mut store = MemoryCheckpointStore::new(dir.path()).unwrap();
+        let checkpoint = store.create(dir.path(), "non-utf8", None).unwrap();
+        let manifest = store.manifest(&checkpoint.checkpoint_id).unwrap();
+        let file = manifest
+            .files
+            .iter()
+            .find(|file| file.path_bytes.is_some() || file.path_wide.is_some())
+            .expect("non-UTF8 path must carry native encoding");
+        assert_eq!(manifest_file_relative(file), Some(relative.clone()));
+        let data = dir
+            .path()
+            .join("checkpoints")
+            .join(&checkpoint.checkpoint_id)
+            .join("data");
+        assert_eq!(
+            fs::read(data.join(manifest_file_relative(file).unwrap())).unwrap(),
+            b"non-utf8-payload"
+        );
+        let manifest_for_restore = manifest.clone();
+        drop(store);
+        // 不只验证 manifest 能解码：走真实恢复事务安装回 live，再核对原文件名与字节。
+        let mut transaction = prepare_restore_transaction(
+            dir.path(),
+            &checkpoint.checkpoint_id,
+            &manifest_for_restore,
+        )
+        .unwrap();
+        transaction.install_restored_state(dir.path()).unwrap();
+        transaction.mark_committed().unwrap();
+        transaction.cleanup_after_commit();
+        assert_eq!(
+            fs::read(dir.path().join(&relative)).unwrap(),
+            b"non-utf8-payload"
+        );
+        drop(dir);
     }
 }

@@ -1,4 +1,4 @@
-﻿# 来源、原型与 DSH 插件的关系
+# 来源、原型与 DSH 插件的关系
 
 > [主页](../README.md) · [文档索引](README.md) · [设计说明](DESIGN.md)
 
@@ -42,5 +42,5 @@ NAS / Git 同步、SQLite 镜像与 SQL 查询、本地 llama.cpp 引擎、DSH �
 ## 致谢与许可
 
 - 思路来自本仓库的 Python 原型，以及同作者的 DSH 记忆插件 [`dsh-ai-for-memory`](https://github.com/kuugakw/dsh-ai-for-memory)：来源治理、冲突闸门、结构化决策审查、RRF 检索、原子写入 / 锁 / 体检等经验均来自它在真实使用中的迭代；
-- 依赖：`serde` / `serde_json`、`chrono`、`clap`、`thiserror`、`sha2`、`crc32fast`、`unicode-normalization`、`fs4`；
+- 依赖：`serde` / `serde_json`、`jiff`、`clap`、`thiserror`、`sha2`、`crc32fast`、`unicode-normalization`、`fs4`；
 - MIT，见 [LICENSE](../LICENSE)。

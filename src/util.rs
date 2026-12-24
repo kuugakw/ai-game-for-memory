@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, SecondsFormat};
+use jiff::ZonedDateTime;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -17,13 +17,16 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 当前本地时间。
-pub fn now_local() -> DateTime<Local> {
-    Local::now()
+///
+/// 新版本用维护中的 `jiff` 取代不再维护的 `chrono`。系统时区拿不到时由 jiff
+/// 回退为固定偏移；返回值仍带完整绝对时刻。
+pub fn now_local() -> ZonedDateTime {
+    ZonedDateTime::now()
 }
 
-/// 把时间格式化为带本地时区偏移的 RFC 3339 字符串。
-pub fn format_timestamp(dt: DateTime<Local>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Millis, false)
+/// 把时间格式化为 RFC 3339 字符串（UTC 绝对时刻；本地时区只用于生成人类本地日期字段）。
+pub fn format_timestamp(dt: ZonedDateTime) -> String {
+    dt.timestamp().to_string()
 }
 
 /// 当前时间的 RFC 3339 字符串。
@@ -97,7 +100,11 @@ pub fn estimate_tokens(text: &str) -> usize {
 pub fn safe_stem(name: &str, fallback: &str) -> String {
     const MAX_SAFE_STEM_BYTES: usize = 223;
     let safe = sanitize_stem(name);
-    if !safe.is_empty() && safe == name && safe.len() <= MAX_SAFE_STEM_BYTES {
+    if !safe.is_empty()
+        && safe == name
+        && safe.len() <= MAX_SAFE_STEM_BYTES
+        && !is_windows_reserved_stem(&safe)
+    {
         return safe.to_string();
     }
     hashed_with_limit(&safe, name, fallback, MAX_SAFE_STEM_BYTES)
@@ -127,6 +134,20 @@ fn sanitize_stem(value: &str) -> String {
         .collect::<String>()
         .trim_matches('_')
         .to_string()
+}
+
+/// Windows 将这些名字（大小写不敏感，带任意扩展名时也算）解析为设备而不是普通文件。
+/// `safe_stem` 只返回 ASCII 主干，因此这里比较规范化后的完整主干即可。
+fn is_windows_reserved_stem(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && bytes[3].is_ascii_digit()
+        && bytes[3] != b'0'
 }
 
 fn hashed_with_limit(safe: &str, original: &str, fallback: &str, max_bytes: usize) -> String {
@@ -353,6 +374,20 @@ mod tests {
         assert_ne!(hashed_stem("Foo", "doc"), hashed_stem("foo", "doc"));
         assert!(!hashed_stem("a/b", "doc").contains('/'));
         assert!(hashed_stem("k_1", "doc").starts_with("k_1_"));
+    }
+
+    #[test]
+    fn safe_stem_hashes_windows_device_names_including_case_variants() {
+        for reserved in [
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9",
+        ] {
+            let stem = safe_stem(reserved, "item");
+            assert_ne!(stem, reserved);
+            assert!(stem.contains('_'));
+            assert!(stem.ends_with(&sha256_hex(reserved)[..8]));
+        }
+        assert_eq!(safe_stem("COM0", "item"), "COM0");
+        assert_eq!(safe_stem("LPT", "item"), "LPT");
     }
 
     #[test]

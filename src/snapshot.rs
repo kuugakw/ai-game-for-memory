@@ -9,7 +9,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike};
+use jiff::civil::DateTime as CivilDateTime;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -341,10 +343,10 @@ type RecencyKey = (i64, u32, u32, String);
 fn recency_key(snapshot: &Snapshot, id: &str) -> RecencyKey {
     let info = snapshot_id_info(id);
     let ordinal = info.as_ref().map_or(1, |info| info.2);
-    if let Ok(time) = DateTime::parse_from_rfc3339(&snapshot.timestamp) {
+    if let Ok(time) = snapshot.timestamp.parse::<Timestamp>() {
         return (
-            time.timestamp(),
-            time.timestamp_subsec_nanos(),
+            time.as_second(),
+            time.subsec_nanosecond() as u32,
             ordinal,
             id.to_string(),
         );
@@ -358,12 +360,35 @@ fn recency_key(snapshot: &Snapshot, id: &str) -> RecencyKey {
 }
 
 fn local_wall_seconds(wall: &str) -> Option<i64> {
-    let naive = NaiveDateTime::parse_from_str(wall, "%Y%m%d%H%M%S").ok()?;
-    // ID-only 损坏候选没有偏移；DST 回拨的模糊本地时间取较晚实例，宁可多报损坏也不静默回退。
-    Local
-        .from_local_datetime(&naive)
-        .latest()
-        .map(|time| time.timestamp())
+    local_wall_seconds_in(wall, &TimeZone::system())
+}
+
+fn local_wall_seconds_in(wall: &str, zone: &TimeZone) -> Option<i64> {
+    if wall.len() != 14 || !wall.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| wall[range].parse::<i32>().ok();
+    let civil = CivilDateTime::new(
+        i16::try_from(number(0..4)?).ok()?,
+        i8::try_from(number(4..6)?).ok()?,
+        i8::try_from(number(6..8)?).ok()?,
+        i8::try_from(number(8..10)?).ok()?,
+        i8::try_from(number(10..12)?).ok()?,
+        i8::try_from(number(12..14)?).ok()?,
+        0,
+    )
+    .ok()?;
+    // ID-only 候选没有偏移；按时区解析。DST 回拨的重复本地时刻显式取
+    // 较晚实例，不存在的时间（gap）返回 None，与迁移前的保守排序语义一致。
+    // 它仅用于给损坏旧候选保守排序，不用于正常时间戳解析。
+    let ambiguous = zone.to_ambiguous_zoned_datetime(civil);
+    if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+        return None;
+    }
+    ambiguous
+        .later()
+        .ok()
+        .map(|time| time.timestamp().as_second())
 }
 
 /// 从 `stem_YYYYMMDD_HHMMSS[_N]` 形式的快照 ID 解析名称主干、本地时间与数值序号。
@@ -443,5 +468,18 @@ mod tests {
         assert!(!is_safe_snapshot_id("../evil"));
         assert!(!is_safe_snapshot_id("a/b"));
         assert!(!is_safe_snapshot_id(""));
+    }
+
+    #[test]
+    fn corrupt_id_wall_time_takes_later_dst_fold_and_rejects_gap() {
+        let zone = TimeZone::get("America/New_York").expect("IANA tz database available");
+        // 2026-11-01 01:30 在纽约发生两次；取回拨后的 EST（UTC-5）较晚实例 06:30Z。
+        let expected: Timestamp = "2026-11-01T06:30:00Z".parse().unwrap();
+        assert_eq!(
+            local_wall_seconds_in("20261101013000", &zone),
+            Some(expected.as_second())
+        );
+        // 2026-03-08 02:30 在春季跳时中不存在，必须返回 None。
+        assert_eq!(local_wall_seconds_in("20260308023000", &zone), None);
     }
 }

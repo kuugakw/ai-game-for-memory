@@ -292,6 +292,9 @@ pub struct MemoryHub {
     decisions: DecisionStore,
     behaviors: BehaviorStore,
     context: ContextWindow,
+    /// 恢复 / 清空事务回滚失败后，磁盘状态只能由下一次 open 修复。
+    /// 在此之前拒绝所有会改变状态的调用，避免已确认的新写入被延迟回滚删除。
+    poisoned: Option<String>,
 }
 
 struct LoadedStores {
@@ -412,6 +415,7 @@ impl MemoryHub {
             decisions: loaded.decisions,
             behaviors: loaded.behaviors,
             context: loaded.context,
+            poisoned: None,
         })
     }
 
@@ -423,6 +427,25 @@ impl MemoryHub {
     /// workspace 根路径。
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    /// 因恢复 / 清空事务未能回滚而隔离时返回原因；此时必须 drop 后重新 open。
+    pub fn poisoned_reason(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        if let Some(reason) = &self.poisoned {
+            return Err(MemoryError::Io(std::io::Error::other(format!(
+                "MemoryHub 因未完成的恢复事务被隔离：{reason}；请 drop 后重新 open 再继续"
+            ))));
+        }
+        Ok(())
+    }
+
+    fn poison(&mut self, message: String) -> MemoryError {
+        self.poisoned = Some(message.clone());
+        MemoryError::Io(std::io::Error::other(message))
     }
 
     // ------------------------------------------------------------------
@@ -439,6 +462,7 @@ impl MemoryHub {
         content: &str,
         opts: StageOptions,
     ) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         let StageOptions {
             source,
             verify_status,
@@ -477,31 +501,37 @@ impl MemoryHub {
 
     /// 追加一条动作流水。
     pub fn stage_action(&mut self, content: &str, opts: StageOptions) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         self.stage(CoarseType::Action, content, opts)
     }
 
     /// 追加一条决策流水。
     pub fn stage_decision(&mut self, content: &str, opts: StageOptions) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         self.stage(CoarseType::Decision, content, opts)
     }
 
     /// 追加一条错误流水（默认 `verify_status = fail`、`risk_level = medium`）。
     pub fn stage_error(&mut self, content: &str, opts: StageOptions) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         self.stage(CoarseType::Error, content, opts)
     }
 
     /// 追加一条截图摘要流水。
     pub fn stage_screenshot(&mut self, content: &str, opts: StageOptions) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         self.stage(CoarseType::Screenshot, content, opts)
     }
 
     /// 追加一条推理过程流水。
     pub fn stage_reasoning(&mut self, content: &str, opts: StageOptions) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         self.stage(CoarseType::Reasoning, content, opts)
     }
 
     /// 追加一条状态流水。
     pub fn stage_state(&mut self, content: &str, opts: StageOptions) -> Result<StagingRecord> {
+        self.ensure_usable()?;
         self.stage(CoarseType::State, content, opts)
     }
 
@@ -521,6 +551,7 @@ impl MemoryHub {
 
     /// 处理临时流水：`category = None` 时按粗分类自动路由，否则全部写入指定分类。
     pub fn process_archival(&mut self, category: Option<ArchiveCategory>) -> Result<ArchivalStats> {
+        self.ensure_usable()?;
         self.archival.process_staging(&self.staging, category)
     }
 
@@ -530,6 +561,7 @@ impl MemoryHub {
         category: ArchiveCategory,
         record: &StagingRecord,
     ) -> Result<bool> {
+        self.ensure_usable()?;
         self.archival.archive_entry(category, record)
     }
 
@@ -559,6 +591,7 @@ impl MemoryHub {
         include_context: bool,
         metadata: Option<Value>,
     ) -> Result<SnapshotMeta> {
+        self.ensure_usable()?;
         let state = state.unwrap_or_else(|| {
             json!({
                 "context_tokens": self.context.current_tokens(),
@@ -577,6 +610,7 @@ impl MemoryHub {
     ///
     /// 若快照保存了上下文，会同时精确恢复上下文窗口；找不到返回 `Ok(None)`。
     pub fn restore_snapshot(&mut self, id_or_name: &str) -> Result<Option<Value>> {
+        self.ensure_usable()?;
         let Some(snapshot) = self.snapshots.load(id_or_name)? else {
             return Ok(None);
         };
@@ -601,6 +635,7 @@ impl MemoryHub {
 
     /// 按精确 snapshot_id 删除快照。
     pub fn delete_snapshot(&mut self, snapshot_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.snapshots.delete(snapshot_id)
     }
 
@@ -617,6 +652,7 @@ impl MemoryHub {
         name: &str,
         message: Option<&str>,
     ) -> Result<MemoryCheckpoint> {
+        self.ensure_usable()?;
         self.staging.close()?;
         self.checkpoints.create(&self.workspace, name, message)
     }
@@ -643,6 +679,7 @@ impl MemoryHub {
 
     /// 删除精确检查点 ID；仍被分支头或其它检查点父链引用时拒绝删除。
     pub fn delete_memory_checkpoint(&mut self, checkpoint_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.checkpoints.delete(checkpoint_id)
     }
 
@@ -657,6 +694,7 @@ impl MemoryHub {
         checkpoint_id_or_name: &str,
         options: MemoryRestoreOptions,
     ) -> Result<MemoryRestoreReport> {
+        self.ensure_usable()?;
         let target = self.checkpoints.get(checkpoint_id_or_name).ok_or_else(|| {
             MemoryError::NotFound(format!("记忆检查点不存在: {checkpoint_id_or_name}"))
         })?;
@@ -689,15 +727,27 @@ impl MemoryHub {
             &target.checkpoint_id,
             &manifest,
         )?;
-        transaction.install_restored_state(&self.workspace)?;
+        if let Err(err) = transaction.install_restored_state(&self.workspace) {
+            if transaction.rollback_failed() {
+                self.poisoned = Some(format!(
+                    "恢复检查点 {} 失败且回滚未完成：{err}",
+                    target.checkpoint_id
+                ));
+            }
+            return Err(err);
+        }
         let loaded = match LoadedStores::load(&self.config, &self.workspace) {
             Ok(loaded) => loaded,
             Err(err) => {
                 return Err(match transaction.rollback_restored_state(&self.workspace) {
                     Ok(()) => err,
-                    Err(rollback_err) => MemoryError::Io(std::io::Error::other(format!(
-                        "恢复后构建 Store 失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
-                    ))),
+                    Err(rollback_err) => {
+                        let message = format!(
+                            "恢复后构建 Store 失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
+                        );
+                        self.poisoned = Some(message.clone());
+                        MemoryError::Io(std::io::Error::other(message))
+                    }
                 });
             }
         };
@@ -706,18 +756,26 @@ impl MemoryHub {
             drop(loaded);
             return Err(match transaction.rollback_restored_state(&self.workspace) {
                 Ok(()) => err,
-                Err(rollback_err) => MemoryError::Io(std::io::Error::other(format!(
-                    "写入恢复后的分支注册表失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
-                ))),
+                Err(rollback_err) => {
+                    let message = format!(
+                        "写入恢复后的分支注册表失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
+                    );
+                    self.poisoned = Some(message.clone());
+                    MemoryError::Io(std::io::Error::other(message))
+                }
             });
         }
         if let Err(err) = transaction.mark_committed() {
             drop(loaded);
             return Err(match transaction.rollback_restored_state(&self.workspace) {
                 Ok(()) => err,
-                Err(rollback_err) => MemoryError::Io(std::io::Error::other(format!(
-                    "写恢复事务提交标记失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
-                ))),
+                Err(rollback_err) => {
+                    let message = format!(
+                        "写恢复事务提交标记失败（{err}），回滚也失败（{rollback_err}）；下次打开 workspace 会继续恢复事务"
+                    );
+                    self.poisoned = Some(message.clone());
+                    MemoryError::Io(std::io::Error::other(message))
+                }
             });
         }
         self.checkpoints.replace_registry(planned);
@@ -747,6 +805,7 @@ impl MemoryHub {
 
     /// 写入一条知识（带冲突闸门，见 [`KnowledgeStore::remember`]）。
     pub fn remember(&mut self, request: RememberRequest) -> Result<RememberResult> {
+        self.ensure_usable()?;
         self.knowledge.remember(request)
     }
 
@@ -816,6 +875,7 @@ impl MemoryHub {
 
     /// 确认一条知识（`verified = true`、`provenance = user`、`source = user-confirmed`）。
     pub fn confirm_knowledge(&mut self, doc_id: &str) -> Result<KnowledgeDoc> {
+        self.ensure_usable()?;
         self.knowledge.confirm(doc_id)
     }
 
@@ -825,17 +885,20 @@ impl MemoryHub {
         doc_id: &str,
         update: KnowledgeUpdate,
     ) -> Result<KnowledgeDoc> {
+        self.ensure_usable()?;
         self.knowledge.update_metadata(doc_id, update)
     }
 
     /// 再次接触 / 使用一条知识：重要度升一级（最高 5）、强化次数 +1、刷新游戏时间锚点；
     /// 已软归档的条目重新激活。时间不能逆着原锚点回退。
     pub fn reinforce_knowledge(&mut self, doc_id: &str, game_time: i64) -> Result<KnowledgeDoc> {
+        self.ensure_usable()?;
         self.knowledge.reinforce(doc_id, game_time)
     }
 
     /// 删除一条知识；返回是否确实删除了。
     pub fn remove_knowledge(&mut self, doc_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.knowledge.remove(doc_id)
     }
 
@@ -850,6 +913,7 @@ impl MemoryHub {
 
     /// 创建或完整替换一个概念节点。
     pub fn upsert_concept(&mut self, request: ConceptRequest) -> Result<Concept> {
+        self.ensure_usable()?;
         self.graph.upsert_concept(request)
     }
 
@@ -865,16 +929,19 @@ impl MemoryHub {
 
     /// 删除概念并级联删除所有引用它的关系；知识卡片上的概念引用保留为不可达字符串。
     pub fn remove_concept(&mut self, concept_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.graph.remove_concept(concept_id)
     }
 
     /// 新增关系，或更新同一 `(from, kind, to)` 三元组的权重 / 备注。
     pub fn relate_concepts(&mut self, request: RelationRequest) -> Result<Relation> {
+        self.ensure_usable()?;
         self.graph.relate(request)
     }
 
     /// 按精确 relation_id 删除关系。
     pub fn unrelate(&mut self, relation_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.graph.unrelate(relation_id)
     }
 
@@ -959,6 +1026,7 @@ impl MemoryHub {
 
     /// 记录一条带游戏时间、作用域与参与者的事件；原子写盘成功后才进入内存索引。
     pub fn record_episode(&mut self, request: EpisodeRequest) -> Result<Episode> {
+        self.ensure_usable()?;
         self.episodes.record(request)
     }
 
@@ -975,6 +1043,7 @@ impl MemoryHub {
     /// 再次经历 / 使用一条事件：重要度升一级（最高 5）、强化次数 +1、刷新游戏时间锚点；
     /// 已软归档的事件重新激活。时间不能逆着原锚点回退。
     pub fn reinforce_episode(&mut self, episode_id: &str, game_time: i64) -> Result<Episode> {
+        self.ensure_usable()?;
         self.episodes.reinforce(episode_id, game_time)
     }
 
@@ -989,6 +1058,7 @@ impl MemoryHub {
 
     /// 删除一条事件并同步移除索引；返回是否确实删除了。
     pub fn remove_episode(&mut self, episode_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.episodes.remove(episode_id)
     }
 
@@ -1010,6 +1080,7 @@ impl MemoryHub {
         game_time: i64,
         policy: LifecyclePolicy,
     ) -> Result<LifecycleReport> {
+        self.ensure_usable()?;
         policy.validate()?;
         let skipped_pinned_knowledge = self
             .knowledge
@@ -1059,6 +1130,7 @@ impl MemoryHub {
         episode_id: &str,
         mut request: RememberRequest,
     ) -> Result<RememberResult> {
+        self.ensure_usable()?;
         let episode = self
             .episodes
             .get(episode_id)
@@ -1102,6 +1174,7 @@ impl MemoryHub {
         &mut self,
         policy: &ConsolidationPolicy,
     ) -> Result<ConsolidationReport> {
+        self.ensure_usable()?;
         policy.validate()?;
         let episodes = self.episodes.list(None);
         let allowed_kinds: HashSet<String> = policy
@@ -1207,6 +1280,7 @@ impl MemoryHub {
 
     /// 评估并落盘一条决策审查记录。
     pub fn review_decision(&mut self, request: DecisionRequest) -> Result<DecisionReview> {
+        self.ensure_usable()?;
         self.decisions.review(request)
     }
 
@@ -1223,22 +1297,26 @@ impl MemoryHub {
         description: &str,
         status: BehaviorStatus,
     ) -> Result<Behavior> {
+        self.ensure_usable()?;
         self.behaviors
             .register(behavior_id, pattern, description, status)
     }
 
     /// 将行为标记为 `in_progress`。
     pub fn activate_behavior(&mut self, behavior_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.behaviors.activate(behavior_id)
     }
 
     /// 将行为标记为 `done`。
     pub fn complete_behavior(&mut self, behavior_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.behaviors.complete(behavior_id)
     }
 
     /// 将行为标记为 `retired`。
     pub fn retire_behavior(&mut self, behavior_id: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.behaviors.retire(behavior_id)
     }
 
@@ -1258,6 +1336,7 @@ impl MemoryHub {
 
     /// 往上下文窗口追加一条内容；`text` 为空返回 `Ok(false)`。
     pub fn add_to_context(&mut self, text: &str, source: &str) -> Result<bool> {
+        self.ensure_usable()?;
         self.context.add(text, source)
     }
 
@@ -1269,6 +1348,7 @@ impl MemoryHub {
         source: &str,
         importance: u8,
     ) -> Result<bool> {
+        self.ensure_usable()?;
         self.context.add_with_importance(text, source, importance)
     }
 
@@ -1286,6 +1366,7 @@ impl MemoryHub {
     ///
     /// `create_snapshot = None` 时遵循配置 `snapshot_on_context_clear`。
     pub fn clear_context(&mut self, create_snapshot: Option<bool>) -> Result<usize> {
+        self.ensure_usable()?;
         let should_snapshot = create_snapshot.unwrap_or(self.config.snapshot_on_context_clear);
         let created = if should_snapshot {
             let state = json!({
@@ -1361,6 +1442,7 @@ impl MemoryHub {
     /// 如果本次归档有失败条目（`failed > 0`，包括无法解析的坏行），跳过过期文件清理，
     /// 避免“归档没成功、源文件先被删掉”。
     pub fn full_cleanup(&mut self) -> Result<CleanupReport> {
+        self.ensure_usable()?;
         let archival = self.process_archival(None)?;
         let expired_staging_removed = if archival.failed == 0 {
             self.cleanup_expired_staging()?
@@ -1398,6 +1480,7 @@ impl MemoryHub {
     /// 返回被清除的数据文件总数（包含 `context_state.json`；不含目录本身）；
     /// workspace 目录、文件锁、`meta.json` 与空的数据目录 / 空上下文文件保留。
     pub fn clear_all(&mut self) -> Result<usize> {
+        self.ensure_usable()?;
         let tx_root = self.workspace.join(CLEAR_TX_DIR);
         fs::create_dir_all(&tx_root)?;
         let tx_dir = loop {
@@ -1449,11 +1532,14 @@ impl MemoryHub {
                         let _ = fs::remove_dir(&tx_root);
                         Err(move_err.into())
                     }
-                    Err(rollback_err) => Err(MemoryError::Io(std::io::Error::other(format!(
-                        "clear_all 移动 {} 失败（{move_err}），回滚也失败（{rollback_err}）；事务保留在 {}，重新打开 workspace 会再次尝试恢复",
-                        source.display(),
-                        tx_dir.display()
-                    )))),
+                    Err(rollback_err) => {
+                        let message = format!(
+                            "clear_all 移动 {} 失败（{move_err}），回滚也失败（{rollback_err}）；事务保留在 {}，重新打开 workspace 会再次尝试恢复",
+                            source.display(),
+                            tx_dir.display()
+                        );
+                        Err(self.poison(message))
+                    }
                 };
             }
         }
@@ -1466,10 +1552,13 @@ impl MemoryHub {
                     let _ = fs::remove_dir(&tx_root);
                     Err(commit_err)
                 }
-                Err(rollback_err) => Err(MemoryError::Io(std::io::Error::other(format!(
-                    "clear_all 写提交标记失败（{commit_err}），回滚备份失败（{rollback_err}）；事务保留在 {}，重新打开 workspace 会再次尝试回滚",
-                    tx_dir.display()
-                )))),
+                Err(rollback_err) => {
+                    let message = format!(
+                        "clear_all 写提交标记失败（{commit_err}），回滚备份失败（{rollback_err}）；事务保留在 {}，重新打开 workspace 会再次尝试回滚",
+                        tx_dir.display()
+                    );
+                    Err(self.poison(message))
+                }
             };
         }
 
@@ -1555,6 +1644,7 @@ impl MemoryHub {
 
     /// 显式关闭：刷新流水文件句柄。之后可继续使用该实例（会自动重新打开）。
     pub fn close(&mut self) -> Result<()> {
+        self.ensure_usable()?;
         self.staging.close()
     }
 }
@@ -1623,5 +1713,32 @@ mod clear_transaction_tests {
         assert!(hub.read_all_staging().unwrap().is_empty());
         assert_eq!(hub.context_info().entry_count, 0);
         assert!(!dir.path().join(CLEAR_TX_DIR).exists());
+    }
+
+    #[test]
+    fn poisoned_hub_rejects_mutations_until_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hub = MemoryHub::open(dir.path()).unwrap();
+        let _ = hub.poison("injected rollback failure".into());
+        assert_eq!(hub.poisoned_reason(), Some("injected rollback failure"));
+        for result in [
+            hub.stage_action("must not persist", StageOptions::default())
+                .map(|_| ()),
+            hub.remember(RememberRequest::new("must not persist", "lore"))
+                .map(|_| ()),
+            hub.create_memory_checkpoint("must-not-create", None)
+                .map(|_| ()),
+            hub.clear_all().map(|_| ()),
+            hub.close(),
+        ] {
+            assert!(matches!(
+                result,
+                Err(MemoryError::Io(err)) if err.to_string().contains("被隔离")
+            ));
+        }
+        drop(hub);
+        let reopened = MemoryHub::open(dir.path()).unwrap();
+        assert!(reopened.poisoned_reason().is_none());
+        assert!(reopened.read_all_staging().unwrap().is_empty());
     }
 }

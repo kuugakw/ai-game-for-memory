@@ -1,4 +1,4 @@
-﻿# 参数默认值与 `dsh-ai-for-memory` 实战基线的对照
+# 参数默认值与 `dsh-ai-for-memory` 实战基线的对照
 
 本文记录 v0.3.1 参数校准的来源与边界。参考实现是同一作者的 `dsh-ai-for-memory`（至少经历过真实使用的 DSH 插件），只对齐**语义可比**的默认值；不把插件中不同层的数值生搬到游戏记忆引擎。
 
@@ -32,8 +32,8 @@ BM25 的 `k1 / b` 目前是编译期常量，不是 `Config` 字段；如需按�
 | `recencyWeight / recencyWindowHours / recencyGapFill` | 0.35 / 72 / 2 | Rust 还没有“仅追问触发的 recency 通道”、first-use/updated_at 使用追踪、无词重叠的补洞；只有权重没有对应算法会制造虚假参数。游戏层已有独立场景 / 亲历 boost。 |
 | `contextUsagePercent`、`autoEveryRounds`、`autoSnapshotEvery`、`autoSnapshotMax` | 50 / 5 / 5 / 10 | 这些需要宿主提供模型真实窗口使用率、后台按回合调度；Rust 设计是显式 `clear_context` / `maintain` / checkpoint，不假装已有后台策略。 |
 | `ttlDays / sweepGraceDays / sweepMax` | 0 / 7 / 50 | 参考是未确认知识按真实时间 TTL 衰减并显式 sweep；Rust 是游戏内整数时间 + 显式生命周期策略（过期 / 衰减软归档），语义不同。当前 Rust `retention_days=7` 只清 staging，不是知识 TTL，不能对齐成同一个值。 |
-| `maxContentChars / maxContextChars / restoreMaxChars / restoreReasoningChars` | 20000 / 30000 / 12000 / 2000 | Rust 目前没有字符级内容裁剪 / 恢复预算；需要先定义截断并保留证据的语义，不能只改数字。 |
-| `maxSnapshotBytes / maxMemoryExportBytes / prefetchMaxBytes` | 256 KiB / 64 MiB / 8 MiB | Rust 目前没有对应的快照 / 导出 / 预取大小上限或预取缓存；属于资源与安全加固，不是默认值调整。 |
+| `maxContentChars / maxContextChars / restoreMaxChars / restoreReasoningChars` | 20000 / 30000 / 12000 / 2000 | Rust 没有字符级内容裁剪 / 恢复预算；v0.8 的 `GameMemory` 32 MiB 状态总上限不等于这些单字段配额，需要先定义截断并保留证据的语义，不能只改数字。 |
+| `maxSnapshotBytes / maxMemoryExportBytes / prefetchMaxBytes` | 256 KiB / 64 MiB / 8 MiB | Rust 没有对应的快照 / 导出 / 预取大小上限或预取缓存；v0.8 只对 `game/state.json` 加总预算、pending 条目上限，属于部分资源加固，Hub 直接输入与单字段仍需宿主约束。 |
 | `triggerMaxHits / triggerBudgetChars` | 3 / 480 | 参考用于自动读前注入；Rust `RecallOptions` 是调用方显式请求，prompt 预算由 `render_prompt(max_estimated_tokens)` 传入。默认候选宽度与自动注入上限不应混为一个参数。 |
 | `maxContextChars=30000` 与 `contextMaxTokens=60000` 同时存在 | 同时 | 一个是字符预算、一个是 token 预算，不能只挑一个当 Rust 的“默认上下文大小”。 |
 

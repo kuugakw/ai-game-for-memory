@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::DateTime;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -956,9 +956,10 @@ fn canonical_equals(left: &str, right: &str) -> bool {
 /// 保留确定的字典序，避免旧数据在列表中随机漂移。
 fn compare_recorded_at(left: &str, right: &str) -> Ordering {
     let instant = |value: &str| {
-        DateTime::parse_from_rfc3339(value)
+        value
+            .parse::<Timestamp>()
             .ok()
-            .map(|time| (time.timestamp(), time.timestamp_subsec_nanos()))
+            .map(|time| (time.as_second(), time.subsec_nanosecond() as u32))
     };
     match (instant(left), instant(right)) {
         (Some(left_instant), Some(right_instant)) => left_instant

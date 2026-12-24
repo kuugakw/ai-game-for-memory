@@ -1,9 +1,10 @@
 use std::fs;
 
 use ai_game_for_memory::{
-    ActorForgettingPolicy, EpisodeRequest, GameMemory, ObservationChannel, ObservationRequest,
-    ObservationStatus, RecallOptions, RecallSource, RelationshipContext, RelationshipRequest,
-    RetellObservationRequest, StorySummaryKind, StorySummaryRequest, StorySummaryStatus,
+    ActorForgettingPolicy, CommitmentKind, CommitmentRequest, CommitmentStatus, EpisodeRequest,
+    GameMemory, ObservationChannel, ObservationRequest, ObservationStatus, RecallOptions,
+    RecallSource, RelationshipContext, RelationshipRequest, RetellObservationRequest,
+    StorySummaryKind, StorySummaryRequest, StorySummaryStatus,
 };
 use serde_json::{json, Value};
 
@@ -347,6 +348,12 @@ fn retracting_rumor_source_cascades_descendants_and_repairs_legacy_active_child(
             && issue.memory_ids.contains(&"obs_c".to_string())
             && issue.memory_ids.contains(&"obs_b".to_string())
     }));
+    // 审计提示不等于可以继续使用：遗留的 Active 后代在祖先链断开时必须 fail-closed。
+    assert!(game
+        .recall_for("carol", &RecallOptions::new("秘密货箱"))
+        .unwrap()
+        .episodes
+        .is_empty());
     game.register_actor("dave", "Dave").unwrap();
     game.begin_turn(13).unwrap();
     assert!(matches!(
@@ -657,5 +664,166 @@ fn plain_retraction_after_correction_with_same_reason_is_a_conflict() {
     assert_eq!(
         game.episode_corrections()[0].superseded_by.as_deref(),
         Some("ev_new")
+    );
+}
+
+#[test]
+fn invalidating_an_already_invalidated_summary_checks_the_full_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "original source").episode_id("ev_summary"))
+        .unwrap();
+    game.set_story_summary(
+        StorySummaryRequest::new(
+            StorySummaryKind::Chapter,
+            "Old",
+            "old summary",
+            ["ev_summary"],
+        )
+        .id("ss_old"),
+    )
+    .unwrap();
+    game.set_story_summary(
+        StorySummaryRequest::new(
+            StorySummaryKind::Chapter,
+            "New",
+            "new summary",
+            ["ev_summary"],
+        )
+        .id("ss_new"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(20).unwrap();
+    game.invalidate_story_summary("ss_old", "first reason", None)
+        .unwrap();
+    let exact_replay = game
+        .invalidate_story_summary("ss_old", "first reason", None)
+        .unwrap();
+    assert_eq!(
+        exact_replay.invalidation_reason.as_deref(),
+        Some("first reason")
+    );
+    assert!(exact_replay.superseded_by.is_none());
+    let different = game.invalidate_story_summary("ss_old", "different reason", None);
+    assert!(
+        matches!(
+            &different,
+            Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+                if message.contains("不能再次改成不同")
+        ),
+        "{different:?}"
+    );
+    assert!(matches!(
+        game.invalidate_story_summary("ss_old", "first reason", Some("ss_new")),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        game.invalidate_story_summary("ss_old", "first reason", Some("missing")),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(_))
+    ));
+    game.commit_turn().unwrap();
+    let persisted = game.get_story_summary("ss_old").unwrap();
+    assert_eq!(
+        persisted.invalidation_reason.as_deref(),
+        Some("first reason")
+    );
+    assert!(persisted.superseded_by.is_none());
+}
+
+#[test]
+fn settled_commitment_only_replays_idempotently_when_reason_and_evidence_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "first proof").episode_id("ev_proof_1"))
+        .unwrap();
+    game.add_commitment(
+        CommitmentRequest::new("alice", CommitmentKind::Plan, "finish the task").id("cm_once"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(20).unwrap();
+    game.settle_commitment(
+        "cm_once",
+        CommitmentStatus::Fulfilled,
+        "done",
+        vec!["ev_proof_1".into()],
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    game.begin_turn(30).unwrap();
+    game.record_episode(EpisodeRequest::new(30, "second proof").episode_id("ev_proof_2"))
+        .unwrap();
+    let replayed = game
+        .settle_commitment(
+            "cm_once",
+            CommitmentStatus::Fulfilled,
+            "done",
+            vec!["ev_proof_1".into()],
+        )
+        .unwrap();
+    assert_eq!(replayed.last_resolution_reason.as_deref(), Some("done"));
+    assert!(matches!(
+        game.settle_commitment(
+            "cm_once",
+            CommitmentStatus::Fulfilled,
+            "done elsewhere",
+            vec!["ev_proof_1".into()],
+        ),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+            if message.contains("原因 / 证据不同")
+    ));
+    assert!(matches!(
+        game.settle_commitment(
+            "cm_once",
+            CommitmentStatus::Fulfilled,
+            "done",
+            vec!["ev_proof_2".into()],
+        ),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(_))
+    ));
+    game.commit_turn().unwrap();
+    let settled = game
+        .commitments(None)
+        .into_iter()
+        .find(|c| c.commitment_id == "cm_once")
+        .unwrap();
+    assert_eq!(settled.last_resolution_reason.as_deref(), Some("done"));
+    let settlement = game
+        .commitment_history(Some("cm_once"))
+        .into_iter()
+        .find(|event| event.to_status == CommitmentStatus::Fulfilled)
+        .unwrap();
+    assert_eq!(
+        settlement.evidence_episode_ids,
+        vec!["ev_proof_1".to_string()]
+    );
+}
+
+#[test]
+fn location_distance_overflow_is_an_error_not_silent_unreachability() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    for (id, name) in [("a", "A"), ("b", "B"), ("c", "C")] {
+        game.register_location(id, name).unwrap();
+    }
+    game.link_locations("a", "b", i64::MAX).unwrap();
+    game.link_locations("b", "c", 1).unwrap();
+    assert_eq!(
+        game.shortest_location_distance("a", "b").unwrap(),
+        Some(i64::MAX)
+    );
+    assert!(matches!(
+        game.shortest_location_distance("a", "c"),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+            if message.contains("超出 i64 范围")
+    ));
+    // 半径之外的溢出节点只应被排除，不能让整个 nearby 查询失败。
+    assert!(game.nearby_locations("a", 0).unwrap().is_empty());
+    assert_eq!(
+        game.nearby_locations("a", i64::MAX).unwrap(),
+        vec![("b".to_string(), i64::MAX)]
     );
 }

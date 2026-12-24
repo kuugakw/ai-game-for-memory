@@ -41,6 +41,7 @@ pub(super) fn best_observation<'a>(
             observation.actor_id == actor_id
                 && observation.episode_id == episode_id
                 && observation.status == ObservationStatus::Active
+                && observation_chain_is_active(observations, &observation.observation_id)
         })
         .max_by(|left, right| {
             left.channel
@@ -50,6 +51,30 @@ pub(super) fn best_observation<'a>(
                 .then_with(|| left.learned_at.cmp(&right.learned_at))
                 .then_with(|| left.observation_id.cmp(&right.observation_id))
         })
+}
+
+/// 召回 / 摘要证据可见性必须 fail-closed：观察自身 Active 还不够，派生的整条
+/// 祖先链也必须存在且仍为 Active。旧状态或损坏状态可能留下断链的 Active 后代，
+/// 审计会提示并可用幂等 retract 修复，但在修复前绝不能把它当作有效知情。
+fn observation_chain_is_active(
+    observations: &BTreeMap<String, Observation>,
+    observation_id: &str,
+) -> bool {
+    let mut current = Some(observation_id);
+    let mut visited = BTreeSet::new();
+    while let Some(id) = current {
+        if !visited.insert(id) {
+            return false;
+        }
+        let Some(observation) = observations.get(id) else {
+            return false;
+        };
+        if observation.status != ObservationStatus::Active {
+            return false;
+        }
+        current = observation.derived_from_observation_id.as_deref();
+    }
+    true
 }
 
 fn source_code(source: RecallSource) -> &'static str {
@@ -1158,13 +1183,14 @@ impl GameMemory {
             ));
         }
         let mut summary = self
-            .find_summary(id)
+            .state
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.summary_upserts.get(id))
             .cloned()
+            .or_else(|| self.find_summary(id).cloned())
             .ok_or_else(|| MemoryError::NotFound(format!("摘要 `{id}` 不存在")))?;
-        if summary.status == StorySummaryStatus::Invalidated {
-            return Ok(summary);
-        }
-        let replacement = match superseded_by.map(str::trim) {
+        let requested_replacement = match superseded_by.map(str::trim) {
             Some("") => {
                 return Err(MemoryError::InvalidInput(
                     "superseded_by 不能是空字符串；没有替代请传 None".into(),
@@ -1173,19 +1199,34 @@ impl GameMemory {
             Some(replacement) if replacement == id => {
                 return Err(MemoryError::InvalidInput("摘要不能由自己替代".into()));
             }
-            Some(replacement) => {
-                let target = self.find_summary(replacement).ok_or_else(|| {
-                    MemoryError::NotFound(format!("替代摘要 `{replacement}` 不存在"))
-                })?;
-                if target.status != StorySummaryStatus::Active {
-                    return Err(MemoryError::InvalidInput(
-                        "superseded_by 必须指向仍为 Active 的摘要".into(),
-                    ));
-                }
-                Some(replacement.to_string())
-            }
+            Some(replacement) => Some(replacement.to_string()),
             None => None,
         };
+        if summary.status == StorySummaryStatus::Invalidated {
+            if summary.invalidation_reason.as_deref() == Some(reason)
+                && summary.superseded_by == requested_replacement
+            {
+                return Ok(summary);
+            }
+            return Err(MemoryError::InvalidInput(format!(
+                "摘要 `{id}` 已失效；不能再次改成不同原因或替代结果"
+            )));
+        }
+        if let Some(replacement) = requested_replacement.as_deref() {
+            let target = self
+                .state
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.summary_upserts.get(replacement))
+                .or_else(|| self.find_summary(replacement))
+                .ok_or_else(|| MemoryError::NotFound(format!("替代摘要 `{replacement}` 不存在")))?;
+            if target.status != StorySummaryStatus::Active {
+                return Err(MemoryError::InvalidInput(
+                    "superseded_by 必须指向仍为 Active 的摘要".into(),
+                ));
+            }
+        }
+        let replacement = requested_replacement;
         let previous = self
             .effective_summary_history(id)
             .is_empty()
@@ -1279,6 +1320,7 @@ impl GameMemory {
         memory_id: &str,
         feedback: MemoryFeedback,
     ) -> Result<MemoryUsage> {
+        self.ensure_no_pending_load()?;
         let actor_id = actor_id.trim();
         if !self.state.current.actors.contains_key(actor_id) {
             return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
@@ -1913,11 +1955,7 @@ impl GameMemory {
     /// 提交，`discard_turn` 会回滚。没有未提交回合时直接写入已提交快照。重复触发会强化
     /// 排序，但 8 回合半衰期使久未想起的记忆逐渐回落。返回同时附带可见的到期承诺提醒。
     pub fn trigger_recall(&mut self, request: TriggerRecallRequest) -> Result<TriggeredRecall> {
-        if self.state.pending_load.is_some() {
-            return Err(MemoryError::Corrupt(
-                "存在未完成的读档恢复；请重新打开 GameMemory 或重试 load_game".into(),
-            ));
-        }
+        self.ensure_no_pending_load()?;
         if request.due_window < 0 {
             return Err(MemoryError::InvalidInput(
                 "到期提醒窗口 due_window 不能为负数".into(),
@@ -2306,7 +2344,32 @@ impl GameMemory {
             .find_commitment_in_pending(&pending, id)
             .ok_or_else(|| MemoryError::NotFound(format!("承诺 `{id}` 不存在")))?;
         if commitment.status == status {
-            return Ok(commitment);
+            let same_reason = commitment.last_resolution_reason.as_deref() == Some(reason);
+            let same_evidence = self
+                .state
+                .current
+                .commitment_events
+                .iter()
+                .chain(pending.commitment_events.iter())
+                .rev()
+                .find(|event| {
+                    event.commitment_id == id
+                        && event.kind == CommitmentEventKind::StatusChanged
+                        && event.to_status == status
+                })
+                .is_some_and(|event| {
+                    let mut existing = event.evidence_episode_ids.clone();
+                    let mut requested = evidence.clone();
+                    existing.sort();
+                    requested.sort();
+                    existing == requested
+                });
+            if same_reason && same_evidence {
+                return Ok(commitment);
+            }
+            return Err(MemoryError::InvalidInput(format!(
+                "承诺 `{id}` 已完成相同结果结算，但本次原因 / 证据不同；已关闭承诺不能再次改写"
+            )));
         }
         if commitment.status != CommitmentStatus::Open {
             return Err(MemoryError::InvalidInput(format!(

@@ -331,7 +331,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `.agfm-restore-tx/<id>/incoming`；`install` 先把 live 业务路径 rename 到 `backup/`，再把 incoming
   rename 到 live；`LoadedStores::load` 在局部变量中构建全部新 Store（不先破坏旧内存），写计划好的
   注册表，写事务 `committed`，最后才替换 `MemoryHub` 字段并清备份。普通失败在 drop 新 Store 后回滚
-  文件及注册表；旧 Store 仍可用，staging 虽曾 close 但会按需重开。
+  文件及注册表；旧 Store 仍可用，staging 虽曾 close 但会按需重开。若回滚也失败，旧内存不能继续
+  接受写入：`MemoryHub` 被 poisoned，后续变更 API 返回错误，直到 drop 后重新 open 完成恢复。
+  注册表备份原子写 + fsync，回滚前验证格式 / 版本；manifest 对无法 UTF-8 表示的路径保存原生编码。
 - **中断恢复**：打开 workspace 在建 Store 前扫描恢复事务。`preparing` 用 manifest 的 `had_original`
   删除可能已安装的新文件并移回备份，恢复旧注册表；`committed` 只清备份并保留已安装的新状态。
   旧版 clear 事务仍独立恢复；两种事务都属于单写者串行操作，不会正常并发。
@@ -601,6 +603,24 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   不定义 digest 算法、不能保证两个文件一起提交或回滚；
   `host_state=None` 只代表未绑定，不代表任何宿主状态都匹配。
 
+### 3.15.3 v0.8 未发布：恢复隔离与资源边界
+
+- **失败后不再可用**：恢复 / 清空事务在“主操作失败且回滚失败”时保留磁盘事务并把 `MemoryHub`
+  poisoned；所有公开变更入口先检查隔离状态，防止错误返回后的新写入被下一次 open 延迟回滚删除。
+  这不是自动修复；用户必须丢弃实例、重新打开让恢复完成。
+- **召回 fail-closed**：`best_observation` 验证整条祖先链存在且 Active；审计仍报告遗留异常，
+  但修复前不参与 Character 召回或摘要证据可见性。转述撤回级联仍负责修复旧残留。
+- **结果级幂等**：摘要失效与承诺结算在已完成后只有完整结果相同才幂等返回；不同原因 / 证据 /
+  替代明确失败。已失效摘要的 pending 新值也参与判断，不能借旧 committed 状态绕过。
+- **有界写放大**：`GameMemory` 每次写回前将完整状态序列化为待写字节并检查 32 MiB 上限，
+  另限制 pending 变化条目 1024；新增长超出在写盘前返回 `InvalidInput`。旧版已超限文件会
+  按原大小 / 条目数获得只减不增的兼容预算，可 discard / commit 自救但不能继续增长。它覆盖模型可驱动的缓冲路径，
+  但仍不是通用输入配额系统：Hub 直接调用、单字段长度、大量已提交节点与文件数没有同等硬上限。
+- **维护中的时间库**：`chrono` 被 RustSec 标为 unmaintained，改用无已知公告且 MSRV 1.85
+  的 `jiff 1.1.1`。持久化时间使用 UTC RFC3339 绝对时刻；本地时区只用于生成人类本地日期字段，
+  绝对时刻仍准确。`util` 的时间类型属于
+  公开 API，故下一版按 0.x semver 使用 0.8.0。
+
 ### 3.16 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
@@ -666,11 +686,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 6. 测试策略
 
-- 单元测试贴着实现（46）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界）/ `dedup_id` /
+- 单元测试贴着实现（54）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（186）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（189）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /

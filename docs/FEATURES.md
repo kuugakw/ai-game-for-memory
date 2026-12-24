@@ -69,7 +69,7 @@ assert_eq!(report.branch, "what-if");
 - **不可变内容**：每次创建一个 `checkpoints/ckpt_<8位序号>_<16hex>/`，`data/` 是业务文件完整副本，`manifest.json` 记录名称、分支、父检查点、序号、时间、备注、文件数 / 字节数和每个文件的 SHA-256。创建先写隐藏临时目录再 rename；检查点不修改、不与旧快照共用目录。名称可以重复，按名称查找取最新序号；ID 唯一。**不做增量 / 去重 / 压缩**，每个检查点占完整状态大小的空间。
 - **自动保护**：`restore_memory_checkpoint` 默认先在当前分支保存 `before-restore-<目标名>`，然后恢复目标。返回 `MemoryRestoreReport { checkpoint_id, previous_branch, branch, safety_checkpoint, files_restored, bytes_restored }`。`MemoryRestoreOptions::new().save_current(false)` 可关闭自动保护，代价是当前状态不再有临时回退副本。
 - **回退 / 切换与分叉**：`MemoryRestoreOptions::new()`（`branch=None`）把目标检查点所属分支的头移回该目标并切换过去；同分支更晚的检查点仍保留，可按 ID 再恢复。`.branch("what-if")` 则从目标状态建立并切到**尚不存在**的新分支，原分支及后续检查点不动。要切回已有分支，就恢复该分支上的目标检查点。`list_memory_branches()` 返回 `{ name, active, head_checkpoint_id, forked_from_checkpoint_id, created_at }`；`current_memory_branch()` 查看活动分支。**没有合并 / rebase / cherry-pick**。
-- **恢复事务**：先验证目标 manifest 与每个文件的大小 / SHA-256，复制到 `.agfm-restore-tx/<id>/incoming`；再关闭 staging 句柄，把当前业务路径 rename 到同事务 `backup/`，安装 incoming，重建全部新 Store，写入目标分支注册表，最后写 `committed`。任一步普通失败会恢复旧文件、旧注册表与旧内存视图；进程中断时下次打开会自动完成已提交清理或回滚未提交事务。恢复后 staging 序号、知识 / Episode BM25 索引、行为 pending 等全部由磁盘重新加载。
+- **恢复事务**：先验证目标 manifest 与每个文件的大小 / SHA-256，复制到 `.agfm-restore-tx/<id>/incoming`；再关闭 staging 句柄，把当前业务路径 rename 到同事务 `backup/`，安装 incoming，重建全部新 Store，写入目标分支注册表，最后写 `committed`。任一步普通失败会恢复旧文件、旧注册表与旧内存视图；若回滚也失败，Hub 被隔离（`poisoned_reason()`）且拒绝后续所有变更，必须重开让恢复完成。进程中断时下次打开会自动完成已提交清理或回滚未提交事务。registry 备份也原子写 + fsync 并验证格式。恢复后 staging 序号、知识 / Episode BM25 索引、行为 pending 等全部由磁盘重新加载。
 - **损坏与诊断**：`doctor()` 的 `memory_checkpoints` 层核对注册表、manifest 与每个副本的 SHA-256；副本损坏时恢复在改线上文件前返回 `Corrupt`。`list_memory_checkpoints()` 按序号升序；`get_memory_checkpoint(id_or_name)` 精确 ID 优先，否则精确名称取最新；`delete_memory_checkpoint(exact_id)` 只删除既非分支头、也非其它检查点父节点的检查点。
 - **清空与分支注册表**：分支注册表是 `checkpoints/registry.json`；首个分支 `main`。`clear_all()` 会把检查点与分支注册表一起纳入原事务并清空，之后回到只有空 `main` 分支。`stats()` 报告 `memory_checkpoints / memory_branches / memory_branch`，`full_cleanup` 报告检查点数。检查点与真实业务数据一样是**明文**，不会因为改名 checkpoint 而获得加密。
 - **CLI**：`agfm checkpoint create <name> [--message ...]`、`list`、`restore <id|name> [--branch NEW] [--no-save]`、`branches`、`delete <exact_id>`；`--json` 输出对应结构。
@@ -388,6 +388,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **证据化承诺 / 知情人**：`settle_commitment` 对 Fulfilled / Broken 强制 Episode 证据、原因与历史证据字段；`CommitmentRequest.known_to` 控制 Character 下的读者。`audit_game_memory` 只读提示 world 事实未转信念、孤立观察、过期 Open 承诺、无证据结算、`settlement_evidence_corrected`、`derived_observation_source_inactive`、`summary_evidence_unavailable_to_reader`、`relationship_evidence_corrected`、幽灵替代事件等。
 - **角色级遗忘**：`forget_memory_for_actor / restore_memory_for_actor / actor_suppressions` 按角色隐藏 / 恢复记忆，不删共享存储；v0.5 是显式遗忘，仍不自动按阈值后台归档。
 - **GAME_VERSION=4（v0.7）**：v1 / v2 / v3 旧状态自动加载缺省字段并写回 v4；摘要历史、更正、触发回执、遗忘结果 / 反馈、公开 / 私下关系、阵营声望、地点图、转述来源、保存槽宿主存档引用都随 commit / discard / save / load。自动遗忘策略参数只是调用参数，不持久化；持久化的是 apply 产生的 suppression。中断读档自动恢复报告用 `take_recovery_report()` 取走；仍不包含宿主真实游戏状态，`HostStateRef` 只做显式绑定核对。详细信息见 [游戏接入层](GAME_MEMORY.md)。
+- **v0.8 未发布的资源边界**：`GameMemory` 写回前检查完整状态不超过 `MAX_GAME_STATE_BYTES`（32 MiB）、pending 变化条目不超过 `MAX_PENDING_GAME_MUTATIONS`（1024）；超限返回 `InvalidInput`。这是对模型驱动缓冲写放大的总预算，不是单字段配额或 Hub 直接层的通用限制。
 
 ### 14b. `GameMemory` 游戏认知层（v0.4.0 兼容说明）
 

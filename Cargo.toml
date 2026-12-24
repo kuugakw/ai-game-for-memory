@@ -1,6 +1,6 @@
 [package]
 name = "ai-game-for-memory"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85.1"
 description = "Local-first, layered memory engine for offline AI applications and games. Pure Rust, plain JSON/JSONL on disk."
@@ -20,7 +20,6 @@ name = "agfm"
 path = "src/main.rs"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 fs4 = "0.13"
@@ -28,6 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+jiff = "=1.1.1"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
