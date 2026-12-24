@@ -33,7 +33,7 @@ BM25 的 `k1 / b` 目前是编译期常量，不是 `Config` 字段；如需按�
 | `contextUsagePercent`、`autoEveryRounds`、`autoSnapshotEvery`、`autoSnapshotMax` | 50 / 5 / 5 / 10 | 这些需要宿主提供模型真实窗口使用率、后台按回合调度；Rust 设计是显式 `clear_context` / `maintain` / checkpoint，不假装已有后台策略。 |
 | `ttlDays / sweepGraceDays / sweepMax` | 0 / 7 / 50 | 参考是未确认知识按真实时间 TTL 衰减并显式 sweep；Rust 是游戏内整数时间 + 显式生命周期策略（过期 / 衰减软归档），语义不同。当前 Rust `retention_days=7` 只清 staging，不是知识 TTL，不能对齐成同一个值。 |
 | `maxContentChars / maxContextChars / restoreMaxChars / restoreReasoningChars` | 20000 / 30000 / 12000 / 2000 | Rust 没有字符级内容裁剪 / 恢复预算；v0.8 的 `GameMemory` 32 MiB 状态总上限不等于这些单字段配额，需要先定义截断并保留证据的语义，不能只改数字。 |
-| `maxSnapshotBytes / maxMemoryExportBytes / prefetchMaxBytes` | 256 KiB / 64 MiB / 8 MiB | Rust 没有对应的快照 / 导出 / 预取大小上限或预取缓存；v0.8 只对 `game/state.json` 加总预算、pending 条目上限，属于部分资源加固，Hub 直接输入与单字段仍需宿主约束。 |
+| `maxSnapshotBytes / maxMemoryExportBytes / prefetchMaxBytes` | 256 KiB / 64 MiB / 8 MiB | Rust 没有对应的快照 / 导出 / 预取大小上限或预取缓存；v0.8 只对 `game/state.json` 加总预算、pending 条目上限、单批 256 个 trigger / observation 请求，属于部分资源加固，Hub 直接输入与单字段仍需宿主约束。 |
 | `triggerMaxHits / triggerBudgetChars` | 3 / 480 | 参考用于自动读前注入；Rust `RecallOptions` 是调用方显式请求，prompt 预算由 `render_prompt(max_estimated_tokens)` 传入。默认候选宽度与自动注入上限不应混为一个参数。 |
 | `maxContextChars=30000` 与 `contextMaxTokens=60000` 同时存在 | 同时 | 一个是字符预算、一个是 token 预算，不能只挑一个当 Rust 的“默认上下文大小”。 |
 

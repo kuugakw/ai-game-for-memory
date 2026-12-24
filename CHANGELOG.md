@@ -1,12 +1,14 @@
 # 更新记录
 
-## 0.8.0 — 未发布 · 恢复隔离与安全加固
+## 0.8.0 — 未发布 · 恢复隔离、安全与多 NPC 扩展
 
 - **恢复事务失败隔离**：`restore_memory_checkpoint` / `clear_all` 的回滚失败后 `MemoryHub` 进入 poisoned 状态，所有后续写 API / 事务 / `close` 拒绝执行，`poisoned_reason()` 可查；必须 drop 后重新 `open` 让下一次恢复完成，不能再接受会被延迟回滚删除的新写入。
-- **可见性 fail-closed**：Character 召回与摘要证据可见性要求 Active 观察的整条转述祖先链都 Active；遗留断链数据仍可打开、审计和用幂等撤回修复，但修复前不再被召回。
+- **可见性 fail-closed**：Character 召回、World `observed_only` 与摘要证据可见性都要求 Active 观察的整条转述祖先链都 Active；遗留断链数据仍可打开、审计和用幂等撤回修复，但修复前不再被召回。
 - **恢复耐久性**：恢复事务的 `registry-before.json` 改为原子写 + fsync，回滚前验证 registry 备份格式 / 版本；JSONL 逐条 fsync 仍明确不在保证范围。
 - **结果级幂等**：重复结算承诺仅在同状态、同原因、同证据集合时返回成功，否则冲突；重复失效摘要仅在同原因、同替代时幂等，已失效后改原因 / 替代（包括不存在 ID）不再静默成功；同回合 pending 也使用最新有效状态判断。
 - **资源边界**：`GameMemory` 新增 `MAX_GAME_STATE_BYTES`（32 MiB）与 `MAX_PENDING_GAME_MUTATIONS`（1024），新写入超限返回 `InvalidInput` 且不缓冲。打开旧版已超限 workspace 会按原文件大小 / 条目数授予只减不增的兼容预算，仍能 discard / commit 自救，不会在 open 时被新限额锁死。它缓解模型驱动小写入造成的无界 O(N²) 全量重写；单字段配额 / Group Commit 仍未实施。
+- **多 NPC 在线扩展**：Character / World 缺省召回不再深拷贝全局观察、关系、承诺、摘要、使用强度、遗忘和回执表，而是只为目标角色构造“自己的记录 + 自己转述链祖先 + 可见承诺 / 摘要”的视图；触发承诺提醒、反馈、遗忘预览与普通观察的重复检查也改用角色过滤路径。这是减少分配 / 序列化开销，**不是把扫描复杂度降阶**：部分过滤仍会遍历全局表，完整 index / 分片仍属后续。1 个 NPC 仍走同一路径，不要求开启批处理或改变可见性设置。
+- **批量触发与观察**：新增 `trigger_recalls` / `observe_many`，每批最多 `MAX_GAME_BATCH_REQUESTS = 256`；同批全部请求按顺序叠加，成功只做一次原子写 + fsync，任一错误恢复整批前内存且不改磁盘。`trigger_recalls` 支持批内 / 跨批幂等重放；同请求与逐次调用返回及持久状态等价（墙钟 started_at 除外）。这避免 12 个 NPC 在线时每轮十几次整状态重写；不是后台并发或数据库事务。
 - **平台与边界**：`safe_stem` 对 Windows 设备名（CON / PRN / AUX / NUL / COM1–9 / LPT1–9，大小写不敏感）加哈希；地点最短路用 i128 累加，超出 i64 返回 `InvalidInput` 而非静默不可达；检查点 manifest 无损保存 Unix 非 UTF-8 字节 / Windows 未配对 UTF-16 代理项路径。
 - **依赖维护**：移除不再维护的 `chrono`（RUSTSEC-2026-0543，INFO），迁到无已知 RustSec 公告、MSRV 1.85 的 `jiff 1.1.1`（没有采用仍有 DoS 公告的旧 `time`）。**公开破坏性变更**：`util::now_local()` / `format_timestamp()` 返回 / 接收 `jiff::ZonedDateTime`，存盘时间字符串使用 UTC RFC3339 绝对时刻；因此下一版按 0.x semver 升为 0.8.0，不能作为 0.7.1 发布。
 - **供应链 / 工程**：CI Actions pin 完整 commit SHA；新增独立最小权限 RustSec audit job、`.github/dependabot.yml` 与 `SECURITY.md`；MSRV 徽章修正为 1.85.1+。签名 tag 与 crates.io Trusted Publishing 仍需维护者身份的账户配置，本轮未伪造签名或自动发布。

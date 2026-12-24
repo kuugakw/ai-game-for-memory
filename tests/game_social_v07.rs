@@ -354,6 +354,14 @@ fn retracting_rumor_source_cascades_descendants_and_repairs_legacy_active_child(
         .unwrap()
         .episodes
         .is_empty());
+    assert!(game
+        .recall_for(
+            "carol",
+            &RecallOptions::world("秘密货箱").observed_only(true)
+        )
+        .unwrap()
+        .episodes
+        .is_empty());
     game.register_actor("dave", "Dave").unwrap();
     game.begin_turn(13).unwrap();
     assert!(matches!(

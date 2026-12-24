@@ -24,7 +24,7 @@
 18. `game/state.json` 是明文、无签名的宿主文件。重开校验会检查结构、语义、时间界限、摘要替代引用、事件回执重复，并把 pending 投影为提交后快照再校验；但无法证明一份被同时改写正文与哈希 / 证据引用的文件是“原版”，也不提供跨 Hub / game 文件的加密一致性证明。同 `(actor, episode)` 新 API 只允许一条 Active 观察；v0.4.0 遗留的重复项按固定优先级选一条，不自动合并或删除。回执哈希用于幂等绑定，不是事件来源真实性证明。
 19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；没有自动事实核验、嵌套信念或意图推断。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示（含转述祖先链失活、摘要读者证据不可见、关系历史证据或旧承诺结算证据被之后的事件撤回 / 更正）不修数据。v0.7 `retell_observation` 是宿主显式转述，默认每手置信度乘 0.8 是固定权重而非校准概率，不自动判断谁会说 / 相信 / 撒谎；`retract_observation` 会级联撤回仍 Active 的转述后代，已经传播的 `Observation` 不会被改写为另一真相。游戏存档仍不包含宿主真实游戏状态；`save_game_with_host_state` 只绑定并回传宿主自己的 `HostStateRef`（ID / revision / 可选 digest），不验证 digest 算法，也不提供跨记忆文件 / 宿主存档文件的原子提交或失败自动回滚。
 
-20. v0.8 未发布的资源硬上限只覆盖 `GameMemory` 的整状态 32 MiB 与 pending 条目 1024；它不是通用配额、速率限制或恶意输入隔离系统。`MemoryHub` 直接调用、单字段长度、已提交条目总数与文件数仍由可信宿主控制。JSONL 仍逐条不 fsync；Windows 发布物仍无签名标签 / Trusted Publishing provenance，详见 [SECURITY.md](../SECURITY.md)。
+20. v0.8 未发布的资源硬上限只覆盖 `GameMemory` 的整状态 32 MiB、pending 条目 1024 与单批 256 个 trigger / observation 请求；它不是通用配额、速率限制或恶意输入隔离系统。`MemoryHub` 直接调用、单字段长度、已提交条目总数与文件数仍由可信宿主控制。多 NPC 优化只减少召回 / 热路径的无关深拷贝与逐次写盘，**没有建立按 actor 的持久索引**：部分过滤仍扫全局 observation / relationship / usage 表，成对关系仍占 O(N²) 存储，单次召回仍随全局回执表、其他角色成对数据、本角色已知事件与候选文本量增长。commit / save 仍处理整状态。JSONL 仍逐条不 fsync；Windows 发布物仍无签名标签 / Trusted Publishing provenance，详见 [SECURITY.md](../SECURITY.md)。
 
 **后续可做（按价值排序）**
 

@@ -34,6 +34,8 @@ const GAME_VERSION: u32 = 4;
 pub const MAX_GAME_STATE_BYTES: usize = 32 * 1024 * 1024;
 /// 单个未提交回合允许的显式变化条目上限，避免模型驱动的逐条全量重写形成无界 O(N²) 写放大。
 pub const MAX_PENDING_GAME_MUTATIONS: usize = 1024;
+/// 一次 `trigger_recalls` / `observe_many` 批量的最大请求数；整批只做一次状态写盘。
+pub const MAX_GAME_BATCH_REQUESTS: usize = 256;
 
 fn pending_mutation_count(state: &GameStateFile) -> usize {
     state.pending.as_ref().map_or(0, |pending| {
@@ -1471,10 +1473,27 @@ impl GameMemory {
         }
     }
 
-    fn effective_faction_reputations(&self) -> BTreeMap<String, FactionReputation> {
-        let mut reputations = self.state.current.faction_reputations.clone();
+    fn effective_faction_reputations_for_actor(
+        &self,
+        actor_id: &str,
+    ) -> BTreeMap<String, FactionReputation> {
+        let mut reputations: BTreeMap<String, FactionReputation> = self
+            .state
+            .current
+            .faction_reputations
+            .iter()
+            .filter(|(_, item)| item.actor_id == actor_id)
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect();
         if let Some(pending) = &self.state.pending {
-            reputations.extend(pending.faction_reputation_upserts.clone());
+            for (key, item) in &pending.faction_reputation_upserts {
+                if item.actor_id == actor_id {
+                    reputations.insert(key.clone(), item.clone());
+                } else {
+                    // upsert key 自带 actor 维度；防御性移除可能被格式异常 key 命中的旧值。
+                    reputations.remove(key);
+                }
+            }
         }
         reputations
     }
@@ -2217,17 +2236,21 @@ impl GameMemory {
             ));
         }
         let current_turn = self.effective_turn();
-        let usage = self.effective_usage();
-        let observations = self.effective_observations();
-        let effective_summaries = self.effective_summaries();
-        let receipts = self.effective_receipts();
-        let effective_commitments = self.effective_commitments();
-        let effective_relationships = self.effective_relationships();
-        let episode_corrections = self.effective_episode_corrections();
+        // NPC 数量增长时，全局状态里的成对关系与观察数量会按 O(N²) 增长。
+        // 单角色召回只构造自己的候选闭包，不能先克隆整张全局表再过滤。
+        let usage = self.effective_usage_for_actor(&actor.actor_id);
+        let observations = self.effective_observations_for_actor(&actor.actor_id);
+        let effective_summaries =
+            self.effective_summaries_for_actor(actor, options.mode == RecallMode::Character);
+        let episode_sequences = self.effective_episode_sequences();
+        let effective_commitments = self.effective_commitments_for_actor(
+            &actor.actor_id,
+            options.mode == RecallMode::Character,
+        );
+        let effective_relationships = self.effective_relationships_from(&actor.actor_id);
         let faction_reputations: Vec<FactionReputation> = self
-            .effective_faction_reputations()
+            .effective_faction_reputations_for_actor(&actor.actor_id)
             .into_values()
-            .filter(|item| item.actor_id == actor.actor_id)
             .collect();
         let factions: Vec<Faction> = self
             .state
@@ -2237,7 +2260,7 @@ impl GameMemory {
             .filter(|item| item.members.contains(&actor.actor_id))
             .cloned()
             .collect();
-        let suppressions = self.effective_actor_suppressions();
+        let suppressions = self.effective_actor_suppressions_for(&actor.actor_id);
         let character_mode = options.mode == RecallMode::Character;
 
         let mut knowledge = if options.max_knowledge == 0 || query.is_empty() {
@@ -2396,11 +2419,10 @@ impl GameMemory {
             }
             if character_mode || options.observed_only {
                 by_id.retain(|episode_id, _| {
-                    observations.values().any(|observation| {
-                        observation.actor_id == actor.actor_id
-                            && observation.episode_id == *episode_id
-                            && observation.status == ObservationStatus::Active
-                    })
+                    // observed_only 也必须验证整条祖先链。只查“存在 Active 后代”会让
+                    // 已撤回祖先的遗留数据在 World 模式重新泄漏。
+                    cognition::best_observation(&observations, &actor.actor_id, episode_id)
+                        .is_some()
                 });
             }
             by_id.retain(|episode_id, _| {
@@ -2408,17 +2430,11 @@ impl GameMemory {
                     &actor.actor_id,
                     RecallSource::Episode,
                     episode_id,
-                )) && !episode_corrections.contains_key(episode_id)
+                )) && !self.episode_is_corrected(episode_id)
             });
             episodes = by_id.into_values().collect();
-            let sequence = |episode_id: &str| {
-                receipts
-                    .values()
-                    .filter(|receipt| receipt.episode_id == episode_id)
-                    .filter_map(|receipt| receipt.sequence)
-                    .max()
-                    .unwrap_or(0)
-            };
+            let sequence =
+                |episode_id: &str| episode_sequences.get(episode_id).copied().unwrap_or(0);
             if query.is_empty() {
                 episodes.sort_by(|left, right| {
                     right
@@ -2468,7 +2484,7 @@ impl GameMemory {
         if options.max_commitments > 0 {
             let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
             let planning = options.intent == RecallIntent::Planning;
-            for commitment in effective_commitments.values() {
+            for commitment in &effective_commitments {
                 let audience = if character_mode {
                     commitment.owner == actor.actor_id
                         || commitment.counterparty.as_deref() == Some(actor.actor_id.as_str())
@@ -2539,11 +2555,7 @@ impl GameMemory {
             commitments.truncate(options.max_commitments);
         }
 
-        let mut relationships: Vec<Relationship> = effective_relationships
-            .values()
-            .filter(|relationship| relationship.from == actor.actor_id)
-            .cloned()
-            .collect();
+        let mut relationships = effective_relationships;
         relationships.sort_by(|left, right| {
             right
                 .attitude
@@ -2579,7 +2591,7 @@ impl GameMemory {
         let mut summaries: Vec<(StorySummary, f64)> = Vec::new();
         if options.max_summaries > 0 {
             let query_tokens: BTreeSet<String> = text::tokenize(&query).into_iter().collect();
-            for summary in effective_summaries.values() {
+            for summary in &effective_summaries {
                 let audience = if character_mode {
                     Self::actor_has_scope(actor, &summary.scope)
                         && summary.visible_to.iter().any(|id| id == &actor.actor_id)
@@ -2609,7 +2621,7 @@ impl GameMemory {
                     || summary
                         .episode_ids
                         .iter()
-                        .any(|id| episode_corrections.contains_key(id))
+                        .any(|id| self.episode_is_corrected(id))
                     || !summary.is_effective(now)
                 {
                     continue;
@@ -4556,6 +4568,97 @@ mod tests {
             Err(MemoryError::InvalidInput(message)) if message.contains("变化条目数")
         ));
         assert_eq!(game.state.pending.as_ref().unwrap().memory_ops.len(), 1);
+    }
+
+    #[test]
+    fn trigger_batch_restores_memory_when_final_budget_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(1).unwrap();
+        game.remember(RememberRequest::new("shared budget secret", "world").doc_id("budget_doc"))
+            .unwrap();
+        game.commit_turn().unwrap();
+        game.begin_turn(10).unwrap();
+        let mut nearly_full = game.state.clone();
+        nearly_full.pending.as_mut().unwrap().trigger_receipts = (0..MAX_PENDING_GAME_MUTATIONS)
+            .map(|index| {
+                let id = format!("synthetic_{index}");
+                (
+                    id.clone(),
+                    TriggerReceipt {
+                        trigger_id: id,
+                        actor_id: "alice".into(),
+                        request_sha256: "synthetic".into(),
+                        recalled_turn: 1,
+                        recalled_game_time: 1,
+                    },
+                )
+            })
+            .collect();
+        game.write_state_unchecked(&nearly_full).unwrap();
+        game.state = nearly_full;
+        let before_disk = fs::read(&game.state_path).unwrap();
+        let request = TriggerRecallRequest::new("alice", RecallTriggerKind::Manual)
+            .cue("shared budget secret")
+            .id("overflow_trigger")
+            .options(RecallOptions::new("shared budget secret"));
+        assert!(matches!(
+            game.trigger_recalls(vec![request]),
+            Err(MemoryError::InvalidInput(message)) if message.contains("变化条目数")
+        ));
+        assert_eq!(fs::read(&game.state_path).unwrap(), before_disk);
+        let pending = game.state.pending.as_ref().unwrap();
+        assert!(!pending.trigger_receipts.contains_key("overflow_trigger"));
+        assert!(!pending
+            .usage_upserts
+            .keys()
+            .any(|key| key.contains("budget_doc")));
+    }
+
+    #[test]
+    fn observe_batch_restores_memory_when_final_budget_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(1).unwrap();
+        game.record_episode(EpisodeRequest::new(1, "seed event").episode_id("evt_seed"))
+            .unwrap();
+        game.record_episode(EpisodeRequest::new(1, "target event").episode_id("evt_target"))
+            .unwrap();
+        let template = game
+            .observe(ObservationRequest::new(
+                "alice",
+                "evt_seed",
+                ObservationChannel::Witnessed,
+            ))
+            .unwrap();
+        let mut nearly_full = game.state.clone();
+        nearly_full.pending.as_mut().unwrap().observation_upserts = (0..MAX_PENDING_GAME_MUTATIONS)
+            .map(|index| {
+                let mut observation = template.clone();
+                let id = format!("synthetic_obs_{index}");
+                observation.observation_id = id.clone();
+                (id, observation)
+            })
+            .collect();
+        game.write_state_unchecked(&nearly_full).unwrap();
+        game.state = nearly_full;
+        let before_disk = fs::read(&game.state_path).unwrap();
+        let request = ObservationRequest::new("alice", "evt_target", ObservationChannel::Witnessed)
+            .id("overflow_observation");
+        assert!(matches!(
+            game.observe_many(vec![request]),
+            Err(MemoryError::InvalidInput(message)) if message.contains("变化条目数")
+        ));
+        assert_eq!(fs::read(&game.state_path).unwrap(), before_disk);
+        assert!(!game
+            .state
+            .pending
+            .as_ref()
+            .unwrap()
+            .observation_upserts
+            .contains_key("overflow_observation"));
     }
 
     #[test]

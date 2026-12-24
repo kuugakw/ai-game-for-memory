@@ -389,6 +389,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **角色级遗忘**：`forget_memory_for_actor / restore_memory_for_actor / actor_suppressions` 按角色隐藏 / 恢复记忆，不删共享存储；v0.5 是显式遗忘，仍不自动按阈值后台归档。
 - **GAME_VERSION=4（v0.7）**：v1 / v2 / v3 旧状态自动加载缺省字段并写回 v4；摘要历史、更正、触发回执、遗忘结果 / 反馈、公开 / 私下关系、阵营声望、地点图、转述来源、保存槽宿主存档引用都随 commit / discard / save / load。自动遗忘策略参数只是调用参数，不持久化；持久化的是 apply 产生的 suppression。中断读档自动恢复报告用 `take_recovery_report()` 取走；仍不包含宿主真实游戏状态，`HostStateRef` 只做显式绑定核对。详细信息见 [游戏接入层](GAME_MEMORY.md)。
 - **v0.8 未发布的资源边界**：`GameMemory` 写回前检查完整状态不超过 `MAX_GAME_STATE_BYTES`（32 MiB）、pending 变化条目不超过 `MAX_PENDING_GAME_MUTATIONS`（1024）；超限返回 `InvalidInput`。这是对模型驱动缓冲写放大的总预算，不是单字段配额或 Hub 直接层的通用限制。
+- **v0.8 多 NPC 扩展**：`recall_for` / 触发提醒 / 反馈 / 遗忘预览 / 观察查重均按目标角色构造有效集合，不再深拷贝全局成对关系与所有观察；但部分过滤仍遍历全表，不是索引 / 复杂度降阶。新增原子批量 `trigger_recalls` / `observe_many`（每批 ≤ `MAX_GAME_BATCH_REQUESTS = 256`），全部成功只写盘一次、失败恢复整批前内存；单 NPC 继续使用原单次 API 即可。
 
 ### 14b. `GameMemory` 游戏认知层（v0.4.0 兼容说明）
 

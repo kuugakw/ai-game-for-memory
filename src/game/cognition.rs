@@ -121,42 +121,12 @@ impl GameMemory {
         commitments
     }
 
-    pub(super) fn effective_relationships(&self) -> BTreeMap<String, Relationship> {
-        let mut relationships = self.state.current.relationships.clone();
-        if let Some(pending) = &self.state.pending {
-            for key in &pending.relationship_deletes {
-                relationships.remove(key);
-            }
-            relationships.extend(pending.relationship_upserts.clone());
-        }
-        relationships
-    }
-
     pub(super) fn effective_episode_corrections(&self) -> BTreeMap<String, EpisodeCorrection> {
         let mut corrections = self.state.current.episode_corrections.clone();
         if let Some(pending) = &self.state.pending {
             corrections.extend(pending.episode_corrections.clone());
         }
         corrections
-    }
-
-    pub(super) fn effective_actor_suppressions(&self) -> BTreeMap<String, ActorMemorySuppression> {
-        let mut suppressions = self.state.current.actor_suppressions.clone();
-        if let Some(pending) = &self.state.pending {
-            for key in &pending.actor_suppression_deletes {
-                suppressions.remove(key);
-            }
-            suppressions.extend(pending.actor_suppressions.clone());
-        }
-        suppressions
-    }
-
-    pub(super) fn effective_usage(&self) -> BTreeMap<String, MemoryUsage> {
-        let mut usage = self.state.current.memory_usage.clone();
-        if let Some(pending) = &self.state.pending {
-            usage.extend(pending.usage_upserts.clone());
-        }
-        usage
     }
 
     pub(super) fn effective_observations(&self) -> BTreeMap<String, Observation> {
@@ -183,12 +153,239 @@ impl GameMemory {
         receipts
     }
 
-    pub(super) fn effective_trigger_receipts(&self) -> BTreeMap<String, TriggerReceipt> {
-        let mut receipts = self.state.current.trigger_receipts.clone();
-        if let Some(pending) = &self.state.pending {
-            receipts.extend(pending.trigger_receipts.clone());
+    /// 召回只需要一个角色自己的使用强度；避免随在线角色数克隆整张全局表。
+    pub(super) fn effective_usage_for_actor(
+        &self,
+        actor_id: &str,
+    ) -> BTreeMap<String, MemoryUsage> {
+        let mut usage = BTreeMap::new();
+        for (key, item) in &self.state.current.memory_usage {
+            if item.actor_id == actor_id {
+                usage.insert(key.clone(), item.clone());
+            }
         }
-        receipts
+        if let Some(pending) = &self.state.pending {
+            for (key, item) in &pending.usage_upserts {
+                if item.actor_id == actor_id {
+                    usage.insert(key.clone(), item.clone());
+                } else {
+                    usage.remove(key);
+                }
+            }
+        }
+        usage
+    }
+
+    /// 只看该角色的遗忘集合；pending delete / upsert 的顺序与全局视图一致。
+    pub(super) fn effective_actor_suppressions_for(
+        &self,
+        actor_id: &str,
+    ) -> BTreeMap<String, ActorMemorySuppression> {
+        let mut suppressions = BTreeMap::new();
+        let pending = self.state.pending.as_ref();
+        for (key, item) in &self.state.current.actor_suppressions {
+            if item.actor_id == actor_id
+                && pending.is_none_or(|turn| !turn.actor_suppression_deletes.contains(key))
+            {
+                suppressions.insert(key.clone(), item.clone());
+            }
+        }
+        if let Some(pending) = pending {
+            for (key, item) in &pending.actor_suppressions {
+                if item.actor_id == actor_id {
+                    suppressions.insert(key.clone(), item.clone());
+                } else {
+                    suppressions.remove(key);
+                }
+            }
+        }
+        suppressions
+    }
+
+    /// 该角色发出的关系才参与 Character 召回；不克隆其他人的成对关系。
+    pub(super) fn effective_relationships_from(&self, actor_id: &str) -> Vec<Relationship> {
+        let mut relationships = Vec::new();
+        let pending = self.state.pending.as_ref();
+        for (key, item) in &self.state.current.relationships {
+            if item.from == actor_id
+                && pending.is_none_or(|turn| !turn.relationship_deletes.contains(key))
+            {
+                relationships.push(item.clone());
+            }
+        }
+        if let Some(pending) = pending {
+            let mut by_key: BTreeMap<String, Relationship> = relationships
+                .into_iter()
+                .map(|item| (format!("{}\n{}", item.from, item.to), item))
+                .collect();
+            for (key, item) in &pending.relationship_upserts {
+                if item.from == actor_id {
+                    by_key.insert(key.clone(), item.clone());
+                } else {
+                    by_key.remove(key);
+                }
+            }
+            relationships = by_key.into_values().collect();
+        }
+        relationships
+    }
+
+    /// 只构造一个角色可见的观察闭包：自己的观察 + 这些观察转述链的祖先。
+    /// 祖先可能是别的角色，所以不能只按 actor_id 过滤；但无关角色的观察不克隆。
+    pub(super) fn effective_observations_for_actor(
+        &self,
+        actor_id: &str,
+    ) -> BTreeMap<String, Observation> {
+        let mut selected = BTreeMap::new();
+        for (key, item) in &self.state.current.observations {
+            if item.actor_id == actor_id {
+                selected.insert(key.clone(), item.clone());
+            }
+        }
+        if let Some(pending) = &self.state.pending {
+            for (key, item) in &pending.observation_upserts {
+                if item.actor_id == actor_id {
+                    selected.insert(key.clone(), item.clone());
+                } else {
+                    selected.remove(key);
+                }
+            }
+        }
+        let mut to_visit: Vec<String> = selected.keys().cloned().collect();
+        while let Some(id) = to_visit.pop() {
+            let parent = selected
+                .get(&id)
+                .and_then(|observation| observation.derived_from_observation_id.clone());
+            let Some(parent_id) = parent else {
+                continue;
+            };
+            if selected.contains_key(&parent_id) {
+                continue;
+            }
+            let found = self
+                .state
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.observation_upserts.get(&parent_id))
+                .or_else(|| self.state.current.observations.get(&parent_id));
+            if let Some(observation) = found {
+                selected.insert(parent_id.clone(), observation.clone());
+                to_visit.push(parent_id);
+            }
+        }
+        selected
+    }
+
+    /// Character 承诺的候选集合；只保留该角色能作为当事人或知情人看到的项。
+    pub(super) fn effective_commitments_for_actor(
+        &self,
+        actor_id: &str,
+        character_mode: bool,
+    ) -> Vec<Commitment> {
+        let actor = self.state.current.actors.get(actor_id);
+        let visible = |commitment: &Commitment| {
+            if character_mode {
+                commitment.owner == actor_id
+                    || commitment.counterparty.as_deref() == Some(actor_id)
+                    || commitment.known_to.iter().any(|id| id == actor_id)
+            } else {
+                actor.is_some_and(|actor| Self::actor_has_scope(actor, &commitment.scope))
+            }
+        };
+        let mut candidates: BTreeMap<String, Commitment> = self
+            .state
+            .current
+            .commitments
+            .iter()
+            .filter(|(_, item)| visible(item))
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect();
+        if let Some(pending) = &self.state.pending {
+            for (key, item) in &pending.commitment_upserts {
+                if visible(item) {
+                    candidates.insert(key.clone(), item.clone());
+                } else {
+                    candidates.remove(key);
+                }
+            }
+        }
+        candidates.into_values().collect()
+    }
+
+    /// 摘要候选按读者过滤后再克隆；pending 更新可能加入或移出可见集合。
+    pub(super) fn effective_summaries_for_actor(
+        &self,
+        actor: &ActorProfile,
+        character_mode: bool,
+    ) -> Vec<StorySummary> {
+        let visible = |summary: &StorySummary| {
+            Self::actor_has_scope(actor, &summary.scope)
+                && (!character_mode || summary.visible_to.iter().any(|id| id == &actor.actor_id))
+        };
+        let mut candidates: BTreeMap<String, StorySummary> = self
+            .state
+            .current
+            .summaries
+            .iter()
+            .filter(|(_, item)| visible(item))
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect();
+        if let Some(pending) = &self.state.pending {
+            for (key, item) in &pending.summary_upserts {
+                if visible(item) {
+                    candidates.insert(key.clone(), item.clone());
+                } else {
+                    candidates.remove(key);
+                }
+            }
+        }
+        candidates.into_values().collect()
+    }
+
+    /// 同一 Episode 的有效因果序号，供召回同分时排序；不克隆全部回执。
+    pub(super) fn effective_episode_sequences(&self) -> HashMap<String, u64> {
+        let mut effective: BTreeMap<&str, &EventReceipt> = self
+            .state
+            .current
+            .event_receipts
+            .iter()
+            .map(|(key, receipt)| (key.as_str(), receipt))
+            .collect();
+        if let Some(pending) = &self.state.pending {
+            for (key, receipt) in &pending.event_receipts {
+                effective.insert(key, receipt);
+            }
+        }
+        let mut sequences = HashMap::new();
+        for receipt in effective.values() {
+            if let Some(sequence) = receipt.sequence {
+                sequences
+                    .entry(receipt.episode_id.clone())
+                    .and_modify(|old: &mut u64| *old = (*old).max(sequence))
+                    .or_insert(sequence);
+            }
+        }
+        sequences
+    }
+
+    pub(super) fn effective_trigger_receipt(&self, trigger_id: &str) -> Option<&TriggerReceipt> {
+        self.state
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.trigger_receipts.get(trigger_id))
+            .or_else(|| self.state.current.trigger_receipts.get(trigger_id))
+    }
+
+    pub(super) fn episode_is_corrected(&self, episode_id: &str) -> bool {
+        self.state
+            .current
+            .episode_corrections
+            .contains_key(episode_id)
+            || self
+                .state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.episode_corrections.contains_key(episode_id))
     }
 
     pub(super) fn usage_strength(
@@ -252,6 +449,44 @@ impl GameMemory {
     /// 可观察底层已提交事件，也可观察本回合更早缓冲的 Episode。显式 ID 重复会拒绝；
     /// 想纠正同一认知请先 `retract_observation` 再新建观察。
     pub fn observe(&mut self, request: ObservationRequest) -> Result<Observation> {
+        self.observe_inner(request, false)
+    }
+
+    /// 批量记录观察；整批只写盘一次。任一项失败会恢复整批前状态，不留下 Half world。
+    pub fn observe_many(&mut self, requests: Vec<ObservationRequest>) -> Result<Vec<Observation>> {
+        self.ensure_no_pending_load()?;
+        if requests.len() > MAX_GAME_BATCH_REQUESTS {
+            return Err(MemoryError::InvalidInput(format!(
+                "observe_many 单批最多 {MAX_GAME_BATCH_REQUESTS} 个请求"
+            )));
+        }
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let original = self.state.clone();
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            match self.observe_inner(request, true) {
+                Ok(observation) => results.push(observation),
+                Err(err) => {
+                    self.state = original;
+                    return Err(err);
+                }
+            }
+        }
+        // 把批前快照放回 self.state，同时拿出批后状态单独写；只需保留一份回滚快照。
+        // 写失败时 self.state 已经是批前状态，不需要再次克隆或恢复。
+        let completed = std::mem::replace(&mut self.state, original);
+        self.write_state(&completed)?;
+        self.state = completed;
+        Ok(results)
+    }
+
+    fn observe_inner(
+        &mut self,
+        request: ObservationRequest,
+        deferred: bool,
+    ) -> Result<Observation> {
         let pending = self.pending_turn()?;
         let turn = pending.turn_id;
         let now = pending.game_time;
@@ -267,20 +502,21 @@ impl GameMemory {
                 "观察引用的 episode_id 必须为非空字符串".into(),
             ));
         }
-        if self.effective_observations().values().any(|observation| {
-            observation.actor_id == actor_id
-                && observation.episode_id == episode_id
-                && observation.status == ObservationStatus::Active
-        }) {
+        if self
+            .effective_observations_for_actor(&actor_id)
+            .values()
+            .any(|observation| {
+                observation.actor_id == actor_id
+                    && observation.episode_id == episode_id
+                    && observation.status == ObservationStatus::Active
+            })
+        {
             return Err(MemoryError::InvalidInput(format!(
                 "角色 `{actor_id}` 已有事件 `{episode_id}` 的 Active 观察；多个来源请合并进 source_note，或先撤回后重新观察"
             )));
         }
         let (_, episode_game_time) = self.require_pending_episode(&episode_id)?;
-        if self
-            .effective_episode_corrections()
-            .contains_key(&episode_id)
-        {
+        if self.episode_is_corrected(&episode_id) {
             return Err(MemoryError::InvalidInput(format!(
                 "Episode `{episode_id}` 已撤回 / 更正，不能重新观察旧内容"
             )));
@@ -373,14 +609,23 @@ impl GameMemory {
             hop_count: 0,
             origin_actor_id: Some(actor_id),
         };
-        let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
-            .observation_upserts
-            .insert(observation_id, observation.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        if deferred {
+            self.state
+                .pending
+                .as_mut()
+                .expect("已确认打开回合")
+                .observation_upserts
+                .insert(observation_id, observation.clone());
+        } else {
+            let mut next = self.state.clone();
+            next.pending
+                .as_mut()
+                .expect("已确认打开回合")
+                .observation_upserts
+                .insert(observation_id, observation.clone());
+            self.write_state(&next)?;
+            self.state = next;
+        }
         Ok(observation)
     }
 
@@ -1332,7 +1577,7 @@ impl GameMemory {
             ));
         }
         let key = usage_key(actor_id, source, memory_id);
-        let mut usage = self.effective_usage();
+        let mut usage = self.effective_usage_for_actor(actor_id);
         let Some(entry) = usage.get_mut(&key) else {
             return Err(MemoryError::NotFound(format!(
                 "没有可反馈的记忆使用记录 `{memory_id}`；请先 trigger_recall"
@@ -1379,7 +1624,7 @@ impl GameMemory {
             ));
         }
         let key = usage_key(actor_id, source, memory_id);
-        let effective = self.effective_actor_suppressions();
+        let effective = self.effective_actor_suppressions_for(actor_id);
         if let Some(existing) = effective.get(&key) {
             return Ok(existing.clone());
         }
@@ -1413,7 +1658,7 @@ impl GameMemory {
         let actor_id = actor_id.trim();
         let memory_id = memory_id.trim();
         let key = usage_key(actor_id, source, memory_id);
-        let effective = self.effective_actor_suppressions();
+        let effective = self.effective_actor_suppressions_for(actor_id);
         if !effective.contains_key(&key) {
             return Ok(false);
         }
@@ -1447,7 +1692,7 @@ impl GameMemory {
         policy: &ActorForgettingPolicy,
     ) -> Result<Vec<MemoryUsage>> {
         let candidates = self.preview_actor_forgetting_candidates(actor_id, policy)?;
-        let usage = self.effective_usage();
+        let usage = self.effective_usage_for_actor(actor_id);
         Ok(candidates
             .into_iter()
             .filter(|candidate| candidate.strength.is_some())
@@ -1480,8 +1725,8 @@ impl GameMemory {
             ));
         }
         let turn = self.effective_turn();
-        let suppressions = self.effective_actor_suppressions();
-        let usages = self.effective_usage();
+        let suppressions = self.effective_actor_suppressions_for(actor_id);
+        let usages = self.effective_usage_for_actor(actor_id);
         let mut candidates: Vec<ActorForgettingCandidate> = usages
             .values()
             .filter(|usage| {
@@ -1506,7 +1751,7 @@ impl GameMemory {
             .collect();
         if policy.sources.contains(&RecallSource::Episode) {
             if let Some(min_age) = policy.unrecalled_min_age_turns {
-                let observations = self.effective_observations();
+                let observations = self.effective_observations_for_actor(actor_id);
                 let mut oldest_observation: BTreeMap<String, u64> = BTreeMap::new();
                 for observation in observations.values().filter(|item| {
                     item.actor_id == actor_id && item.status == ObservationStatus::Active
@@ -1844,19 +2089,13 @@ impl GameMemory {
             .get(actor_id)
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
         let horizon = self.effective_game_time().saturating_add(window);
-        let effective_commitments = self.effective_commitments();
-        let suppressions = self.effective_actor_suppressions();
+        let effective_commitments =
+            self.effective_commitments_for_actor(&actor.actor_id, mode == RecallMode::Character);
+        let suppressions = self.effective_actor_suppressions_for(&actor.actor_id);
         let mut due: Vec<Commitment> = effective_commitments
-            .values()
+            .into_iter()
             .filter(|commitment| {
                 commitment.status == CommitmentStatus::Open
-                    && (if mode == RecallMode::Character {
-                        commitment.owner == actor.actor_id
-                            || commitment.counterparty.as_deref() == Some(actor.actor_id.as_str())
-                            || commitment.known_to.iter().any(|id| id == &actor.actor_id)
-                    } else {
-                        Self::actor_has_scope(actor, &commitment.scope)
-                    })
                     && !suppressions.contains_key(&usage_key(
                         &actor.actor_id,
                         RecallSource::Commitment,
@@ -1864,7 +2103,6 @@ impl GameMemory {
                     ))
                     && commitment.due_at.is_some_and(|due_at| due_at <= horizon)
             })
-            .cloned()
             .collect();
         due.sort_by(|left, right| {
             left.due_at
@@ -1903,18 +2141,12 @@ impl GameMemory {
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
         let now = self.effective_game_time();
         let horizon = now.saturating_add(window);
-        let effective_commitments = self.effective_commitments();
-        let suppressions = self.effective_actor_suppressions();
+        let effective_commitments =
+            self.effective_commitments_for_actor(&actor.actor_id, mode == RecallMode::Character);
+        let suppressions = self.effective_actor_suppressions_for(&actor.actor_id);
         let mut reminders = Vec::new();
-        for commitment in effective_commitments.values() {
+        for commitment in &effective_commitments {
             if commitment.status != CommitmentStatus::Open
-                || if mode == RecallMode::Character {
-                    commitment.owner != actor.actor_id
-                        && commitment.counterparty.as_deref() != Some(actor.actor_id.as_str())
-                        && !commitment.known_to.iter().any(|id| id == &actor.actor_id)
-                } else {
-                    !Self::actor_has_scope(actor, &commitment.scope)
-                }
                 || suppressions.contains_key(&usage_key(
                     &actor.actor_id,
                     RecallSource::Commitment,
@@ -1955,6 +2187,51 @@ impl GameMemory {
     /// 提交，`discard_turn` 会回滚。没有未提交回合时直接写入已提交快照。重复触发会强化
     /// 排序，但 8 回合半衰期使久未想起的记忆逐渐回落。返回同时附带可见的到期承诺提醒。
     pub fn trigger_recall(&mut self, request: TriggerRecallRequest) -> Result<TriggeredRecall> {
+        self.trigger_recall_inner(request, false)
+    }
+
+    /// 批量执行多个角色 / 多次触发召回，整批只保留一份批前快照并只写盘一次。
+    ///
+    /// 大世界一轮有十几个 NPC 时，逐次 `trigger_recall` 会把整个 `game/state.json`
+    /// 重写十几次；这里按输入顺序在当前回合上叠加，任一请求失败则恢复整批之前的
+    /// 内存状态且不落盘。成功时一次原子写 + fsync 提交全部使用强度与触发回执。
+    /// 超过 [`MAX_GAME_BATCH_REQUESTS`] 的批次直接拒绝，不分配批量结果。
+    pub fn trigger_recalls(
+        &mut self,
+        requests: Vec<TriggerRecallRequest>,
+    ) -> Result<Vec<TriggeredRecall>> {
+        self.ensure_no_pending_load()?;
+        if requests.len() > MAX_GAME_BATCH_REQUESTS {
+            return Err(MemoryError::InvalidInput(format!(
+                "trigger_recalls 单批最多 {MAX_GAME_BATCH_REQUESTS} 个请求"
+            )));
+        }
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let original = self.state.clone();
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            match self.trigger_recall_inner(request, true) {
+                Ok(result) => results.push(result),
+                Err(err) => {
+                    self.state = original;
+                    return Err(err);
+                }
+            }
+        }
+        // 写失败时批前快照已在 self.state，成功才用批后状态替换。
+        let completed = std::mem::replace(&mut self.state, original);
+        self.write_state(&completed)?;
+        self.state = completed;
+        Ok(results)
+    }
+
+    fn trigger_recall_inner(
+        &mut self,
+        request: TriggerRecallRequest,
+        deferred: bool,
+    ) -> Result<TriggeredRecall> {
         self.ensure_no_pending_load()?;
         if request.due_window < 0 {
             return Err(MemoryError::InvalidInput(
@@ -1989,10 +2266,9 @@ impl GameMemory {
             request.due_window,
             &request.options,
         ))?);
-        let effective_receipts = self.effective_trigger_receipts();
         let replay_receipt = match trigger_id.as_deref() {
             Some(id) => {
-                if let Some(receipt) = effective_receipts.get(id) {
+                if let Some(receipt) = self.effective_trigger_receipt(id) {
                     if receipt.actor_id != actor_id || receipt.request_sha256 != request_sha256 {
                         return Err(MemoryError::InvalidInput(format!(
                             "trigger_id `{id}` 已用于另一角色或不同召回请求；拒绝静默复用"
@@ -2065,7 +2341,7 @@ impl GameMemory {
             });
         }
 
-        let mut usage = self.effective_usage();
+        let mut usage = self.effective_usage_for_actor(&actor_id);
         let turn = self.effective_turn();
         let now = self.effective_game_time();
         let mut touched: BTreeSet<String> = BTreeSet::new();
@@ -2109,46 +2385,28 @@ impl GameMemory {
             .iter()
             .filter_map(|key| usage.get(key).cloned())
             .collect();
-        let mut next = self.state.clone();
-        if let Some(pending) = next.pending.as_mut() {
-            for update in updates {
-                pending.usage_upserts.insert(
-                    usage_key(&update.actor_id, update.source, &update.memory_id),
-                    update,
-                );
-            }
-            if let Some(id) = trigger_id.as_deref() {
-                pending.trigger_receipts.insert(
-                    id.to_string(),
-                    TriggerReceipt {
-                        trigger_id: id.to_string(),
-                        actor_id: actor_id.clone(),
-                        request_sha256,
-                        recalled_turn: turn,
-                        recalled_game_time: now,
-                    },
-                );
-            }
-        } else {
-            for update in updates {
-                next.current.memory_usage.insert(
-                    usage_key(&update.actor_id, update.source, &update.memory_id),
-                    update,
-                );
-            }
-            if let Some(id) = trigger_id.as_deref() {
-                next.current.trigger_receipts.insert(
-                    id.to_string(),
-                    TriggerReceipt {
-                        trigger_id: id.to_string(),
-                        actor_id: actor_id.clone(),
-                        request_sha256,
-                        recalled_turn: turn,
-                        recalled_game_time: now,
-                    },
-                );
-            }
+        let receipt = TriggerReceipt {
+            trigger_id: trigger_id.clone().unwrap_or_default(),
+            actor_id: actor_id.clone(),
+            request_sha256,
+            recalled_turn: turn,
+            recalled_game_time: now,
+        };
+        if deferred {
+            // 批量调用由外层保留整批前快照；这里只更新内存，最后统一写盘。
+            Self::apply_trigger_usage(&mut self.state, updates, trigger_id.as_deref(), receipt);
+            return Ok(TriggeredRecall {
+                trigger: request.trigger,
+                bundle,
+                reminders,
+                step_reminders,
+                usage_recorded,
+                trigger_id,
+                replayed: false,
+            });
         }
+        let mut next = self.state.clone();
+        Self::apply_trigger_usage(&mut next, updates, trigger_id.as_deref(), receipt);
         self.write_state(&next)?;
         self.state = next;
         Ok(TriggeredRecall {
@@ -2160,6 +2418,38 @@ impl GameMemory {
             trigger_id,
             replayed: false,
         })
+    }
+
+    fn apply_trigger_usage(
+        state: &mut GameStateFile,
+        updates: Vec<MemoryUsage>,
+        trigger_id: Option<&str>,
+        receipt: TriggerReceipt,
+    ) {
+        if let Some(pending) = state.pending.as_mut() {
+            for update in updates {
+                pending.usage_upserts.insert(
+                    usage_key(&update.actor_id, update.source, &update.memory_id),
+                    update,
+                );
+            }
+            if let Some(id) = trigger_id {
+                pending.trigger_receipts.insert(id.to_string(), receipt);
+            }
+        } else {
+            for update in updates {
+                state.current.memory_usage.insert(
+                    usage_key(&update.actor_id, update.source, &update.memory_id),
+                    update,
+                );
+            }
+            if let Some(id) = trigger_id {
+                state
+                    .current
+                    .trigger_receipts
+                    .insert(id.to_string(), receipt);
+            }
+        }
     }
 
     // ------------------------------------------------------------------

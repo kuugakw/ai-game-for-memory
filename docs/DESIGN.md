@@ -621,6 +621,27 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   绝对时刻仍准确。`util` 的时间类型属于
   公开 API，故下一版按 0.x semver 使用 0.8.0。
 
+### 3.15.4 v0.8 未发布：从 1 个到十几个 NPC 的读取 / 写入路径
+
+- **不按全世界克隆**：Character 召回原先先 `effective_*()` 克隆全部 observations /
+  relationships / commitments / summaries / usage / suppressions / receipts，再 filter 成一个人；
+  十几个 NPC 的稠密关系与观察让单次查询也复制 O(N²) 条记录。现在按目标角色构造视图（**减少深拷贝与分配，不是消除全局扫描**；过滤仍可能遍历整张 observation / relationship / usage 表）：
+  observations 只取自己的观察及转述祖先闭包（祖先可能是别人，仍必须检查 Active）；关系只取
+  `from=actor` 的出去边；承诺 / 摘要 / 声望 / 遗忘 / 使用强度先按同一可见性规则筛选再克隆；
+  回执只生成 episode→seq，不复制 payload hash / parent IDs 等检索无关字段。
+- **写路径同样按角色**：`trigger_recall` 的触发回执按 ID 查 pending→committed，使用强度只克隆
+  该角色；`due_commitments*` 只看该角色的可见承诺；普通 `observe` 的重复 / 更正检查只扫描该
+  角色观察；反馈、遗忘 / 恢复与遗忘预览不再复制所有角色的使用强度 / 遗忘表。
+- **批量写摊薄**：`trigger_recalls` 与 `observe_many` 在内存顺序叠加同一回合的请求，成功只在
+  最后做一次 `write_state`（一次完整 JSON 序列化、fsync、rename）；错误恢复调用前
+  `GameStateFile` 快照，磁盘保持旧值。`trigger_recalls` 的幂等基于同一有效回执，批内后项
+  能看到前项。上限 256 个请求，防止宿主把无限批次长期留在内存；它不自动提交回合，也不与
+  Hub 的 checkpoint 写合成事务。单次 `trigger_recall` / `observe` 保持原 API 和逐次持久性。
+- **不承诺的扩展**：存储仍是单个 state.json，已提交条目和关系数量继续随世界规模增长；
+  每位 NPC 已知的事件仍要参与该角色的召回候选排序，只是不再复制其他无关角色的成对数据。
+  commit / save 仍是整状态与全量 checkpoint。探针只验证相对趋势和回归对照，不替代目标
+  硬件上的容量规划；真正超大规模需要分片 / 增量存储，超出当前本地单写者设计。
+
 ### 3.16 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
@@ -686,11 +707,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 6. 测试策略
 
-- 单元测试贴着实现（54）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
+- 单元测试贴着实现（56）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 集成测试只走公共 API（189）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（196）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /

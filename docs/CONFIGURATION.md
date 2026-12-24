@@ -81,7 +81,7 @@ my_workspace/
 
 **格式版本**：当前 `SCHEMA_VERSION = 2`（v0.2.0 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
 
-`game/state.json` 是 `GameMemory` 的独立接入层文件，不参与底层 Hub 的 checkpoint / clear_all / doctor。v0.5 的 `GAME_VERSION = 3` 增加摘要修订历史、Episode 更正、触发幂等回执、角色遗忘、使用反馈、承诺知情人 / 结算原因与证据；v0.7 升为 `GAME_VERSION = 4`，包含宿主存档引用等新字段。v1 / v2 / v3 文件缺这些字段时按空 / 默认值加载并自动写回 v4；旧二进制会拒绝 v4 而不是静默重写丢失新字段。它的当前快照随 `save_game` 的每个保存槽整体复制，Hub checkpoint ID 只恢复底层业务记忆；它仍不包含宿主真实游戏状态。v0.8 起新写入限制为 `MAX_GAME_STATE_BYTES = 32 MiB` 且 pending 变更条目不超过 `MAX_PENDING_GAME_MUTATIONS = 1024`；旧版已超限文件打开后只获准保持 / 缩小（按原大小和条目数 grandfather），不会锁死 discard / commit，但不能继续增长。这些是 GameMemory 层的预算，底层 Hub 直接调用和单字段长度仍没有同等配额。
+`game/state.json` 是 `GameMemory` 的独立接入层文件，不参与底层 Hub 的 checkpoint / clear_all / doctor。v0.5 的 `GAME_VERSION = 3` 增加摘要修订历史、Episode 更正、触发幂等回执、角色遗忘、使用反馈、承诺知情人 / 结算原因与证据；v0.7 升为 `GAME_VERSION = 4`，包含宿主存档引用等新字段。v1 / v2 / v3 文件缺这些字段时按空 / 默认值加载并自动写回 v4；旧二进制会拒绝 v4 而不是静默重写丢失新字段。它的当前快照随 `save_game` 的每个保存槽整体复制，Hub checkpoint ID 只恢复底层业务记忆；它仍不包含宿主真实游戏状态。v0.8 起新写入限制为 `MAX_GAME_STATE_BYTES = 32 MiB` 且 pending 变更条目不超过 `MAX_PENDING_GAME_MUTATIONS = 1024`；旧版已超限文件打开后只获准保持 / 缩小（按原大小和条目数 grandfather），不会锁死 discard / commit，但不能继续增长。`trigger_recalls` / `observe_many` 每批最多 `MAX_GAME_BATCH_REQUESTS = 256`，只在整批成功后做一次状态写盘。这些是 GameMemory 层的预算，底层 Hub 直接调用和单字段长度仍没有同等配额。
 
 **不保证**
 
