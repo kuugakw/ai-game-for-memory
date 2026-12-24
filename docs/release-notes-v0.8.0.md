@@ -30,6 +30,7 @@
 - **热路径去全局表**：`trigger_recall` 的幂等回执查询改为按 ID 叠加读取，使用强度按角色读取，到期承诺 / 步骤只看本角色可见候选；`record_memory_feedback`、遗忘 / 恢复、遗忘预览、普通 `observe` 的重复 / 更正检查也只读相关角色集合。
 - **原子批量 API**：`trigger_recalls(Vec<TriggerRecallRequest>)` 与 `observe_many(Vec<ObservationRequest>)` 按输入顺序在当前回合叠加，所有请求成功后才做一次状态原子写 + fsync；成功只保留一份批前回滚快照，任一失败会恢复批前内存且磁盘保持原样。上限 `MAX_GAME_BATCH_REQUESTS = 256`，恢复窗口外的空批不写盘。`trigger_recalls` 与等价的逐次 `trigger_recall` 返回及最终持久状态相同（仅独立 `begin_turn` 的墙钟 `started_at` 不同），重复键批内 / 跨批重放不会增加使用次数。
 - **1 个 NPC 不改用法**：无需批处理、额外 actor 或配置；单个 `trigger_recall` / `observe` 保持原 API，仅受惠于按角色视图。批量 API 是可选优化，不引入线程、后台任务或并发写者。
+- **批量合并与事务编排集中**：全局和按角色过滤的按值合并表复用 `game/overlay.rs` 的 upsert / delete-overlay；单 key 查询继续借用专用 helper，事件回执序号表不复制 payload。`trigger_recalls` / `observe_many` 共用 `run_state_batch` 的预算、回滚和单次落盘，直接由迭代器驱动请求，后续批量入口无需复制事务代码，`StateWriteMode` 明确区分单次立即写与批内延迟写。关系读取与写入投影统一为 upsert 胜 delete。
 - **复现探针**：`examples/npc_scale_probe.rs` 建模 1 / 12 / 32 NPC，含每个角色 12 条私有信念、每人观察所有事件、到其他每个角色一条关系；测量只读召回、顺序 / 批量触发、commit 与 save。该探针是诊断近似，不是稳定计时基准；不要求宿主采用稠密全关系图。方法、原始前后采样与边界见 [NPC 数量扩展诊断](NPC_SCALE.md)。
 
 ## 时间与供应链
@@ -46,6 +47,6 @@
 
 ## 验证
 
-- Windows MSVC 与 WSL Debian / Rust 1.85.1：fmt、clippy、**253 项测试**、rustdoc、10 个功能示例、package / publish dry-run；`npc_scale_probe` 诊断探针另在 Windows release 构建运行。
+- Windows MSVC 与 WSL Debian / Rust 1.85.1：fmt、clippy、**257 项测试**、rustdoc、10 个功能示例、package / publish dry-run；`npc_scale_probe` 诊断探针另在 Windows release 构建运行。
 - 新增回归覆盖恢复隔离、祖先链 fail-closed 召回、完整结果幂等、反馈 pending_load、资源上限与旧大状态只减不增迁移、Windows 设备名、i128 距离溢出 / nearby 筛选、DST fold / gap、非 UTF-8 检查点实际恢复路径。
 - 对 73 个锁定依赖的 OSV 批量查询无已知公告；不再依赖 chrono 或受 DoS 公告影响的 time。

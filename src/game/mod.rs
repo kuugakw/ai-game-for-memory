@@ -7,6 +7,7 @@
 
 mod cognition;
 mod model;
+mod overlay;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -1462,40 +1463,28 @@ impl GameMemory {
     }
 
     fn effective_relationship(&self, pending: &PendingTurn, key: &str) -> Option<Relationship> {
-        if pending.relationship_deletes.contains(key) {
-            None
-        } else {
-            pending
-                .relationship_upserts
-                .get(key)
-                .or_else(|| self.state.current.relationships.get(key))
-                .cloned()
+        // 与 overlay / commit 投影一致：显式 upsert 胜同 key 的 delete。
+        if let Some(relationship) = pending.relationship_upserts.get(key) {
+            return Some(relationship.clone());
         }
+        if pending.relationship_deletes.contains(key) {
+            return None;
+        }
+        self.state.current.relationships.get(key).cloned()
     }
 
     fn effective_faction_reputations_for_actor(
         &self,
         actor_id: &str,
     ) -> BTreeMap<String, FactionReputation> {
-        let mut reputations: BTreeMap<String, FactionReputation> = self
-            .state
-            .current
-            .faction_reputations
-            .iter()
-            .filter(|(_, item)| item.actor_id == actor_id)
-            .map(|(key, item)| (key.clone(), item.clone()))
-            .collect();
-        if let Some(pending) = &self.state.pending {
-            for (key, item) in &pending.faction_reputation_upserts {
-                if item.actor_id == actor_id {
-                    reputations.insert(key.clone(), item.clone());
-                } else {
-                    // upsert key 自带 actor 维度；防御性移除可能被格式异常 key 命中的旧值。
-                    reputations.remove(key);
-                }
-            }
-        }
-        reputations
+        overlay::overlay_if(
+            &self.state.current.faction_reputations,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.faction_reputation_upserts),
+            |item| item.actor_id == actor_id,
+        )
     }
 
     /// 完整设置 `from → to` 的态度（只对 `from` 的对话召回可见）。
@@ -2247,7 +2236,8 @@ impl GameMemory {
             &actor.actor_id,
             options.mode == RecallMode::Character,
         );
-        let effective_relationships = self.effective_relationships_from(&actor.actor_id);
+        let effective_relationships =
+            self.effective_outgoing_relationships_for_actor(&actor.actor_id);
         let faction_reputations: Vec<FactionReputation> = self
             .effective_faction_reputations_for_actor(&actor.actor_id)
             .into_values()
@@ -2260,7 +2250,7 @@ impl GameMemory {
             .filter(|item| item.members.contains(&actor.actor_id))
             .cloned()
             .collect();
-        let suppressions = self.effective_actor_suppressions_for(&actor.actor_id);
+        let suppressions = self.effective_suppressions_for_actor(&actor.actor_id);
         let character_mode = options.mode == RecallMode::Character;
 
         let mut knowledge = if options.max_knowledge == 0 || query.is_empty() {
@@ -4726,5 +4716,33 @@ mod tests {
         let final_game = GameMemory::open(dir.path()).unwrap();
         assert!(final_game.state.pending.is_none());
         assert!(final_game.hub.get_knowledge("legacy_0").is_none());
+    }
+
+    #[test]
+    fn effective_relationship_prefers_upsert_over_same_key_delete_like_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.register_actor("bob", "Bob").unwrap();
+        game.begin_turn(1).unwrap();
+        game.set_relationship(RelationshipRequest::new("alice", "bob").trust(0.8))
+            .unwrap();
+        let key = "alice\nbob";
+        // 防御旧数据或内部损坏留下同 key 的 delete + upsert：读取视图必须像 overlay
+        // 和 commit 投影一样让 upsert 生效，而不是先看 delete 就返回 None。
+        game.state
+            .pending
+            .as_mut()
+            .unwrap()
+            .relationship_deletes
+            .insert(key.to_string());
+        let pending = game.pending_turn().unwrap().clone();
+        assert_eq!(
+            game.effective_relationship(&pending, key)
+                .expect("upsert 应覆盖同 key delete")
+                .attitude
+                .trust,
+            0.8
+        );
     }
 }

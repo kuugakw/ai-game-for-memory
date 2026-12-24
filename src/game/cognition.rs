@@ -1,5 +1,6 @@
 //! 角色认知、触发召回、叙事摘要、使用强度与幂等事件入口。
 
+use super::overlay;
 use super::*;
 
 struct NormalizedSummary {
@@ -9,6 +10,12 @@ struct NormalizedSummary {
     episode_ids: Vec<String>,
     tags: Vec<String>,
     visible_to: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateWriteMode {
+    Immediate,
+    Deferred,
 }
 
 impl GameMemory {
@@ -114,43 +121,53 @@ impl GameMemory {
     }
 
     pub(super) fn effective_commitments(&self) -> BTreeMap<String, Commitment> {
-        let mut commitments = self.state.current.commitments.clone();
-        if let Some(pending) = &self.state.pending {
-            commitments.extend(pending.commitment_upserts.clone());
-        }
-        commitments
+        overlay::overlay(
+            &self.state.current.commitments,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.commitment_upserts),
+        )
     }
 
     pub(super) fn effective_episode_corrections(&self) -> BTreeMap<String, EpisodeCorrection> {
-        let mut corrections = self.state.current.episode_corrections.clone();
-        if let Some(pending) = &self.state.pending {
-            corrections.extend(pending.episode_corrections.clone());
-        }
-        corrections
+        overlay::overlay(
+            &self.state.current.episode_corrections,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.episode_corrections),
+        )
     }
 
     pub(super) fn effective_observations(&self) -> BTreeMap<String, Observation> {
-        let mut observations = self.state.current.observations.clone();
-        if let Some(pending) = &self.state.pending {
-            observations.extend(pending.observation_upserts.clone());
-        }
-        observations
+        overlay::overlay(
+            &self.state.current.observations,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.observation_upserts),
+        )
     }
 
     pub(super) fn effective_summaries(&self) -> BTreeMap<String, StorySummary> {
-        let mut summaries = self.state.current.summaries.clone();
-        if let Some(pending) = &self.state.pending {
-            summaries.extend(pending.summary_upserts.clone());
-        }
-        summaries
+        overlay::overlay(
+            &self.state.current.summaries,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.summary_upserts),
+        )
     }
 
     pub(super) fn effective_receipts(&self) -> BTreeMap<String, EventReceipt> {
-        let mut receipts = self.state.current.event_receipts.clone();
-        if let Some(pending) = &self.state.pending {
-            receipts.extend(pending.event_receipts.clone());
-        }
-        receipts
+        overlay::overlay(
+            &self.state.current.event_receipts,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.event_receipts),
+        )
     }
 
     /// 召回只需要一个角色自己的使用强度；避免随在线角色数克隆整张全局表。
@@ -158,76 +175,44 @@ impl GameMemory {
         &self,
         actor_id: &str,
     ) -> BTreeMap<String, MemoryUsage> {
-        let mut usage = BTreeMap::new();
-        for (key, item) in &self.state.current.memory_usage {
-            if item.actor_id == actor_id {
-                usage.insert(key.clone(), item.clone());
-            }
-        }
-        if let Some(pending) = &self.state.pending {
-            for (key, item) in &pending.usage_upserts {
-                if item.actor_id == actor_id {
-                    usage.insert(key.clone(), item.clone());
-                } else {
-                    usage.remove(key);
-                }
-            }
-        }
-        usage
+        overlay::overlay_if(
+            &self.state.current.memory_usage,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.usage_upserts),
+            |item| item.actor_id == actor_id,
+        )
     }
 
     /// 只看该角色的遗忘集合；pending delete / upsert 的顺序与全局视图一致。
-    pub(super) fn effective_actor_suppressions_for(
+    pub(super) fn effective_suppressions_for_actor(
         &self,
         actor_id: &str,
     ) -> BTreeMap<String, ActorMemorySuppression> {
-        let mut suppressions = BTreeMap::new();
         let pending = self.state.pending.as_ref();
-        for (key, item) in &self.state.current.actor_suppressions {
-            if item.actor_id == actor_id
-                && pending.is_none_or(|turn| !turn.actor_suppression_deletes.contains(key))
-            {
-                suppressions.insert(key.clone(), item.clone());
-            }
-        }
-        if let Some(pending) = pending {
-            for (key, item) in &pending.actor_suppressions {
-                if item.actor_id == actor_id {
-                    suppressions.insert(key.clone(), item.clone());
-                } else {
-                    suppressions.remove(key);
-                }
-            }
-        }
-        suppressions
+        overlay::overlay_with_deletes_if(
+            &self.state.current.actor_suppressions,
+            pending.map(|turn| &turn.actor_suppression_deletes),
+            pending.map(|turn| &turn.actor_suppressions),
+            |item| item.actor_id == actor_id,
+        )
     }
 
     /// 该角色发出的关系才参与 Character 召回；不克隆其他人的成对关系。
-    pub(super) fn effective_relationships_from(&self, actor_id: &str) -> Vec<Relationship> {
-        let mut relationships = Vec::new();
+    pub(super) fn effective_outgoing_relationships_for_actor(
+        &self,
+        actor_id: &str,
+    ) -> Vec<Relationship> {
         let pending = self.state.pending.as_ref();
-        for (key, item) in &self.state.current.relationships {
-            if item.from == actor_id
-                && pending.is_none_or(|turn| !turn.relationship_deletes.contains(key))
-            {
-                relationships.push(item.clone());
-            }
-        }
-        if let Some(pending) = pending {
-            let mut by_key: BTreeMap<String, Relationship> = relationships
-                .into_iter()
-                .map(|item| (format!("{}\n{}", item.from, item.to), item))
-                .collect();
-            for (key, item) in &pending.relationship_upserts {
-                if item.from == actor_id {
-                    by_key.insert(key.clone(), item.clone());
-                } else {
-                    by_key.remove(key);
-                }
-            }
-            relationships = by_key.into_values().collect();
-        }
-        relationships
+        overlay::overlay_with_deletes_if(
+            &self.state.current.relationships,
+            pending.map(|turn| &turn.relationship_deletes),
+            pending.map(|turn| &turn.relationship_upserts),
+            |item| item.from == actor_id,
+        )
+        .into_values()
+        .collect()
     }
 
     /// 只构造一个角色可见的观察闭包：自己的观察 + 这些观察转述链的祖先。
@@ -236,21 +221,14 @@ impl GameMemory {
         &self,
         actor_id: &str,
     ) -> BTreeMap<String, Observation> {
-        let mut selected = BTreeMap::new();
-        for (key, item) in &self.state.current.observations {
-            if item.actor_id == actor_id {
-                selected.insert(key.clone(), item.clone());
-            }
-        }
-        if let Some(pending) = &self.state.pending {
-            for (key, item) in &pending.observation_upserts {
-                if item.actor_id == actor_id {
-                    selected.insert(key.clone(), item.clone());
-                } else {
-                    selected.remove(key);
-                }
-            }
-        }
+        let mut selected = overlay::overlay_if(
+            &self.state.current.observations,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.observation_upserts),
+            |item| item.actor_id == actor_id,
+        );
         let mut to_visit: Vec<String> = selected.keys().cloned().collect();
         while let Some(id) = to_visit.pop() {
             let parent = selected
@@ -292,24 +270,16 @@ impl GameMemory {
                 actor.is_some_and(|actor| Self::actor_has_scope(actor, &commitment.scope))
             }
         };
-        let mut candidates: BTreeMap<String, Commitment> = self
-            .state
-            .current
-            .commitments
-            .iter()
-            .filter(|(_, item)| visible(item))
-            .map(|(key, item)| (key.clone(), item.clone()))
-            .collect();
-        if let Some(pending) = &self.state.pending {
-            for (key, item) in &pending.commitment_upserts {
-                if visible(item) {
-                    candidates.insert(key.clone(), item.clone());
-                } else {
-                    candidates.remove(key);
-                }
-            }
-        }
-        candidates.into_values().collect()
+        overlay::overlay_if(
+            &self.state.current.commitments,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.commitment_upserts),
+            visible,
+        )
+        .into_values()
+        .collect()
     }
 
     /// 摘要候选按读者过滤后再克隆；pending 更新可能加入或移出可见集合。
@@ -322,28 +292,21 @@ impl GameMemory {
             Self::actor_has_scope(actor, &summary.scope)
                 && (!character_mode || summary.visible_to.iter().any(|id| id == &actor.actor_id))
         };
-        let mut candidates: BTreeMap<String, StorySummary> = self
-            .state
-            .current
-            .summaries
-            .iter()
-            .filter(|(_, item)| visible(item))
-            .map(|(key, item)| (key.clone(), item.clone()))
-            .collect();
-        if let Some(pending) = &self.state.pending {
-            for (key, item) in &pending.summary_upserts {
-                if visible(item) {
-                    candidates.insert(key.clone(), item.clone());
-                } else {
-                    candidates.remove(key);
-                }
-            }
-        }
-        candidates.into_values().collect()
+        overlay::overlay_if(
+            &self.state.current.summaries,
+            self.state
+                .pending
+                .as_ref()
+                .map(|pending| &pending.summary_upserts),
+            visible,
+        )
+        .into_values()
+        .collect()
     }
 
     /// 同一 Episode 的有效因果序号，供召回同分时排序；不克隆全部回执。
     pub(super) fn effective_episode_sequences(&self) -> HashMap<String, u64> {
+        // 回执只读序号，故意保留引用而不是复用按值克隆的 overlay，避免复制 payload hash 等字段。
         let mut effective: BTreeMap<&str, &EventReceipt> = self
             .state
             .current
@@ -449,25 +412,42 @@ impl GameMemory {
     /// 可观察底层已提交事件，也可观察本回合更早缓冲的 Episode。显式 ID 重复会拒绝；
     /// 想纠正同一认知请先 `retract_observation` 再新建观察。
     pub fn observe(&mut self, request: ObservationRequest) -> Result<Observation> {
-        self.observe_inner(request, false)
+        self.observe_inner(request, StateWriteMode::Immediate)
     }
 
     /// 批量记录观察；整批只写盘一次。任一项失败会恢复整批前状态，不留下 Half world。
     pub fn observe_many(&mut self, requests: Vec<ObservationRequest>) -> Result<Vec<Observation>> {
+        self.run_state_batch("observe_many", requests.into_iter(), |game, request| {
+            game.observe_inner(request, StateWriteMode::Deferred)
+        })
+    }
+
+    /// 两个批量入口共用的事务编排：回调只能在内存中调用相应的 inner 方法；
+    /// 成功后只写盘一次，任何一项失败都恢复到批前快照。
+    fn run_state_batch<I, T>(
+        &mut self,
+        operation: &str,
+        requests: I,
+        mut apply: impl FnMut(&mut Self, I::Item) -> Result<T>,
+    ) -> Result<Vec<T>>
+    where
+        I: ExactSizeIterator,
+    {
+        let request_count = requests.len();
         self.ensure_no_pending_load()?;
-        if requests.len() > MAX_GAME_BATCH_REQUESTS {
+        if request_count > MAX_GAME_BATCH_REQUESTS {
             return Err(MemoryError::InvalidInput(format!(
-                "observe_many 单批最多 {MAX_GAME_BATCH_REQUESTS} 个请求"
+                "{operation} 单批最多 {MAX_GAME_BATCH_REQUESTS} 个请求"
             )));
         }
-        if requests.is_empty() {
+        if request_count == 0 {
             return Ok(Vec::new());
         }
         let original = self.state.clone();
-        let mut results = Vec::with_capacity(requests.len());
+        let mut results = Vec::with_capacity(request_count);
         for request in requests {
-            match self.observe_inner(request, true) {
-                Ok(observation) => results.push(observation),
+            match apply(self, request) {
+                Ok(value) => results.push(value),
                 Err(err) => {
                     self.state = original;
                     return Err(err);
@@ -485,7 +465,7 @@ impl GameMemory {
     fn observe_inner(
         &mut self,
         request: ObservationRequest,
-        deferred: bool,
+        write_mode: StateWriteMode,
     ) -> Result<Observation> {
         let pending = self.pending_turn()?;
         let turn = pending.turn_id;
@@ -609,7 +589,7 @@ impl GameMemory {
             hop_count: 0,
             origin_actor_id: Some(actor_id),
         };
-        if deferred {
+        if write_mode == StateWriteMode::Deferred {
             self.state
                 .pending
                 .as_mut()
@@ -1624,7 +1604,7 @@ impl GameMemory {
             ));
         }
         let key = usage_key(actor_id, source, memory_id);
-        let effective = self.effective_actor_suppressions_for(actor_id);
+        let effective = self.effective_suppressions_for_actor(actor_id);
         if let Some(existing) = effective.get(&key) {
             return Ok(existing.clone());
         }
@@ -1658,7 +1638,7 @@ impl GameMemory {
         let actor_id = actor_id.trim();
         let memory_id = memory_id.trim();
         let key = usage_key(actor_id, source, memory_id);
-        let effective = self.effective_actor_suppressions_for(actor_id);
+        let effective = self.effective_suppressions_for_actor(actor_id);
         if !effective.contains_key(&key) {
             return Ok(false);
         }
@@ -1725,7 +1705,7 @@ impl GameMemory {
             ));
         }
         let turn = self.effective_turn();
-        let suppressions = self.effective_actor_suppressions_for(actor_id);
+        let suppressions = self.effective_suppressions_for_actor(actor_id);
         let usages = self.effective_usage_for_actor(actor_id);
         let mut candidates: Vec<ActorForgettingCandidate> = usages
             .values()
@@ -2091,7 +2071,7 @@ impl GameMemory {
         let horizon = self.effective_game_time().saturating_add(window);
         let effective_commitments =
             self.effective_commitments_for_actor(&actor.actor_id, mode == RecallMode::Character);
-        let suppressions = self.effective_actor_suppressions_for(&actor.actor_id);
+        let suppressions = self.effective_suppressions_for_actor(&actor.actor_id);
         let mut due: Vec<Commitment> = effective_commitments
             .into_iter()
             .filter(|commitment| {
@@ -2143,7 +2123,7 @@ impl GameMemory {
         let horizon = now.saturating_add(window);
         let effective_commitments =
             self.effective_commitments_for_actor(&actor.actor_id, mode == RecallMode::Character);
-        let suppressions = self.effective_actor_suppressions_for(&actor.actor_id);
+        let suppressions = self.effective_suppressions_for_actor(&actor.actor_id);
         let mut reminders = Vec::new();
         for commitment in &effective_commitments {
             if commitment.status != CommitmentStatus::Open
@@ -2187,7 +2167,7 @@ impl GameMemory {
     /// 提交，`discard_turn` 会回滚。没有未提交回合时直接写入已提交快照。重复触发会强化
     /// 排序，但 8 回合半衰期使久未想起的记忆逐渐回落。返回同时附带可见的到期承诺提醒。
     pub fn trigger_recall(&mut self, request: TriggerRecallRequest) -> Result<TriggeredRecall> {
-        self.trigger_recall_inner(request, false)
+        self.trigger_recall_inner(request, StateWriteMode::Immediate)
     }
 
     /// 批量执行多个角色 / 多次触发召回，整批只保留一份批前快照并只写盘一次。
@@ -2200,37 +2180,15 @@ impl GameMemory {
         &mut self,
         requests: Vec<TriggerRecallRequest>,
     ) -> Result<Vec<TriggeredRecall>> {
-        self.ensure_no_pending_load()?;
-        if requests.len() > MAX_GAME_BATCH_REQUESTS {
-            return Err(MemoryError::InvalidInput(format!(
-                "trigger_recalls 单批最多 {MAX_GAME_BATCH_REQUESTS} 个请求"
-            )));
-        }
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
-        let original = self.state.clone();
-        let mut results = Vec::with_capacity(requests.len());
-        for request in requests {
-            match self.trigger_recall_inner(request, true) {
-                Ok(result) => results.push(result),
-                Err(err) => {
-                    self.state = original;
-                    return Err(err);
-                }
-            }
-        }
-        // 写失败时批前快照已在 self.state，成功才用批后状态替换。
-        let completed = std::mem::replace(&mut self.state, original);
-        self.write_state(&completed)?;
-        self.state = completed;
-        Ok(results)
+        self.run_state_batch("trigger_recalls", requests.into_iter(), |game, request| {
+            game.trigger_recall_inner(request, StateWriteMode::Deferred)
+        })
     }
 
     fn trigger_recall_inner(
         &mut self,
         request: TriggerRecallRequest,
-        deferred: bool,
+        write_mode: StateWriteMode,
     ) -> Result<TriggeredRecall> {
         self.ensure_no_pending_load()?;
         if request.due_window < 0 {
@@ -2392,7 +2350,7 @@ impl GameMemory {
             recalled_turn: turn,
             recalled_game_time: now,
         };
-        if deferred {
+        if write_mode == StateWriteMode::Deferred {
             // 批量调用由外层保留整批前快照；这里只更新内存，最后统一写盘。
             Self::apply_trigger_usage(&mut self.state, updates, trigger_id.as_deref(), receipt);
             return Ok(TriggeredRecall {

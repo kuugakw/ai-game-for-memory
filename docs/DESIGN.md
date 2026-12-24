@@ -637,6 +637,15 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `GameStateFile` 快照，磁盘保持旧值。`trigger_recalls` 的幂等基于同一有效回执，批内后项
   能看到前项。上限 256 个请求，防止宿主把无限批次长期留在内存；它不自动提交回合，也不与
   Hub 的 checkpoint 写合成事务。单次 `trigger_recall` / `observe` 保持原 API 和逐次持久性。
+- **批量合并规则集中**：`game/overlay.rs` 的通用 upsert / delete-overlay 同时服务全局和按角色
+  过滤的按值合并表（观察、承诺、摘要、使用强度、遗忘、关系、阵营声望），pending 覆盖、删除
+  后 upsert、过滤排除替换项在同一处测试；召回只调用按角色版本，验证 / 审计继续用全局版本。
+  单 key 查找（触发回执、更正存在性、观察祖先）保留专用借用查询；事件回执序号表也刻意使用
+  引用，避免为了共用 helper 深拷贝 payload。关系读取与 overlay / commit 统一为 upsert 胜 delete。
+- **批量事务编排集中**：两个批量入口共用 `run_state_batch`，直接接收 `ExactSizeIterator` 驱动
+  请求，预算、批前快照、失败恢复与最后单次写盘不再由调用方手传数量并补 `expect`。
+  `StateWriteMode::{Immediate, Deferred}` 取代裸布尔参数；以后增加批量写入口应复用该编排名
+  而不是复制回滚代码。
 - **不承诺的扩展**：存储仍是单个 state.json，已提交条目和关系数量继续随世界规模增长；
   每位 NPC 已知的事件仍要参与该角色的召回候选排序，只是不再复制其他无关角色的成对数据。
   commit / save 仍是整状态与全量 checkpoint。探针只验证相对趋势和回归对照，不替代目标
@@ -707,7 +716,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 6. 测试策略
 
-- 单元测试贴着实现（56）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
+- 单元测试贴着实现（60）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。

@@ -22,7 +22,7 @@ cargo run --locked --example game_cognition
 cargo package --locked
 ```
 
-当前未发布 0.8.0 分支共 **253** 项测试：56 个单元测试 + 196 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 游戏宿主绑定 v0.7 / 多人 NPC 扩展 v0.8 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。已发布的 v0.7.0 当时为 233 项。当前覆盖包括：
+当前未发布 0.8.0 分支共 **257** 项测试：60 个单元测试 + 196 个集成测试（流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 游戏宿主绑定 v0.7 / 多人 NPC 扩展 v0.8 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归）+ 1 个文档测试。已发布的 v0.7.0 当时为 233 项。当前覆盖包括：
 
 - 供应链门禁：Actions 全部 pin 到 commit SHA；独立 `audit` job 用 rustsec/audit-check 检查 `Cargo.lock`（仅有 checks: write 额外权限），Dependabot 每周检查 Cargo 与 Actions；`SECURITY.md` 说明私有漏洞报告与发布验证边界。
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
@@ -48,6 +48,8 @@ cargo package --locked
 - 0.7 宿主绑定（`tests/game_host_binding_v07.rs` 3 个公共 API 回归）：宿主状态引用保存 / 重开 / 读档回传、自动保护槽不继承、普通 save 覆盖清除旧绑定、v0.6 旧槽缺省 None；非法 state_id / digest 与篡改持久化引用被拒绝；安全槽伪造合法 host_state 仍被重开校验拒绝。`src/game/mod.rs` 模块内回归覆盖中断读档 `take_recovery_report` 返回原目标绑定 / 新格式安全槽、旧 `pending_load` JSON 缺省兼容，以及提交前投影校验拒绝不一致 pending。
 - 0.8 安全 / 工程回归：`src/hub.rs` 验证 poisoned 后 stage / remember / checkpoint / clear_all / close 均拒绝且重开恢复；`src/game/mod.rs` 覆盖 32 MiB 状态与 pending 条目上限、未完成读档时反馈拒绝；`src/util.rs` 覆盖 Windows 设备名哈希；`src/checkpoint.rs` 覆盖非 UTF-8 原生路径 round-trip。
 - 0.8 多 NPC 扩展（`tests/game_npc_scale_v08.rs` 7 个公共 API 回归）：1 / 12 NPC 批量触发后每角色使用次数与回执隔离、重开持久、同批第二个重复 trigger_id 幂等且不增加计数；失败批不写盘且不留下前项使用记录；同批冲突回滚已成功的前项；超 256 trigger / observation 请求在写前拒绝；1 / 12 NPC 批量观察全部成功并重开可召回、失败批恢复且不留下观察；批量与逐次触发返回及最终持久状态（除独立墙钟 `started_at`）逐字段一致。lib 内部回归另注入近满预算使最终写拒绝，确认 trigger / observation 批都恢复批前内存且磁盘字节不变；social 回归覆盖 World + observed_only 断链祖先 fail-closed。`examples/npc_scale_probe.rs` 是可复现的相对诊断探针，测量 1 / 12 / 32 NPC 的召回、顺序 / 批量触发、commit、save。
+- `game/overlay.rs` 的 3 个单元回归直接验证共享有效视图规则：pending 同 key 覆盖不改 current、过滤替换无需保留旧项且新匹配项被加入、显式 delete 后 upsert 优先且过滤可移除另一角色的替代项。全局与按角色视图共用这些函数，避免性能专用路径另写一套叠加语义。
+- lib 的游戏关系视图回归在 pending 同时含同 key delete + upsert 时断言 `effective_relationship` 仍返回 upsert（与 overlay / commit 投影一致），覆盖旧状态或内部损坏数据的防御性边界；正常写 API 不产生这种冲突。
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；
 - `agfm` 的 stage→archive→remember→recall→knowledge update→snapshot→context→stats→doctor→clear-all 等端到端流程与错误退出码。
