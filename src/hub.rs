@@ -148,10 +148,13 @@ fn rollback_clear_moves(
     Ok(())
 }
 
-fn load_clear_manifest(tx_dir: &Path) -> Result<ClearTxManifest> {
+fn load_clear_manifest(tx_dir: &Path) -> Result<Option<ClearTxManifest>> {
     let path = tx_dir.join("manifest.json");
-    let bytes = fs::read(&path)
-        .map_err(|err| MemoryError::Corrupt(format!("读取 {} 失败: {err}", path.display())))?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let manifest: ClearTxManifest = serde_json::from_slice(&bytes)
         .map_err(|err| MemoryError::Corrupt(format!("解析 {} 失败: {err}", path.display())))?;
     if manifest.format != CLEAR_TX_FORMAT || manifest.version != CLEAR_TX_VERSION {
@@ -170,7 +173,7 @@ fn load_clear_manifest(tx_dir: &Path) -> Result<ClearTxManifest> {
             path.display()
         )));
     }
-    Ok(manifest)
+    Ok(Some(manifest))
 }
 
 /// 打开 workspace 时恢复中断的 clear_all 事务。
@@ -186,20 +189,29 @@ fn recover_clear_transactions(workspace: &Path) -> Result<()> {
     };
     let mut dirs = Vec::new();
     for entry in entries {
-        dirs.push(entry?.path());
+        let entry = entry?;
+        // 恢复扫描不能使用 Path::is_dir()：它把权限 / 共享冲突等 metadata 错误
+        // 当成“不是目录”并跳过事务。只有明确读到目录类型才入队。
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
     }
     dirs.sort();
     for tx_dir in dirs {
-        if !tx_dir.is_dir() {
-            continue;
-        }
-        let manifest_path = tx_dir.join("manifest.json");
-        if !manifest_path.exists() {
-            // 清单是原子写的；没有清单的目录还没来得及移动任何数据。
-            let _ = fs::remove_dir_all(&tx_dir);
-            continue;
-        }
-        let manifest = load_clear_manifest(&tx_dir)?;
+        // 清单是原子写的；确认 NotFound 才能认定还没移动任何数据。权限 /
+        // 共享冲突等元数据错误不能当成“没有清单”，否则会先 open 成功，
+        // 下一次可读时却回滚并覆盖其间新写入。
+        let manifest = match load_clear_manifest(&tx_dir)? {
+            Some(manifest) => manifest,
+            None => {
+                match fs::remove_dir_all(&tx_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                continue;
+            }
+        };
         if manifest.state == ClearTxState::Preparing {
             rollback_clear_moves(workspace, &tx_dir, &manifest.entries).map_err(|err| {
                 MemoryError::Io(std::io::Error::other(format!(
@@ -209,7 +221,11 @@ fn recover_clear_transactions(workspace: &Path) -> Result<()> {
             })?;
         }
         // committed 的数据已经不可见；preparing 已完整回滚。备份现在都只是垃圾。
-        let _ = fs::remove_dir_all(&tx_dir);
+        match fs::remove_dir_all(&tx_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     let _ = fs::remove_dir(&tx_root);
     Ok(())
@@ -434,13 +450,18 @@ impl MemoryHub {
         self.poisoned.as_deref()
     }
 
-    fn ensure_usable(&self) -> Result<()> {
+    pub(crate) fn ensure_usable(&self) -> Result<()> {
         if let Some(reason) = &self.poisoned {
             return Err(MemoryError::Io(std::io::Error::other(format!(
                 "MemoryHub 因未完成的恢复事务被隔离：{reason}；请 drop 后重新 open 再继续"
             ))));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&mut self, reason: &str) {
+        self.poisoned = Some(reason.to_string());
     }
 
     fn poison(&mut self, message: String) -> MemoryError {
@@ -1713,6 +1734,32 @@ mod clear_transaction_tests {
         assert!(hub.read_all_staging().unwrap().is_empty());
         assert_eq!(hub.context_info().entry_count, 0);
         assert!(!dir.path().join(CLEAR_TX_DIR).exists());
+    }
+
+    #[test]
+    fn clear_transaction_shell_without_manifest_is_removed_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(CLEAR_TX_DIR).join("incomplete/backup")).unwrap();
+
+        let _hub = MemoryHub::open(dir.path()).unwrap();
+
+        assert!(!dir.path().join(CLEAR_TX_DIR).exists());
+
+        // 非 NotFound 的读取错误不能被当作“没有清单”而继续 open。
+        let broken = tempfile::tempdir().unwrap();
+        let manifest = broken
+            .path()
+            .join(CLEAR_TX_DIR)
+            .join("unreadable/manifest.json");
+        fs::create_dir_all(&manifest).unwrap();
+        let err = MemoryHub::open(broken.path())
+            .err()
+            .expect("读取错误必须拒绝 open");
+        assert!(
+            matches!(err, MemoryError::Io(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(manifest.exists());
     }
 
     #[test]

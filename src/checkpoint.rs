@@ -1028,18 +1028,24 @@ pub(crate) fn recover_restore_transactions(workspace: &Path) -> Result<()> {
     };
     let mut dirs = Vec::new();
     for entry in entries {
-        dirs.push(entry?.path());
+        let entry = entry?;
+        // 对事务目录类型查询失败必须拒绝 open，不能像 Path::is_dir() 那样
+        // 把权限 / 共享冲突误当成非目录并留下延迟回滚的 Preparing 事务。
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
     }
     dirs.sort();
     for tx_dir in dirs {
-        if !tx_dir.is_dir() {
-            continue;
-        }
         let manifest_path = tx_dir.join("manifest.json");
         let bytes = match fs::read(&manifest_path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let _ = fs::remove_dir_all(&tx_dir);
+                match fs::remove_dir_all(&tx_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
                 continue;
             }
             Err(err) => return Err(err.into()),
@@ -1061,9 +1067,11 @@ pub(crate) fn recover_restore_transactions(workspace: &Path) -> Result<()> {
         }
         match manifest.state {
             RestoreTxState::Preparing => rollback_tx_dir(workspace, &tx_dir, &manifest)?,
-            RestoreTxState::Committed => {
-                let _ = fs::remove_dir_all(&tx_dir);
-            }
+            RestoreTxState::Committed => match fs::remove_dir_all(&tx_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            },
         }
     }
     let _ = fs::remove_dir(&root);

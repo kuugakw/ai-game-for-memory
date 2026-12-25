@@ -228,6 +228,9 @@ impl GameMemory {
     /// 写状态并执行本实例预算。默认预算即公开常量；旧版已超限文件仅获准保持 / 缩小，
     /// 不允许继续增长，因此不会在 open 后失去 discard / commit 的自救路径。
     fn write_state(&mut self, state: &GameStateFile) -> Result<()> {
+        // MemoryHub 一旦因回滚失败被隔离，就不能再提交只改游戏状态文件的操作；
+        // 否则调用方会误以为管理 / 读档已修复，而上层 Hub 实际仍保留不可用状态。
+        self.hub.ensure_usable()?;
         let mutations = pending_mutation_count(state);
         if mutations > self.pending_mutation_limit {
             return Err(MemoryError::InvalidInput(format!(
@@ -254,6 +257,7 @@ impl GameMemory {
     /// 仅用于首次创建、旧 GAME_VERSION 升级与中断恢复收尾：这些写不增长新的用户输入，
     /// 必须能在新预算之外完成，否则旧 workspace 会卡在无法 open 的状态。
     fn write_state_unchecked(&self, state: &GameStateFile) -> Result<()> {
+        self.hub.ensure_usable()?;
         util::write_atomic(&self.state_path, &Self::encode_state(state)?)
     }
 
@@ -286,6 +290,30 @@ impl GameMemory {
             .pending
             .as_ref()
             .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合；请先 begin_turn".into()))
+    }
+
+    /// 获取仍可变更的 pending 回合。`commit_started` 是提交恢复标记：此时 Hub
+    /// 可能已被部分改写，pending 必须冻结，只允许重试 `commit_turn`，不能追加
+    /// 操作、调整关系或通过其他缓冲写入口绕过重试时的顺序预检。
+    fn pending_turn_for_mutation(&self) -> Result<&PendingTurn> {
+        let pending = self.pending_turn()?;
+        self.ensure_pending_not_frozen()?;
+        Ok(pending)
+    }
+
+    fn ensure_pending_not_frozen(&self) -> Result<()> {
+        if self
+            .state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.commit_started)
+        {
+            return Err(MemoryError::InvalidInput(
+                "commit_turn 已开始且可能部分写入 MemoryHub；当前回合已冻结，请重试 commit_turn 至成功，不能继续缓冲或修改内容"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_no_pending_load(&self) -> Result<()> {
@@ -620,7 +648,7 @@ impl GameMemory {
     ///
     /// `confirm=true` 且无 `doc_id` 的隐式“更新相似条目”语义不缓冲，需显式给 `doc_id`。
     pub fn remember(&mut self, mut request: RememberRequest) -> Result<String> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn_for_mutation()?;
         let scope = request.scope.trim().to_string();
         if !self.scope_known(&scope) {
             return Err(MemoryError::InvalidInput(format!(
@@ -782,7 +810,7 @@ impl GameMemory {
         &self,
         mut request: EpisodeRequest,
     ) -> Result<EpisodeRequest> {
-        let turn_game_time = self.pending_turn()?.game_time;
+        let turn_game_time = self.pending_turn_for_mutation()?.game_time;
         if request.game_time > turn_game_time {
             return Err(MemoryError::InvalidInput(format!(
                 "Episode game_time {} 晚于当前回合时间 {turn_game_time}；未来事件请作为计划 / 承诺记录，不能冒充已发生经历",
@@ -1076,7 +1104,7 @@ impl GameMemory {
 
     /// 缓冲新增承诺 / 计划 / 义务 / 进行中事件。
     pub fn add_commitment(&mut self, request: CommitmentRequest) -> Result<Commitment> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn_for_mutation()?;
         let owner = request.owner.trim().to_string();
         let counterparty = request
             .counterparty
@@ -1204,7 +1232,7 @@ impl GameMemory {
         commitment_id: &str,
         update: &CommitmentUpdate,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = commitment_id.trim();
         let mut commitment = pending
             .commitment_upserts
@@ -1302,7 +1330,7 @@ impl GameMemory {
         status: CommitmentStatus,
         reason: Option<&str>,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = commitment_id.trim();
         let mut commitment = pending
             .commitment_upserts
@@ -1498,7 +1526,7 @@ impl GameMemory {
         request: RelationshipRequest,
         context: RelationshipContext,
     ) -> Result<Relationship> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let from = request.from.trim().to_string();
         let to = request.to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1564,7 +1592,7 @@ impl GameMemory {
         delta: AttitudeDelta,
         context: RelationshipContext,
     ) -> Result<Relationship> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let from = from.trim().to_string();
         let to = to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1635,7 +1663,7 @@ impl GameMemory {
         to: &str,
         context: RelationshipContext,
     ) -> Result<bool> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let from = from.trim().to_string();
         let to = to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1702,7 +1730,7 @@ impl GameMemory {
         request: RelationshipRequest,
         context: RelationshipContext,
     ) -> Result<Relationship> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let from = request.from.trim().to_string();
         let to = request.to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1758,7 +1786,7 @@ impl GameMemory {
         delta: AttitudeDelta,
         context: RelationshipContext,
     ) -> Result<Relationship> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let from = from.trim().to_string();
         let to = to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1824,7 +1852,7 @@ impl GameMemory {
         to: &str,
         context: RelationshipContext,
     ) -> Result<bool> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let from = from.trim().to_string();
         let to = to.trim().to_string();
         self.validate_relationship_endpoints(&from, &to)?;
@@ -1960,7 +1988,7 @@ impl GameMemory {
         delta: f32,
         reason: &str,
     ) -> Result<FactionReputation> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let actor_id = actor_id.trim();
         let faction_id = faction_id.trim();
         let reason = reason.trim();
@@ -3090,7 +3118,7 @@ impl GameMemory {
             &slot.info.checkpoint_id,
             crate::checkpoint::MemoryRestoreOptions::new().save_current(false),
         ) {
-            if !hub_restore_outcome_unknown(&err) {
+            if !hub_restore_outcome_unknown(&self.hub, &err) {
                 // Hub 已在返回错误前回滚旧文件与内存；清除意图，实例 / 下次打开仍可恢复使用。
                 let mut cleared = self.state.clone();
                 cleared.pending_load = None;
@@ -3135,7 +3163,7 @@ impl GameMemory {
             &slot.info.checkpoint_id,
             crate::checkpoint::MemoryRestoreOptions::new().save_current(false),
         ) {
-            if !hub_restore_outcome_unknown(&err) {
+            if !hub_restore_outcome_unknown(&self.hub, &err) {
                 let mut cleared = self.state.clone();
                 cleared.pending_load = None;
                 self.write_state_unchecked(&cleared)?;
@@ -3685,8 +3713,13 @@ impl ProjectedKnowledge {
     }
 }
 
-/// Hub restore 的错误若非“回滚也失败 / 事务保留待恢复”，可确认旧数据已回滚，不应留下永久恢复意图。
-fn hub_restore_outcome_unknown(err: &MemoryError) -> bool {
+/// Hub restore 的错误若非“回滚也失败 / 事务保留待恢复”，可确认旧数据已回滚，
+/// 不应留下永久恢复意图。结构化 poisoned 状态优先于错误文本，避免隔离实例
+/// 被下一次读档 / 管理操作误判为可清理。
+fn hub_restore_outcome_unknown(hub: &MemoryHub, err: &MemoryError) -> bool {
+    if hub.poisoned_reason().is_some() {
+        return true;
+    }
     match err {
         MemoryError::Io(io) => {
             let message = io.to_string();
@@ -4331,6 +4364,10 @@ mod tests {
             "Use the moon key at the observatory",
         ))
         .unwrap();
+        game.trigger_recall(
+            TriggerRecallRequest::new("alice", RecallTriggerKind::Manual).id("freeze-replay"),
+        )
+        .unwrap();
 
         // 模拟：MemoryHub 写入已成功，但最终游戏状态尚未来得及原子提交。
         let pending = game.state.pending.clone().unwrap();
@@ -4351,6 +4388,50 @@ mod tests {
 
         let mut game = GameMemory::open(dir.path()).unwrap();
         assert!(game.pending_turn_info().unwrap().commit_started);
+        // Hub 已部分写入后，新追加的 pending 操作不会经过首轮顺序预检，
+        // 可能让重试永久卡在冲突上；恢复窗口内必须冻结整个回合。
+        let frozen = serde_json::to_vec(&game.state).unwrap();
+        let replay = game
+            .trigger_recall(
+                TriggerRecallRequest::new("alice", RecallTriggerKind::Manual).id("freeze-replay"),
+            )
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.usage_recorded, 0);
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), frozen);
+        let late_append = game
+            .remember(RememberRequest::new(
+                "late append after partial commit",
+                "lore",
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(&late_append, MemoryError::InvalidInput(message) if message.contains("当前回合已冻结")),
+            "unexpected error: {late_append:?}"
+        );
+        let late_feedback = game
+            .record_memory_feedback(
+                "alice",
+                RecallSource::Knowledge,
+                "doc",
+                MemoryFeedback::Used,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&late_feedback, MemoryError::InvalidInput(message) if message.contains("当前回合已冻结")),
+            "unexpected error: {late_feedback:?}"
+        );
+        let late_trigger = game
+            .trigger_recall(TriggerRecallRequest::new(
+                "alice",
+                RecallTriggerKind::Manual,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(&late_trigger, MemoryError::InvalidInput(message) if message.contains("当前回合已冻结")),
+            "unexpected error: {late_trigger:?}"
+        );
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), frozen);
         assert!(matches!(
             game.discard_turn(),
             Err(MemoryError::InvalidInput(_))
@@ -4376,6 +4457,61 @@ mod tests {
         assert_eq!(bundle.knowledge.len(), 1);
         assert_eq!(bundle.commitments.len(), 1);
         assert_eq!(game.info().turn, 1);
+    }
+
+    #[test]
+    fn poisoned_hub_blocks_game_state_writes_and_preserves_recovery_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.hub
+            .poison_for_test("injected rollback failure before game write");
+        let state_path = game.state_path.clone();
+        let before = fs::read(&state_path).unwrap();
+        for result in [
+            game.clear_scene().map(|_| ()),
+            game.begin_turn(10).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(MemoryError::Io(ref err)) if err.to_string().contains("被隔离")),
+                "unexpected result: {result:?}"
+            );
+        }
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        drop(game);
+
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.save_game("slot", None).unwrap();
+        let mut intent = game.state.clone();
+        intent.pending_load = Some(PendingLoad {
+            save_id: "slot".into(),
+            safety_save_id: None,
+            safety_checkpoint: None,
+        });
+        game.state = intent;
+        let snapshot = game.state.clone();
+        game.write_state(&snapshot).unwrap();
+        let before = fs::read(&state_path).unwrap();
+        game.hub
+            .poison_for_test("injected rollback failure during load recovery");
+
+        for result in [
+            game.load_game("slot").map(|_| ()),
+            game.clear_scene(),
+            game.begin_turn(10).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(MemoryError::Io(ref err)) if err.to_string().contains("被隔离")),
+                "unexpected result: {result:?}"
+            );
+        }
+        assert_eq!(game.state.pending_load.as_ref().unwrap().save_id, "slot");
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        drop(game);
+
+        let recovered = GameMemory::open(dir.path()).unwrap();
+        assert!(recovered.state.pending_load.is_none());
+        assert!(recovered.recovery_report.is_some());
     }
 
     #[test]

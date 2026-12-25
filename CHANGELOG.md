@@ -1,5 +1,12 @@
 # 更新记录
 
+## 未发布
+
+- **依赖与 CI 维护**：`fs4` 0.13 升至 1.1.1，锁接口迁移到 `FileExt::try_lock` / `try_lock_shared` 与 `TryLockError`；只有 `WouldBlock` 映射为已有的 `Locked` / 诊断占用，其他 I/O 错误继续向上返回。`sha2` 升至并精确锁定仍支持 Rust 1.85.1 的 0.11.0，并通过 Dependabot 规则暂不追需要 Rust 1.88 的 0.11.1+；`actions/checkout` 升至 v7.0.1 并维持完整 commit SHA pin。未修改状态格式、公开 API 或 MSRV。
+- **中断提交 / 读档的隔离收口**：`commit_started=true` 的 pending 回合现在冻结，所有缓冲写入口只允许重试 `commit_turn`，不能追加会绕过首轮顺序预检的操作；`GameMemory` 的两种落盘入口统一拒绝已 poisoned 的 `MemoryHub`，失败读档仍保留恢复意图，不再被下一次读档 / 宿主管理操作误清。`clear_all` / restore 恢复扫描不再用 `is_dir()` 把目录类型查询错误吞成“不是事务目录”，只有明确目录才入队；清单读取只有确认 NotFound 才按无清单处理。未提交回滚后的备份 / 已提交事务清理失败不再忽略，避免打开成功后在下次重启延迟回滚新写入。
+- **回归 / 验证**：新增固定 SHA-256 已知答案向量、poisoned `GameMemory` 写入门与恢复意图回归、无清单 clear 事务壳清理回归，并扩展现有中断 commit 重试测试覆盖 remember / 反馈 / 新触发冻结。当前未发布分支共 **260** 项（63 单元 + 196 集成 + 1 文档）。
+- **只读 doctor 边界**：明确无 `.agfm.lock`（含锁文件被外部删除 / 替换）时只读诊断无法与首次 open 或仍持旧 inode 锁的写者协调；`busy=false` 不能证明无活跃写者。已有且路径未替换的锁文件仍用共享锁得到 busy，不改变正常诊断协议。
+
 ## 0.8.0 — 2026-12-24 · 恢复隔离、安全与多 NPC 扩展
 
 - **恢复事务失败隔离**：`restore_memory_checkpoint` / `clear_all` 的回滚失败后 `MemoryHub` 进入 poisoned 状态，所有后续写 API / 事务 / `close` 拒绝执行，`poisoned_reason()` 可查；必须 drop 后重新 `open` 让下一次恢复完成，不能再接受会被延迟回滚删除的新写入。

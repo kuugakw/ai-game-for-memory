@@ -2,7 +2,9 @@
 //!
 //! 诊断入口 [`diagnose_workspace`] 不构造 `MemoryHub`、不取独占锁、不创建目录或文件，
 //! 因而在 `meta.json` / `context_state.json` 已损坏时仍然能给出报告。
-//! 有活跃写者时只返回 `busy = true` 的“未扫描”报告，绝不会把写者正在追加的尾行误报为损坏。
+//! 锁文件已存在且可见时，活跃写者只会得到 `busy = true` 的“未扫描”报告，不会把正在追加的
+//! 尾行误报为损坏。锁文件不存在时仍保持只读、不创建文件；与首次 `open` 的窄竞态见
+//! [`diagnose_workspace`] 的边界说明。
 //! 引擎读取时会跳过坏行以保证可用性；这里的诊断则把这些“被跳过的东西”明确列出来。
 
 use std::collections::HashSet;
@@ -463,6 +465,8 @@ fn busy_report() -> DoctorReport {
 /// 不要求 workspace 已初始化，不获取独占锁，不创建目录或文件，也不修改文件内容。
 /// 它会尝试取得已存在锁文件的共享锁，使扫描期间写者不能同时写入；若已有活跃写者，
 /// 返回 `busy = true`、`checked_files = 0` 的未扫描报告，而不是误报正在写入的尾行为损坏。
+/// 锁文件不存在时不创建它（保持只读），因此与并发首次 `open` 的窄窗口没有共同锁；
+/// 该窗口可能看到追加中的尾行，写者稳定后应重新诊断。
 /// 不存在、不是目录、元数据不合法、任一数据目录不可读都会作为 issue 报告。
 pub fn diagnose_workspace(workspace: impl AsRef<Path>) -> DoctorReport {
     let root = workspace.as_ref();

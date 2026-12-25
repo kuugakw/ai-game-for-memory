@@ -467,7 +467,7 @@ impl GameMemory {
         request: ObservationRequest,
         write_mode: StateWriteMode,
     ) -> Result<Observation> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn_for_mutation()?;
         let turn = pending.turn_id;
         let now = pending.game_time;
         let actor_id = request.actor_id.trim().to_string();
@@ -614,7 +614,7 @@ impl GameMemory {
     /// 默认渠道 Heard、置信度每多一手乘 0.8；说话者由 source observation 的 actor 推出。
     /// 转述和直接观察一样受同一角色 / 事件唯一 Active 观察约束，并随回合缓冲。
     pub fn retell_observation(&mut self, request: RetellObservationRequest) -> Result<Observation> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn_for_mutation()?;
         let turn = pending.turn_id;
         let now = pending.game_time;
         let source_id = request.source_observation_id.trim();
@@ -789,7 +789,7 @@ impl GameMemory {
         observation_id: &str,
         reason: Option<&str>,
     ) -> Result<Observation> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = observation_id.trim();
         let observations = self.effective_observations();
         let observation = observations
@@ -982,7 +982,7 @@ impl GameMemory {
         replacement: Option<(String, EpisodeRequest)>,
         reason: &str,
     ) -> Result<EpisodeCorrection> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = episode_id.trim();
         let reason = reason.trim();
         if id.is_empty() || reason.is_empty() {
@@ -1269,7 +1269,7 @@ impl GameMemory {
     /// 指定已存在且 Active 的 ID 会替换摘要正文 / 证据并增加 `revision`；已失效的摘要
     /// 不能复活，请新建摘要并让旧摘要 `superseded_by` 指向它。
     pub fn set_story_summary(&mut self, request: StorySummaryRequest) -> Result<StorySummary> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn_for_mutation()?;
         let turn = pending.turn_id;
         let now = pending.game_time;
         let existing = request
@@ -1399,7 +1399,7 @@ impl GameMemory {
         reason: &str,
         superseded_by: Option<&str>,
     ) -> Result<StorySummary> {
-        let pending = self.pending_turn()?;
+        let pending = self.pending_turn_for_mutation()?;
         let id = summary_id.trim();
         let reason = reason.trim();
         if reason.is_empty() {
@@ -1546,6 +1546,7 @@ impl GameMemory {
         feedback: MemoryFeedback,
     ) -> Result<MemoryUsage> {
         self.ensure_no_pending_load()?;
+        self.ensure_pending_not_frozen()?;
         let actor_id = actor_id.trim();
         if !self.state.current.actors.contains_key(actor_id) {
             return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
@@ -1591,7 +1592,7 @@ impl GameMemory {
         memory_id: &str,
         reason: &str,
     ) -> Result<ActorMemorySuppression> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let actor_id = actor_id.trim();
         if !self.state.current.actors.contains_key(actor_id) {
             return Err(MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")));
@@ -1634,7 +1635,7 @@ impl GameMemory {
         source: RecallSource,
         memory_id: &str,
     ) -> Result<bool> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let actor_id = actor_id.trim();
         let memory_id = memory_id.trim();
         let key = usage_key(actor_id, source, memory_id);
@@ -1777,7 +1778,7 @@ impl GameMemory {
         actor_id: &str,
         policy: &ActorForgettingPolicy,
     ) -> Result<Vec<ActorMemorySuppression>> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let candidates = self.preview_actor_forgetting_candidates(actor_id, policy)?;
         let mut suppressions = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -2299,6 +2300,9 @@ impl GameMemory {
             });
         }
 
+        // 无 trigger_id 或首次触发会写使用强度：pending 已开始提交时不能再改
+        // 其中的 use 表 / 回执；上面的幂等重放只读，仍可返回原来的召回结果。
+        self.ensure_pending_not_frozen()?;
         let mut usage = self.effective_usage_for_actor(&actor_id);
         let turn = self.effective_turn();
         let now = self.effective_game_time();
@@ -2467,7 +2471,7 @@ impl GameMemory {
                 replayed: true,
             });
         }
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let turn = pending.turn_id;
         let now = pending.game_time;
         for parent in &parent_event_ids {
@@ -2541,7 +2545,7 @@ impl GameMemory {
         reason: &str,
         evidence_episode_ids: Vec<String>,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = commitment_id.trim();
         let reason = reason.trim();
         if reason.is_empty() {
@@ -2669,7 +2673,7 @@ impl GameMemory {
         commitment_id: &str,
         request: CommitmentStepRequest,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = commitment_id.trim();
         let mut commitment = self
             .find_commitment_in_pending(&pending, id)
@@ -2724,7 +2728,7 @@ impl GameMemory {
         status: CommitmentStepStatus,
         note: Option<&str>,
     ) -> Result<Commitment> {
-        let pending = self.pending_turn()?.clone();
+        let pending = self.pending_turn_for_mutation()?.clone();
         let id = commitment_id.trim();
         let step_id = step_id.trim();
         let mut commitment = self

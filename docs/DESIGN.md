@@ -131,7 +131,9 @@
 依次移入 workspace 根下的 `.agfm-clear-tx/<tx>/backup`，清单先写 `preparing`，全部移走后再写
 `committed`。提交前任一 rename 或清单写入失败都会把已移走的路径逆序移回；提交后清空内存视图、
 重建空目录并删除备份。进程中途退出时，打开 workspace 会读取清单：`preparing` 全部回滚，
-`committed` 则丢弃备份完成清理。`meta.json`、锁、事务目录外的文件不动。该事务只负责 `clear_all`；
+`committed` 则丢弃备份完成清理。读取清单只有确认 `NotFound` 才能认定尚未移动任何数据；
+权限 / 共享冲突等元数据错误直接拒绝 open。回滚或已提交事务的备份删除失败也拒绝 open，
+避免带着仍可被后续恢复回滚的事务接受新写入。`meta.json`、锁、事务目录外的文件不动。该事务只负责 `clear_all`；
 跨分类归档仍是上述按 `dedup_id` 幂等收敛的追加模型。
 
 ### 3.3 Staging → Archival：幂等靠 dedup_id，不靠 marker
@@ -336,6 +338,8 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   注册表备份原子写 + fsync，回滚前验证格式 / 版本；manifest 对无法 UTF-8 表示的路径保存原生编码。
 - **中断恢复**：打开 workspace 在建 Store 前扫描恢复事务。`preparing` 用 manifest 的 `had_original`
   删除可能已安装的新文件并移回备份，恢复旧注册表；`committed` 只清备份并保留已安装的新状态。
+  两类事务目录先用可失败的 `file_type()` 明确分类型，类型 / 权限 / 共享查询错误直接拒绝 open；
+  清单读取只有确认 `NotFound` 才可按无清单处理，其他读取 / 清理失败也不跳过恢复。
   旧版 clear 事务仍独立恢复；两种事务都属于单写者串行操作，不会正常并发。
 - **清空 / 统计**：`clear_all` 把 `checkpoints/` 与 `relations/` 也纳入原 rename 事务，提交后内存注册表回到空 main、概念图清空。
   `HubStats` 增加检查点数 / 分支数 / 活动分支 / 概念数 / 关系数，`CleanupReport` 增加检查点数 / 概念数 / 关系数；CLI `checkpoint`
@@ -517,7 +521,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   重复知识 / Episode ID 或同一知识多条写入。`commit_turn` 在写 `commit_started=true` **之前**按 pending
   顺序投影知识集合，检查只有前序新增 / 覆盖后才出现的同槽同文冲突（如两条 confirm 都改成同一段话）；失败时
   尚未写 Hub，可安全 discard。`discard_turn` 仅在 `commit_started=false` 时安全；通过投影后才把
-  `commit_started=true` 写盘。`commit_turn` 顺序调用幂等 Hub Remember / Episode 写入，报告逐条 outcome；
+  `commit_started=true` 写盘。此后 pending 冻结：所有缓冲写入口（含会改使用记录的反馈 / 新触发）
+  拒绝继续追加或修改；只有 `commit_turn` 重试可推进，已存在回执的只读幂等重放除外。
+  `commit_turn` 顺序调用幂等 Hub Remember / Episode 写入，报告逐条 outcome；
   `Remember` 自动 ID 重试得到 Unchanged、显式确认重试同文得到 Unchanged / 已写文本、Episode 得到
   AlreadyPresent；观察 / 摘要 / 关系与承诺历史 / 使用记录 / 事件回执 / 关系 / 承诺 / 回合 / 时间最后随
   pending 清除原子写到 `game/state.json`。Hub 写入中途 I/O
@@ -533,8 +539,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `load_game` 先把当前完整状态自动保存为可整体读回的 `__safety_*` 槽（普通 list_saves 不列，list_all_saves
   可见；返回 safety_save_id / safety_checkpoint），写 `pending_load` 意图，再调用 Hub restore（save_current=false），
   成功后原子替换当前游戏快照并清意图；中途退出时 `open` 重放同一 checkpoint 恢复并继续写快照。
-  若 restore 同步返回错误且不是“回滚也失败 / 事务保留”，说明 Hub 已回滚旧数据并清意图，避免工作区永久锁死；
-  只有结果不明的 Io 错误保留意图。确认 / 删除 / 元数据纠错不在本版高层范围，宿主要谨慎。
+  只有 restore 同步返回错误且 Hub 未被 poisoned、错误也不是“回滚也失败 / 事务保留”时，才能确认
+  Hub 已回滚旧数据并清意图；poisoned 是结构化判据，错误文本只是兼容补充。结果不明时保留意图，
+  后续读档 / 管理操作继续失败，不能被 `write_state_unchecked` 清掉。确认 / 删除 / 元数据纠错不在本版高层范围，宿主要谨慎。
   读旧档可丢掉未保存的记忆 / 承诺 / 关系，但 `saves` 表保留（其它槽仍可读取），`active_save_id` 记录最近读取。
 - **承诺 / 关系 / 整理**：`Commitment` 是 Open/Fulfilled/Broken/Cancelled/Expired 的显式状态，
   owner / counterparty 需注册且可访问 scope，made/due 是游戏时间；`Relationship` 为 from→to 三维态度，
@@ -607,7 +614,8 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 - **失败后不再可用**：恢复 / 清空事务在“主操作失败且回滚失败”时保留磁盘事务并把 `MemoryHub`
   poisoned；所有公开变更入口先检查隔离状态，防止错误返回后的新写入被下一次 open 延迟回滚删除。
-  这不是自动修复；用户必须丢弃实例、重新打开让恢复完成。
+  `GameMemory` 的普通 / 无损预算路径写 `game/state.json` 前也检查 Hub 隔离状态，避免管理操作
+  或失败读档清理只改上层状态而绕过下层拒绝。这不是自动修复；用户必须丢弃实例、重新打开让恢复完成。
 - **召回 fail-closed**：`best_observation` 验证整条祖先链存在且 Active；审计仍报告遗留异常，
   但修复前不参与 Character 召回或摘要证据可见性。转述撤回级联仍负责修复旧残留。
 - **结果级幂等**：摘要失效与承诺结算在已完成后只有完整结果相同才幂等返回；不同原因 / 证据 /
@@ -662,7 +670,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
   它会对已存在的 `.agfm.lock` 取共享锁并持有到扫描结束，因此活跃写者不能同时追加；若独占锁已被写者持有，
   返回 `DoctorReport { healthy:false, busy:true, checked_files:0, issues:[workspace/请稍后重试] }`，
-  不会把正在写入的尾行误报为损坏。没有锁文件（未初始化或旧 workspace）时无需锁，仍可扫描。
+  不会把正在写入的尾行误报为损坏。没有锁文件（未初始化或旧 workspace）时仍按只读策略扫描。
+  该无锁分支保持只读、不创建文件，因此与并发首次 `open` 之间存在无法协调的窗口；诊断可能看到
+  追加中的尾行，写者稳定后重试即可。这是只读诊断的已知边界，不是损坏结论。
+  如果外部删除或替换了稳定写者的锁文件，doctor 也走无锁分支，无法仅凭 `busy=false` 排除仍在
+  持有旧 inode 锁的写者；这是受信单写者宿主的锁文件前提，不是应在运行中清理的临时文件。
   `MemoryHub::doctor()` 已持有独占锁，直接执行同一个扫描函数，不会与自己的锁冲突。
   因此 `meta.json` / `context_state.json` 损坏时 CLI 仍能得到报告并以 2 退出；目录或目录项读取失败也进入
   issues，不会被当成空目录。`busy=true` 不是数据损坏，写者关闭后重试即可。
@@ -716,10 +728,13 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 
 ## 6. 测试策略
 
-- 单元测试贴着实现（60）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
+- 单元测试贴着实现（63）：分词 / NFKC / 向量 / 余弦 / Jaccard / 摘要；`safe_stem` / `hashed_stem`（含长 ID 的字节边界、Windows 设备名）/ `dedup_id` /
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
-  截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚与已提交清理恢复；
+  截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚、已提交清理恢复与无清单事务壳清理；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
+- 0.8.0 后未发布加固：`GameMemory` 注入 poisoned Hub 后普通 / 管理 / 读档写入均拒绝且 `game/state.json`
+  与 `pending_load` 不变；中断 commit 重开后的 `commit_started` 回合拒绝新 remember、反馈与新触发并最终可重试成功；
+  `sha256_hex` 用空串 / `abc` 标准答案向量验证 0.11 API 迁移；clear 无清单事务壳 open 时清理。
 - 集成测试只走公共 API（196）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
