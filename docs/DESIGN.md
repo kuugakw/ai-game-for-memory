@@ -744,6 +744,13 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   过滤，无倒排索引。代价是一次全表回执 / 事件扫描与克隆，面向任务分支的少量事件查询，
   不冒充大型因果图数据库或自动叙事理解。
 
+### 3.15.7 v0.8.1 后（未发布）：引擎无关安全句柄与长回合保留基准
+
+- **边界选择**：crate 继续保持 `#![forbid(unsafe_code)]`，新增纯安全 Rust `EngineMemory` 而不是在核心中放 `extern "C"` / cdylib 或复制业务逻辑。引擎桥接层（C# / C++ / GDScript 等）可把 JSON 请求转交 `execute_json`；Rust 可调用类型化 `execute`。这是可嵌入的命令句柄协议，不声称已提供目标引擎插件、C ABI、内部线程安全或异步消息泵。
+- **统一错误与命令**：`EngineCommand` 内部标签 `op`（snake_case），`EngineReply` 内部标签 `kind`；所有响应包为 `ok + Option<result> + Option<error>`。`EngineError.code` 稳定映射 `MemoryError`，`message` 仅日志。坏 JSON / 未知命令 / 缺参数都变成 `invalid_command`，未提交失败不会由适配层偷偷提交或丢弃；类型化方法返回 `Result<_, EngineError>`。协议只镜像闭环所需操作，高级 API 仍以原生 Rust 为准。
+- **原样透传存档状态机**：命令 `save` 调 `save_game_bundle`，`load` 调 `load_game_bundle` 返回记忆报告与已核验宿主字节，`pending_host_payload` / `acknowledge_host_applied` 共用底层持久栅栏。协议确认必须带完整 `expected HostStateRef { state_id, revision, digest }`，而不是裸确认：无待应用时同引用可幂等重放；若新一次加载已有不同待应用引用，迟到旧确认返回 `invalid_input` 且不清栅栏。引擎在待应用时尝试推进同样得到 `invalid_input`，跨句柄重开仍如此。协议不把宿主应用原子化，也不把字节丢进日志；严格 `parse_envelope` 只把成功信封的 result 作为 Ok。JSON 数组传字节（0..255）是互操作折中，桥接层可为真实存档另行做二进制分帧；无新压缩 / 加密 / 远端传输。
+- **确定性保留基准**：`examples/retention_benchmark.rs` 接受 rounds / seed（至少 3 回合），首回合写最早知识锚点、嵌套归因锚点与 Episode 锚点，并用 Alice Witnessed Active 观察让三类锚点都能以默认 Character 模式验证；其后随机唯一词写入新知识，每 3 回合一条随机 Episode、每 5 回合另一嵌套链。约 10 个中途检查点外，保证半程重开一次并在最终状态关闭重开后再跑最后检查，`reopens >= 2` 纳入 passed，丢失返回非零。输出样本 p50 / p95 / max、工作区字节与写入计数。固定种子使回归可重复，但不等于统计分布；默认 720 回合只是较长冒烟，更长的目标引擎测量仍应由宿主完成。无自动衰减 / 后台巩固，因此该基准不是遗忘曲线、吞吐或 SLA。
+
 ### 3.16 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；

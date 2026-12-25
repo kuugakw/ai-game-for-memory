@@ -22,9 +22,11 @@
 16. 触发召回的按角色使用强度反馈加权公式（见 [参数](PARAMETERS.md)）与 8% 排序增益只影响召回排序，不会直接修改生命周期重要度。`recall_for` 只读；`trigger_recall` / `record_memory_feedback` 写使用记录并随回合提交 / 丢弃。`ActorForgettingPolicy` 的 `preview_actor_forgetting(_candidates)` / `apply_actor_forgetting` 是显式按角色阈值批量遗忘；仅覆盖已有使用记录的记忆，冷启动 `.unrecalled_min_age_turns` 只额外覆盖从未触发过 Episode 召回的旧 Active 观察，不覆盖知识 / 承诺 / 摘要 / 关系的“从未使用”，也不在后台自动运行。
 17. 幂等事件入口只在同一个 `GameMemory` workspace 去重；回执键与原始 Episode 请求正文绑定，同键不同正文明确拒绝。父事件必须已存在或本回合更早缓冲，`sequence` 只解同分 / 同游戏时间的召回先后，不替代游戏权威事件日志，也不提供跨进程分布式去重。自动 ID 由回合 / 游戏时间 / 域 / 非序号确定生成，便于相同输入重放，但不是事务提交号；安全槽 / 检查点名仍带随机后缀。未发布的结构化事件扩展只保存宿主显式提供的 `participant_roles` 与直接 `caused_by`：不做自然语言角色 / 因果抽取、不推断隐含原因、不证明因果真实成立、不做传递闭包或图推理；`GameMemory::episode_causality` 全量扫描保留事件与回执，没有因果边索引，旧版仅存在于 `EventReceipt.parent_event_ids` 的边只在游戏读取投影中回退可见。底层 `EpisodeStore` 允许引用尚未在本库出现的前置 ID 以便导入，游戏层才拒绝未知前置。未发布 Hub `SCHEMA_VERSION` 从 2 升为 3，拒绝旧 0.8.1 二进制重写并静默丢弃这些新持久字段；旧 Episode / pending 仍按缺省空值兼容读取，旧回执父边在游戏投影中回退可见。旧版与新版不可交替写入同一 workspace。
 18. `game/state.json` 是明文、无签名的宿主文件。重开校验会检查结构、语义、时间界限、摘要替代引用、事件回执重复，并把 pending 投影为提交后快照再校验；但无法证明一份被同时改写正文与哈希 / 证据引用的文件是“原版”，也不提供跨 Hub / game 文件的加密一致性证明。同 `(actor, episode)` 新 API 只允许一条 Active 观察；v0.4.0 遗留的重复项按固定优先级选一条，不自动合并或删除。回执哈希用于幂等绑定，不是事件来源真实性证明。
-19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；没有自动事实核验、嵌套信念或意图推断。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示（含转述祖先链失活、摘要读者证据不可见、关系历史证据或旧承诺结算证据被之后的事件撤回 / 更正）不修数据。v0.7 `retell_observation` 是宿主显式转述，默认每手置信度乘 0.8 是固定权重而非校准概率，不自动判断谁会说 / 相信 / 撒谎；`retract_observation` 会级联撤回仍 Active 的转述后代，已经传播的 `Observation` 不会被改写为另一真相。`save_game_with_host_state` 只绑定并回传外部 `HostStateRef`，不读取、复制或验证宿主存档。`save_game_bundle(save_id, label, state_id, revision, payload)` 则把传入的不透明字节存入同一工作区并按 SHA-256 内容寻址，先 fsync 负载与 MemoryHub checkpoint，再用一次原子 `state.json` 替换发布槽；`load_game_bundle` 先核验负载存在和摘要再恢复记忆，并把待宿主应用引用持久化；宿主应用后调用 `acknowledge_host_applied()` 前拒绝其他状态变更 / 读档，重启或中断恢复后用 `pending_host_payload()` 重取同一已核验字节，防止确认前退出后记忆先走、宿主停在旧版本。它只保证**发布、核验与确认态的一致性**，不包含未传给它的宿主外部文件，也不替宿主把返回字节应用到运行时 / 存档文件；该应用步骤仍要用宿主自己的幂等加载或原子替换，库不知道宿主外部写何时完成，必须由宿主显式确认。负载不压缩、不加密、不受 32 MiB 状态预算约束。
+19. v0.5 的 Character 模式是**默认视图收紧**，不是内容真实性系统：`remember_belief` 里的错误 / 互相冲突命题仍会按持有人可见并可能被模型采信；不自动核验事实、不自动推理意图，也不把显式嵌套 perspective 当作自动信念推理（详见第 7 条）。`visible_to` / 证据访问校验防止“明知不该读的角色直接读到”，不阻止作者把秘密发给不该发的角色；`audit_game_memory` 只给提示（含转述祖先链失活、摘要读者证据不可见、关系历史证据或旧承诺结算证据被之后的事件撤回 / 更正）不修数据。v0.7 `retell_observation` 是宿主显式转述，默认每手置信度乘 0.8 是固定权重而非校准概率，不自动判断谁会说 / 相信 / 撒谎；`retract_observation` 会级联撤回仍 Active 的转述后代，已经传播的 `Observation` 不会被改写为另一真相。`save_game_with_host_state` 只绑定并回传外部 `HostStateRef`，不读取、复制或验证宿主存档。`save_game_bundle(save_id, label, state_id, revision, payload)` 则把传入的不透明字节存入同一工作区并按 SHA-256 内容寻址，先 fsync 负载与 MemoryHub checkpoint，再用一次原子 `state.json` 替换发布槽；`load_game_bundle` 先核验负载存在和摘要再恢复记忆，并把待宿主应用引用持久化；宿主应用后调用 `acknowledge_host_applied()` 前拒绝其他状态变更 / 读档，重启或中断恢复后用 `pending_host_payload()` 重取同一已核验字节，防止确认前退出后记忆先走、宿主停在旧版本。它只保证**发布、核验与确认态的一致性**，不包含未传给它的宿主外部文件，也不替宿主把返回字节应用到运行时 / 存档文件；该应用步骤仍要用宿主自己的幂等加载或原子替换，库不知道宿主外部写何时完成，必须由宿主显式确认。负载不压缩、不加密、不受 32 MiB 状态预算约束。
 
 20. v0.8 的资源硬上限只覆盖 `GameMemory` 的整状态 32 MiB、pending 条目 1024 与单批 256 个 trigger / observation 请求；它不是通用配额、速率限制或恶意输入隔离系统，也不限制 `save_game_bundle` 的宿主负载大小或累计磁盘占用。`MemoryHub` 直接调用、单字段长度、已提交条目总数与文件数仍由可信宿主控制。多 NPC 优化只减少召回 / 热路径的无关深拷贝与逐次写盘，**没有建立按 actor 的持久索引**：部分过滤仍扫全局 observation / relationship / usage 表，成对关系仍占 O(N²) 存储，单次召回仍随全局回执表、其他角色成对数据、本角色已知事件与候选文本量增长。commit / save 仍处理整状态。JSONL 仍逐条不 fsync；Windows 发布物仍无签名标签 / Trusted Publishing provenance，详见 [SECURITY.md](../SECURITY.md)。
+
+21. 未发布的 `EngineMemory` 是安全 Rust 句柄与 JSON 命令协议，不是 C ABI、引擎插件、托管运行时或网络服务；调用线程 / 互斥、跨语言编组、JSON 字节数组大负载的传输与引擎应用宿主字节仍由宿主负责。错误 `message` 不稳定，只应依赖 `code`。`examples/retention_benchmark.rs` 是固定 seed、单角色、约十次检查点的工作负载，测三类最早锚点是否在召回上限内及样本延迟 / 磁盘大小；没有统计重复、并发吞吐、真实引擎帧预算、任意检索质量、SLA 或跨平台性能比较结论，也不建立自动生命周期衰减，因此不能把它当成通用性能或长期遗忘曲线证明。
 
 **后续可做（按价值排序）**
 
@@ -33,6 +35,7 @@
 - [x] v0.4 游戏认知层：按角色的观察 / 来源 / 置信度 / 撤回、触发式召回与使用强度、可追溯可失效的章节 / 任务摘要、关系历史、承诺计划步骤与到期提醒、幂等事件入口 / 因果回执；游戏状态自动迁移当前为 v1/v2/v3/v4→v5（v0.4 当时为 v1→v2）；
 - [x] 知识卡片的 `scope / holder` 与 `KnowledgeView`：区分世界事实与各角色相信的命题，联合读取多个允许的作用域；
 - [x] 未发布的有限嵌套信念视角与离散不确定度（宿主显式声明，不是校准概率，不扩宽最外层 holder 可见性，不做自动认知推理）；
+- [x] 未发布的引擎无关安全句柄与 JSON 命令协议（原子存档握手可经协议调用；不是 C ABI / 引擎专用插件）；
 - [ ] 真正的身份认证 / ACL 与所有权（当前 `scope / holder / perspective` 是宿主声明的标签，不是权限系统）；
 - [x] 全量 Memory checkpoint / branch：保存 / 恢复全部业务记忆层，自动保护旧状态，可从旧检查点开独立时间线；
 - [x] 知识游戏内有效期与 `as_of` 历史检索 / 视角列表：闭区间、旧数据无界兼容、不同时间槽并存与冲突隔离；
@@ -45,7 +48,8 @@
 - [ ] 长文档分块与 chunk 级评分、可选真实 embedding / reranker trait；
 - [ ] 可选 HTTP / MCP 适配层（独立 opt-in crate，不进入核心依赖）；
 - [ ] 与原型 `rag_index/documents` 的一键导入命令；
-- [ ] 基准数据（延迟、召回、体积）与规模压测。
+- [x] 未发布的确定性长回合保留基准（固定 seed / 有限工作负载的命中、样本延迟与体积；非通用 SLA 或统计压测）。
+- [ ] 统计重复 / 并发 / 目标引擎帧预算的规模基准与长期线上遥测。
 
 设计取舍的详细解释见 [`docs/DESIGN.md`](DESIGN.md)；版本变化见 [`CHANGELOG.md`](../CHANGELOG.md)；
 当前版本见 [v0.8.1 发布说明](release-notes-v0.8.1.md)，上一版见 [v0.8.0 发布说明](release-notes-v0.8.0.md)；更早版本见 [更新记录](../CHANGELOG.md) 与 [文档索引](README.md)。

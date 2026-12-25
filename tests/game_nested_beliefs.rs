@@ -228,6 +228,15 @@ fn nested_belief_is_visible_only_from_its_outer_holder_and_can_be_narrowed() {
         ),
         Err(MemoryError::InvalidInput(_))
     ));
+    assert!(matches!(
+        game.recall_for(
+            "alice",
+            &RecallOptions::new("")
+                .max_knowledge(0)
+                .belief_perspective(["alice", ""])
+        ),
+        Err(MemoryError::InvalidInput(_))
+    ));
 
     drop(game);
     let hub = MemoryHub::open(dir.path()).unwrap();

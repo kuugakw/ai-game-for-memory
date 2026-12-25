@@ -39,6 +39,7 @@ pub mod consolidation;
 pub mod context;
 pub mod decision;
 pub mod doctor;
+pub mod engine;
 pub mod episode;
 pub mod error;
 pub mod game;
@@ -66,6 +67,10 @@ pub use consolidation::{
 pub use context::{ContextEntry, ContextInfo, ContextState, ContextWindow};
 pub use decision::{DecisionAudit, DecisionGate, DecisionRequest, DecisionReview, DecisionStore};
 pub use doctor::{diagnose_workspace, DoctorReport, HealthIssue};
+pub use engine::{
+    EngineCommand, EngineEnvelope, EngineError, EngineMemory, EnginePendingHost,
+    EngineRecallRequest, EngineReply,
+};
 pub use episode::{
     Episode, EpisodeHit, EpisodeParticipantRole, EpisodeRequest, EpisodeRole, EpisodeSearchOptions,
     EpisodeStore, DEFAULT_EPISODE_TOP_K, MAX_EPISODE_IMPORTANCE, MIN_EPISODE_IMPORTANCE,

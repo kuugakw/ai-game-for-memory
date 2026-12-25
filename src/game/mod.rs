@@ -2301,6 +2301,12 @@ impl GameMemory {
             .actors
             .get(actor_id)
             .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
+        // 空查询 / max_knowledge=0 会跳过知识检索，但不能因此把非法视角当作成功请求。
+        if let Some(perspective) = &options.belief_perspective {
+            KnowledgeView::new()
+                .perspective(perspective.clone())
+                .validate()?;
+        }
         let now = self.effective_game_time();
         let scene = match options.scene_id.as_deref() {
             Some(scene_id) => Some(
