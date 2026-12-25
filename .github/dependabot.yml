@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # sha2 0.11.1+ requires Rust 1.88; keep the published MSRV of 1.85.1.
+      - dependency-name: "sha2"
+        versions: [">= 0.11.1"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
