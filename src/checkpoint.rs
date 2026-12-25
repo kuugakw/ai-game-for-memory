@@ -461,7 +461,10 @@ impl MemoryCheckpointStore {
             let id = format!("ckpt_{sequence:08}_{}", util::unique_hex(8));
             let temp = self.root.join(format!("{CREATING_PREFIX}{id}"));
             let final_dir = self.root.join(&id);
-            if !self.checkpoints.contains_key(&id) && !final_dir.exists() && !temp.exists() {
+            if !self.checkpoints.contains_key(&id)
+                && !final_dir.try_exists()?
+                && !temp.try_exists()?
+            {
                 break (id, temp, final_dir);
             }
             sequence = sequence

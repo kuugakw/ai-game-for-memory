@@ -422,3 +422,48 @@ fn expiry_archives_only_when_policy_says_so_and_invalid_policy_is_atomic() {
     assert_eq!(hub.get_knowledge("expired").unwrap().revision, 2);
     assert!(hub.get_knowledge("expired").is_some(), "过期只是软归档");
 }
+
+#[test]
+fn moving_valid_from_moves_the_fallback_decay_anchor_until_real_reinforcement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = MemoryHub::open(dir.path()).unwrap();
+    let created = hub
+        .remember(
+            RememberRequest::new("The future oath binds the gate", "lore")
+                .doc_id("future_oath")
+                .importance(1)
+                .valid_from(0),
+        )
+        .unwrap()
+        .doc
+        .unwrap();
+    assert_eq!(created.last_reinforced_at, None);
+    assert_eq!(created.lifecycle_anchor(), Some(0));
+
+    let moved = hub
+        .update_knowledge_metadata("future_oath", KnowledgeUpdate::new().valid_from(100))
+        .unwrap();
+    assert_eq!(moved.last_reinforced_at, None);
+    assert_eq!(moved.lifecycle_anchor(), Some(100));
+    let policy = LifecyclePolicy::new(10).archive_at_or_below(1);
+    let at_start = hub.apply_memory_lifecycle(100, policy).unwrap();
+    assert!(
+        at_start.archived_knowledge.is_empty(),
+        "valid_from=100 must not cause decay before it takes effect"
+    );
+    assert_eq!(
+        hub.get_knowledge("future_oath").unwrap().status,
+        LifecycleStatus::Active
+    );
+    let after_interval = hub.apply_memory_lifecycle(110, policy).unwrap();
+    assert_eq!(after_interval.archived_knowledge.len(), 1);
+    assert_eq!(after_interval.archived_knowledge[0].decay_steps, 1);
+
+    // 真实强化仍拥有更高优先级，不会被之后的 valid_from 修正改写。
+    hub.reinforce_knowledge("future_oath", 110).unwrap();
+    let reinforced = hub
+        .update_knowledge_metadata("future_oath", KnowledgeUpdate::new().valid_from(500))
+        .unwrap();
+    assert_eq!(reinforced.last_reinforced_at, Some(110));
+    assert_eq!(reinforced.lifecycle_anchor(), Some(110));
+}

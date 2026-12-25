@@ -4,8 +4,14 @@
 
 - **依赖与 CI 维护**：`fs4` 0.13 升至 1.1.1，锁接口迁移到 `FileExt::try_lock` / `try_lock_shared` 与 `TryLockError`；只有 `WouldBlock` 映射为已有的 `Locked` / 诊断占用，其他 I/O 错误继续向上返回。`sha2` 升至并精确锁定仍支持 Rust 1.85.1 的 0.11.0，并通过 Dependabot 规则暂不追需要 Rust 1.88 的 0.11.1+；`actions/checkout` 升至 v7.0.1 并维持完整 commit SHA pin。未修改状态格式、公开 API 或 MSRV。
 - **中断提交 / 读档的隔离收口**：`commit_started=true` 的 pending 回合现在冻结，所有缓冲写入口只允许重试 `commit_turn`，不能追加会绕过首轮顺序预检的操作；`GameMemory` 的两种落盘入口统一拒绝已 poisoned 的 `MemoryHub`，失败读档仍保留恢复意图，不再被下一次读档 / 宿主管理操作误清。`clear_all` / restore 恢复扫描不再用 `is_dir()` 把目录类型查询错误吞成“不是事务目录”，只有明确目录才入队；清单读取只有确认 NotFound 才按无清单处理。未提交回滚后的备份 / 已提交事务清理失败不再忽略，避免打开成功后在下次重启延迟回滚新写入。
-- **回归 / 验证**：新增固定 SHA-256 已知答案向量、poisoned `GameMemory` 写入门与恢复意图回归、无清单 clear 事务壳清理回归，并扩展现有中断 commit 重试测试覆盖 remember / 反馈 / 新触发冻结。当前未发布分支共 **260** 项（63 单元 + 196 集成 + 1 文档）。
+- **回归 / 验证**：新增固定 SHA-256 已知答案向量、poisoned `GameMemory` 写入门与恢复意图回归、无清单 clear 事务壳清理回归，并扩展现有中断 commit 重试测试覆盖 remember / 反馈 / 新触发冻结。
 - **只读 doctor 边界**：明确无 `.agfm.lock`（含锁文件被外部删除 / 替换）时只读诊断无法与首次 open 或仍持旧 inode 锁的写者协调；`busy=false` 不能证明无活跃写者。已有且路径未替换的锁文件仍用共享锁得到 busy，不改变正常诊断协议。
+- **持久化读取不再把 I/O 错误当“不存在”**：`meta.json` / `context_state.json` / snapshot / `read_json_file` 只把真实 `NotFound` 当缺省；ID 分配、快照路径与知识 / 行为“目标已被占用”检查改用可失败的 `try_exists` / `symlink_metadata` 分支。权限、共享冲突等元数据错误现在返回失败，不再被当成空库 / 不存在而继续初始化或覆盖已有记录。
+- **Episode 更正的真正幂等重试**：`correct_episode` 先匹配已生效更正并比较同一目标、原因、替换 ID 与规范化替换内容，再做 replacement 的重复检查；显式 ID 与自动生成 ID 在同回合 pending、提交后新回合都能幂等返回原 `EpisodeCorrection`。不同原因 / 目标 / 内容仍冲突，不会重复缓冲或丢失旧更正的审计信息。
+- **生命周期锚点收敛**：`remember` 不再把 `valid_from` 永久复制进 `last_reinforced_at`；未真实强化时锚点动态取 `valid_from`，修正有效起始时间会同步纠正衰减时钟，真实强化后仍固定在最近强化时间。Episode 巩固生成的知识以来源 Episode 的生命周期锚点（最近强化时间，否则事件 game_time）初始化，不再永久跳过衰减；复用已有知识时保留原锚点，原本无锚点的旧条目仍不自动衰减。新语义适用于升级后的新写入 / 覆盖；v0.8 及更早已把旧 `valid_from` 实体化到 `last_reinforced_at`，与显式初始锚点无法可靠区分，因此不做自动迁移。
+- **关系历史不再伪造私下前态**：仅公开立场占位（`private_explicit=false`）首次 `set_relationship` / `adjust_relationship` 的 Private 事件 `before=None`；增量仍从中性起算。`context add` 的人类可读输出也区分空文本与“非空但被预算 / 优先级立即淘汰”，JSON 的 `added=false` 语义不变。
+- **图谱持久身份校验**：打开与 doctor 现在同时校验概念 map key == 内嵌 `concept_id`、关系 map key == `relation_id` == `(from, kind, to)` 的稳定派生 ID，并拒绝非规范空白；损坏的键 / 内嵌 ID 不再出现“列表显示一个 ID、按该 ID 操作却 NotFound”。
+- **回归 / 验证**：当前未发布分支共 **266** 项（63 单元 + 202 集成 + 1 文档），新增纠正重试、私下关系 before、valid_from 锚点、巩固锚点、图谱键校验与 CLI 淘汰文案回归。
 
 ## 0.8.0 — 2026-12-24 · 恢复隔离、安全与多 NPC 扩展
 

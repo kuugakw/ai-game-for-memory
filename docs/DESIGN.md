@@ -365,8 +365,11 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **衰减只是计算**：锚点对知识是 `last_reinforced_at.or(valid_from)`，对 Episode 是
   `last_reinforced_at.unwrap_or(event.game_time)`。`steps = max(0, floor((game_time - anchor)/stale_after))`；
   有效重要度 = `max(1, importance - steps)`（用 i128 做差防溢出）。无锚点知识不自动衰减；重要度原字段
-  从不因时间自动减少，报告只说明本次的 `effective_importance / decay_steps`。成功覆盖 / 确认 remember
-  更新文本时采用请求的生命周期元数据并把锚点重置；显式 `reinforce` 才递增强化次数。
+  从不因时间自动减少，报告只说明本次的 `effective_importance / decay_steps`。创建 / 成功覆盖采用请求的
+  显式 `last_reinforced_at`，不会把 `valid_from` 复制进去；因此从未真实强化的条目在 `update_knowledge_metadata`
+  修正 `valid_from` 后会动态改用新锚点，只有显式 `reinforce` 才把锚点固定为最近强化并递增强化次数。
+  v0.8 及更早写入的 `last_reinforced_at` 可能已被旧实现实体化为旧 `valid_from`，无法与显式初始锚点区分，
+  不自动迁移；上述动态修正只适用于升级后新写入 / 显式覆盖的条目。
 - **策略与清理**：`LifecyclePolicy { stale_after > 0, archive_at_or_below: 0..=5, archive_expired }`；
   `archive_at_or_below=0` 关闭衰减归档。`apply_memory_lifecycle(game_time, policy)` 先验证策略，再对所有
   Active / 非 pinned 条目计算：知识 `valid_until < game_time` 且允许则 `expired`（优先于衰减，即便重要度 5）；
@@ -427,11 +430,14 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   `include_archived`（默认false）。`validate` 在任何写入前执行；范围反向、空分类 / kind / scope、非法重要度、
   0 配额都返回 `InvalidInput`。
 - **扫描顺序与过滤**：`episodes.list(None)` 已是游戏时间 / 记录时间 / ID 升序；先排除 Archived（除非 opt-in），
-  再排除不满足重要度 / kind / 时间的。满足策略后，若已有任意知识的证据 `kind=="episode"` 且
+  再排除不满足重要度 / kind / 时间的。满足策略后，若已有任意知识（含 Archived，归档不因 active Episode 自动复活）的证据 `kind=="episode"` 且
   `reference==episode_id`，计 `already_linked` 并完全跳过，不占本次尝试额度。其余最多尝试 `max_items`
   条，超出计 `deferred_by_limit`；因此每次成功关联后下次会继续后面的候选，冲突或分批不会饿死批次。
 - **RememberRequest 映射**：文字 = `episode.summary`，category = policy.category，scope = policy.scope
-  或 episode.scope，importance / pinned 沿用 Episode，tags 复制，`source = "episode:<id>"`。
+  或 episode.scope，importance / pinned 沿用 Episode，tags 复制，`last_reinforced_at =
+  episode.last_reinforced_at.unwrap_or(episode.game_time)`，`source = "episode:<id>"`。因此巩固所得知识
+  会随来源 Episode 的同一游戏时间锚点衰减，而不是永久 Active；命中已有知识时仍按 remember 规则保留其原锚点。
+  若被复用的已有知识原本没有生命周期锚点（例如旧版遗留的巩固产物），补证据不会凭空赋锚点，它仍不自动衰减。
   经 `remember_from_episode` 自动补 `{kind:"episode", reference:id, at:episode.recorded_at}`。
   默认 `confirm=false`；结果 Created / Updated / Unchanged / NeedsConfirmation 分别映射为
   `ConsolidationOutcome::{Created, Updated, LinkedExisting, NeedsConfirmation}`。
@@ -475,6 +481,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   **scope OR Active 观察** 与客观事实视图。事实级角色信念用 `remember_belief` 写 holder=actor 的
   私有 Knowledge 卡。`retract_episode / correct_episode` 做事实性撤回 / 更正：旧事件不再召回、保留审计，
   Active 观察自动撤回、引用它的 Active 摘要自动失效；替代事件需要宿主重新 observe。
+  已生效更正的重试先于 replacement 的 ID 唯一性检查：目标、原因、replacement ID 与规范化稳定内容相同则
+  幂等返回原 `EpisodeCorrection`；省略 replacement ID 的重试使用既有 `superseded_by` 匹配，不再生成新 ID。
+  不同原因 / 目标 / 内容（含 importance）拒绝；GameMemory 不暴露 Episode 强化，已提交的替换内容在该层保持稳定。
 - **场景 / 意图 / 可解释召回**：`Scene` 是记忆层当前场景（名称、地点、在场角色），`set_scene` 校验参与者已注册。
   `recall_for` 用有效时间 / 回合：有 pending 时取 `pending.game_time / turn_id`，否则取 current；Character 的知识只按
   holder=actor；World 才对知识按该时间
@@ -735,7 +744,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - 0.8.0 后未发布加固：`GameMemory` 注入 poisoned Hub 后普通 / 管理 / 读档写入均拒绝且 `game/state.json`
   与 `pending_load` 不变；中断 commit 重开后的 `commit_started` 回合拒绝新 remember、反馈与新触发并最终可重试成功；
   `sha256_hex` 用空串 / `abc` 标准答案向量验证 0.11 API 迁移；clear 无清单事务壳 open 时清理。
-- 集成测试只走公共 API（196）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
+- 集成测试只走公共 API（202）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的
   provenance / 冲突闸门 / 结构化决策 / 报告与退出码；`tests/regressions.rs` 用“把目标路径换成目录”
   等可移植方式注入保存 / 删除 / 日志追加失败，验证内存回滚、staging 补偿、坏行阻断清理、UTF-8 截断恢复、
   行为 pending 在两种中断窗口后的恢复、只读 doctor、向量维度校验、摘要规范化与快照绝对时刻 / 毫秒 /

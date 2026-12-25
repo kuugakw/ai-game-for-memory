@@ -19,7 +19,7 @@
 - 同一 `(actor, episode)` 只允许一条 Active 观察：多个消息来源请合并进 `source_note`，或先撤回旧观察再新建。v0.4.0 留下的历史重复 Active 记录按固定优先级选一条（亲历 > 读到 > 听说 > 推断，再置信度、获知时间、ID），排序不再依赖 map 的偶然顺序。
 - **观察转述 / 来源链（v0.7）**：`retell_observation(RetellObservationRequest::new(source_observation_id, listener_actor_id))` 从一条 Active 观察向另一角色转述；记录 `derived_from_observation_id / hop_count / origin_actor_id`，默认 Heard、置信度每手乘 0.8，可覆盖 confidence / note / observation ID。同一 `(actor, episode)` 仍有唯一 Active 约束；来源撤回、任一祖先失活或事件更正后不能继续转述，旧事件也不能重新 `observe`。`observation_chain(id)` 按“最初观察 → 当前”返回完整链，prompt 标“转述第 N 手，根源 X”。转述不自动推断谁会说、谁相信或是否撒谎。
 - **Character 默认 Episode 只按 Active 观察可见**；World 模式才是 scope 可访问 OR 有观察。`retract_observation(id, reason)` 将该观察及其所有仍 Active 的转述后代标 Retracted、默认不再召回，仍保留审计记录；即使根已撤回，幂等重试仍会修复旧数据里遗留的 Active 后代，已经继承的转述链可继续审计。同 ID 不能复用，纠正请撤回后新建。
-- `retract_episode(id, reason)` 做事实性撤回：Episode 保留审计但从所有召回隐藏，其 Active 观察自动撤回，引用它的 Active 摘要自动失效；`correct_episode(id, replacement_request, reason)` 可同时写替代 Episode，替代事件需宿主重新 observe。`episode_corrections()` / `get_episode_correction(id)` 可查。
+- `retract_episode(id, reason)` 做事实性撤回：Episode 保留审计但从所有召回隐藏，其 Active 观察自动撤回，引用它的 Active 摘要自动失效；`correct_episode(id, replacement_request, reason)` 可同时写替代 Episode，替代事件需宿主重新 observe。`episode_corrections()` / `get_episode_correction(id)` 可查。完全相同的更正重试是幂等成功（显式或自动 replacement ID、同回合 pending 或提交后都可），不会重复缓冲替换；同目标换原因 / ID 或改替换内容则拒绝。
 - 观察只表达“谁通过什么渠道知道”，不自动判断真假、意图或嵌套信念；谎言的撤回 / 覆盖和人物是否在场仍由宿主决定。
 
 ## 2. 触发式召回、使用强度与上下文
@@ -59,7 +59,7 @@
 
 - 关系仍是 `from → to` 的有向三维态度：trust / affinity ∈ [-1,1]、fear ∈ [0,1]，钳制后校验。`set_relationship` / `adjust_relationship` / `remove_relationship` 保留原行为。
 - 想留下因果时使用 `set_relationship_with_context(request, RelationshipContext::new().reason(…).episode(…))`、`adjust_relationship_with_context`、`remove_relationship_with_context`。Episode 证据必须已提交或本回合更早缓冲且未撤回 / 更正；原方法等价于空上下文。若历史事件证据之后被撤回 / 更正，审计提示 `relationship_evidence_corrected`。
-- `RelationshipEvent { event_id, kind: Set/Adjusted/Removed, channel: Private/Public, before, after, reason, episode_id, turn, game_time }` 只追加；`remove_relationship` 真正删当前态度，但历史保留。`Relationship.last_reason` 是最新一次原因，召回 / 提示会展示；完整原因链用 `relationship_history(from, to)`。同回合连续修改按顺序记录每次 before / after，移除不存在的关系返回 false 且不写历史。
+- `RelationshipEvent { event_id, kind: Set/Adjusted/Removed, channel: Private/Public, before, after, reason, episode_id, turn, game_time }` 只追加；`remove_relationship` 真正删当前态度，但历史保留。`Relationship.last_reason` 是最新一次原因，召回 / 提示会展示；完整原因链用 `relationship_history(from, to)`。同回合连续修改按顺序记录每次 before / after，移除不存在的关系返回 false 且不写历史。只有公开立场的占位（`private_explicit=false`）首次写私下通道时 `before=None`；增量仍以中性值为起点，但不会伪造“此前有明确私下中性态度”。
 - **公开 / 私下双态度（v0.6）**：`Relationship.public_attitude / public_updated_turn / public_last_reason` 与私下 `attitude` 独立。`set_public_relationship_with_context / adjust_public_relationship_with_context / remove_public_relationship_with_context` 只改公开立场并追加 Public 通道事件，不改私下态度；改私下态度也保留公开立场。全量 remove 会按实际存在分别追加 Private / Public Removed；仅公开立场的占位不伪造私下历史。提示同时显示两种态度；不做动态社交传播或自动态度变化。
 - **阵营与声望（v0.6）**：`register_faction(id, name, members)`（管理员操作）、`adjust_faction_reputation(actor, faction, delta, reason)`（pending，范围 [-1,1]，原因必填）、`factions(member?)`、`faction_reputations(actor?, faction?)`。Character 召回包含该角色所属阵营与其自己持有的评价；不自动因事件改声望。
 - **地点图（v0.6）**：`register_location(id, name)`、`link_locations(from, to, distance)`（无向、非负整数、两端已注册）、`locations()`、`shortest_location_distance(from, to)`、`nearby_locations(from, max_distance)`（距离再 ID 排序）。不提供坐标 / 路线规划或自动切场景。

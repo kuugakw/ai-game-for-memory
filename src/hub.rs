@@ -365,44 +365,47 @@ impl MemoryHub {
 
         let meta_path = workspace.join("meta.json");
         let mut meta_to_upgrade: Option<Value> = None;
-        if meta_path.exists() {
-            let bytes = fs::read(&meta_path)?;
-            let meta: Value = serde_json::from_slice(&bytes).map_err(|err| {
-                MemoryError::Corrupt(format!("解析 {} 失败: {err}", meta_path.display()))
-            })?;
-            if meta.get("format").and_then(Value::as_str) != Some(FORMAT_NAME) {
-                return Err(MemoryError::Corrupt(format!(
-                    "{} 的 format 不是 {FORMAT_NAME}",
-                    meta_path.display()
-                )));
-            }
-            let version = meta
-                .get("schema_version")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    MemoryError::Corrupt(format!(
-                        "{} 缺少合法的整数 schema_version",
-                        meta_path.display()
-                    ))
+        match fs::read(&meta_path) {
+            Ok(bytes) => {
+                let meta: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                    MemoryError::Corrupt(format!("解析 {} 失败: {err}", meta_path.display()))
                 })?;
-            if version > SCHEMA_VERSION {
-                return Err(MemoryError::UnsupportedFormat(format!(
-                    "{} 的 schema_version={version} 高于当前支持的 {SCHEMA_VERSION}",
-                    meta_path.display()
-                )));
+                if meta.get("format").and_then(Value::as_str) != Some(FORMAT_NAME) {
+                    return Err(MemoryError::Corrupt(format!(
+                        "{} 的 format 不是 {FORMAT_NAME}",
+                        meta_path.display()
+                    )));
+                }
+                let version = meta
+                    .get("schema_version")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        MemoryError::Corrupt(format!(
+                            "{} 缺少合法的整数 schema_version",
+                            meta_path.display()
+                        ))
+                    })?;
+                if version > SCHEMA_VERSION {
+                    return Err(MemoryError::UnsupportedFormat(format!(
+                        "{} 的 schema_version={version} 高于当前支持的 {SCHEMA_VERSION}",
+                        meta_path.display()
+                    )));
+                }
+                if version < SCHEMA_VERSION {
+                    meta_to_upgrade = Some(meta);
+                }
             }
-            if version < SCHEMA_VERSION {
-                meta_to_upgrade = Some(meta);
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                util::write_json_atomic(
+                    &meta_path,
+                    &json!({
+                        "format": FORMAT_NAME,
+                        "schema_version": SCHEMA_VERSION,
+                        "created_at": util::now_timestamp(),
+                    }),
+                )?;
             }
-        } else {
-            util::write_json_atomic(
-                &meta_path,
-                &json!({
-                    "format": FORMAT_NAME,
-                    "schema_version": SCHEMA_VERSION,
-                    "created_at": util::now_timestamp(),
-                }),
-            )?;
+            Err(err) => return Err(err.into()),
         }
 
         // 必须在加载各 Store 之前完成中断的恢复 / clear_all 事务。
@@ -1259,6 +1262,7 @@ impl MemoryHub {
                 .scope(scope)
                 .importance(episode.importance)
                 .pinned(episode.pinned)
+                .last_reinforced_at(episode.last_reinforced_at.unwrap_or(episode.game_time))
                 .source(format!("episode:{}", episode.episode_id));
             for tag in episode.tags.clone() {
                 request = request.tag(tag);
@@ -1506,7 +1510,7 @@ impl MemoryHub {
         fs::create_dir_all(&tx_root)?;
         let tx_dir = loop {
             let candidate = tx_root.join(util::unique_hex(16));
-            if !candidate.exists() {
+            if !candidate.try_exists()? {
                 break candidate;
             }
         };

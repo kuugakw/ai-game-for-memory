@@ -117,12 +117,15 @@ impl ContextWindow {
             eviction_ratio,
             state: ContextState::default(),
         };
-        if window.path.exists() {
-            let bytes = fs::read(&window.path)?;
-            let state = parse_state_bytes(&bytes).map_err(|err| {
-                MemoryError::Corrupt(format!("解析 {} 失败: {err}", window.path.display()))
-            })?;
-            window.state = normalize_state(state);
+        match fs::read(&window.path) {
+            Ok(bytes) => {
+                let state = parse_state_bytes(&bytes).map_err(|err| {
+                    MemoryError::Corrupt(format!("解析 {} 失败: {err}", window.path.display()))
+                })?;
+                window.state = normalize_state(state);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         Ok(window)
     }

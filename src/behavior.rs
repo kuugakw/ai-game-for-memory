@@ -206,7 +206,7 @@ impl BehaviorStore {
             let occupied_by_other = self.behaviors.keys().any(|id| {
                 id != &behavior_id && util::path_identity(&self.file_path(id)) == identity
             });
-            if occupied_by_other || fs::symlink_metadata(&path).is_ok() {
+            if occupied_by_other || util::path_entry_exists(&path)? {
                 return Err(MemoryError::Corrupt(format!(
                     "行为文件 {} 已存在或与其它 behavior_id 哈希碰撞，拒绝覆盖",
                     path.display()

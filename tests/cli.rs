@@ -1,6 +1,6 @@
 use std::process::{Command, Output};
 
-use ai_game_for_memory::{EpisodeRequest, MemoryHub};
+use ai_game_for_memory::{Config, EpisodeRequest, MemoryHub};
 use serde_json::Value;
 
 fn agfm(args: &[&str]) -> Output {
@@ -1289,4 +1289,42 @@ fn cli_consolidate_is_idempotent_and_signals_confirmation() {
         "Alice promised to return the silver key at sunset"
     );
     assert_eq!(unchanged["evidence"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cli_context_add_distinguishes_empty_text_from_budget_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut hub =
+            MemoryHub::with_config(Config::new(dir.path()).with_context_max_tokens(70_000))
+                .unwrap();
+        assert!(hub
+            .add_to_context_with_importance(&"oversized critical detail ".repeat(40_000), "seed", 5)
+            .unwrap());
+        assert!(hub.context_info().current_tokens > 60_000);
+        hub.close().unwrap();
+    }
+    let w = dir.path().to_str().unwrap();
+    let out = agfm(&[
+        "-w",
+        w,
+        "context",
+        "add",
+        "tiny low item",
+        "--source",
+        "new",
+    ]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    let human = stdout_text(&out);
+    assert!(
+        human.contains("立即淘汰") && !human.contains("文本为空"),
+        "unexpected human output: {human}"
+    );
+
+    let out = agfm(&["-w", w, "context", "add", "", "--source", "user"]);
+    assert!(out.status.success(), "stderr={}", stderr_text(&out));
+    assert!(
+        stdout_text(&out).contains("文本为空"),
+        "empty input should retain its distinct message"
+    );
 }

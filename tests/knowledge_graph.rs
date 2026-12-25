@@ -416,3 +416,59 @@ fn corrupt_graph_is_reported_by_doctor_and_blocks_typed_load() {
         Err(MemoryError::Corrupt(_))
     ));
 }
+
+#[test]
+fn graph_entry_keys_must_match_embedded_and_derived_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut hub = MemoryHub::open(dir.path()).unwrap();
+        hub.upsert_concept(ConceptRequest::new("alice", "Alice"))
+            .unwrap();
+        hub.upsert_concept(ConceptRequest::new("key", "Key"))
+            .unwrap();
+        hub.relate_concepts(RelationRequest::new("alice", "key", "holds"))
+            .unwrap();
+        hub.close().unwrap();
+    }
+    let path = dir.path().join("relations").join("graph.json");
+    let original = fs::read_to_string(&path).unwrap();
+
+    // JSON map key 必须等于内嵌 concept_id，否则列表展示 actual、按 actual
+    // 查询 / 删除却找不到，还可能再插入一份同内嵌 ID 的节点。
+    let mut graph: serde_json::Value = serde_json::from_str(&original).unwrap();
+    let concepts = graph["concepts"].as_object_mut().unwrap();
+    let alice = concepts.remove("alice").unwrap();
+    concepts.insert("alias".into(), alice);
+    fs::write(&path, serde_json::to_vec_pretty(&graph).unwrap()).unwrap();
+    let report = diagnose_workspace(dir.path());
+    assert!(!report.healthy);
+    assert!(report
+        .issues
+        .iter()
+        .any(|issue| issue.layer == "relations" && issue.message.contains("知识概念")));
+    assert!(matches!(
+        MemoryHub::open(dir.path()),
+        Err(MemoryError::Corrupt(_))
+    ));
+
+    // map key 等于内嵌 relation_id 但仍不是 (from, kind, to) 的派生结果，
+    // 同样会让历史 / 删除 API 与列表显示不一致。
+    fs::write(&path, original.as_bytes()).unwrap();
+    let mut graph: serde_json::Value = serde_json::from_str(&original).unwrap();
+    let relations = graph["relations"].as_object_mut().unwrap();
+    let original_id = relations.keys().next().unwrap().clone();
+    let mut relation = relations.remove(&original_id).unwrap();
+    relation["relation_id"] = "rel_tampered".into();
+    relations.insert("rel_tampered".into(), relation);
+    fs::write(&path, serde_json::to_vec_pretty(&graph).unwrap()).unwrap();
+    let report = diagnose_workspace(dir.path());
+    assert!(!report.healthy);
+    assert!(report
+        .issues
+        .iter()
+        .any(|issue| issue.layer == "relations" && issue.message.contains("派生 ID")));
+    assert!(matches!(
+        MemoryHub::open(dir.path()),
+        Err(MemoryError::Corrupt(_))
+    ));
+}

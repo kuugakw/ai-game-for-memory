@@ -128,6 +128,23 @@ impl Episode {
             decay_steps(Some(self.lifecycle_anchor()), game_time, stale_after),
         )
     }
+
+    pub(crate) fn request_snapshot(&self) -> EpisodeRequest {
+        EpisodeRequest {
+            episode_id: Some(self.episode_id.clone()),
+            game_time: self.game_time,
+            summary: self.summary.clone(),
+            kind: self.kind.clone(),
+            scope: self.scope.clone(),
+            participants: self.participants.clone(),
+            location: self.location.clone(),
+            importance: self.importance,
+            pinned: self.pinned,
+            tags: self.tags.clone(),
+            source: self.source.clone(),
+            details: self.details.clone(),
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -184,6 +201,42 @@ impl EpisodeRequest {
             source: None,
             details: None,
         }
+    }
+
+    /// 按 EpisodeStore::record 的落盘规则规范化字段（ID 只 trim，不自动生成），
+    /// 供纠正重试比较原始请求是否相同。
+    pub(crate) fn normalized_for_equality(&self) -> Result<Self> {
+        let episode_id = match &self.episode_id {
+            Some(id) => {
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(MemoryError::InvalidInput(
+                        "episode_id 必须为非空字符串".into(),
+                    ));
+                }
+                Some(id.to_string())
+            }
+            None => None,
+        };
+        if !(MIN_EPISODE_IMPORTANCE..=MAX_EPISODE_IMPORTANCE).contains(&self.importance) {
+            return Err(MemoryError::InvalidInput(format!(
+                "importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
+            )));
+        }
+        Ok(Self {
+            episode_id,
+            game_time: self.game_time,
+            summary: required_trimmed(&self.summary, "summary")?,
+            kind: required_trimmed(&self.kind, "kind")?,
+            scope: required_trimmed(&self.scope, "scope")?,
+            participants: normalized_list(self.participants.clone(), "participant")?,
+            location: normalized_optional(self.location.clone(), "location")?,
+            importance: self.importance,
+            pinned: self.pinned,
+            tags: normalized_list(self.tags.clone(), "tag")?,
+            source: normalized_optional(self.source.clone(), "source")?,
+            details: self.details.clone(),
+        })
     }
 
     /// 指定显式事件 ID。ID 已存在或对应损坏文件时，`record_episode` 会拒绝覆盖。
@@ -449,11 +502,13 @@ impl EpisodeStore {
         Ok(())
     }
 
-    fn next_episode_id(&self) -> String {
+    fn next_episode_id(&self) -> Result<String> {
         loop {
             let candidate = format!("ep_{}", util::unique_hex(16));
-            if !self.episodes.contains_key(&candidate) && !self.episode_path(&candidate).exists() {
-                return candidate;
+            if !self.episodes.contains_key(&candidate)
+                && !self.episode_path(&candidate).try_exists()?
+            {
+                return Ok(candidate);
             }
         }
     }
@@ -538,7 +593,7 @@ impl EpisodeStore {
                 }
                 id
             }
-            None => self.next_episode_id(),
+            None => self.next_episode_id()?,
         };
 
         let path = self.episode_path(&episode_id);

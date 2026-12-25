@@ -1534,7 +1534,12 @@ impl GameMemory {
         let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
         let existing = self.effective_relationship(&pending, &key);
-        let before = existing.as_ref().map(|item| item.attitude);
+        // 仅公开立场的占位 attitude 是默认中性值，并非曾经明确设置的私下态度；
+        // 首次写私下通道时 before 必须为 None，不能伪造一段中性历史。
+        let before = existing
+            .as_ref()
+            .filter(|item| item.private_explicit)
+            .map(|item| item.attitude);
         let event_id = self.next_relationship_event_id(&pending);
         let relationship = Relationship {
             from: from.clone(),
@@ -1604,8 +1609,15 @@ impl GameMemory {
         let (reason, episode_id) = self.normalize_relationship_context(context)?;
         let key = format!("{from}\n{to}");
         let existing = self.effective_relationship(&pending, &key);
-        let before = existing.as_ref().map(|item| item.attitude);
-        let current = before.unwrap_or_default();
+        let before = existing
+            .as_ref()
+            .filter(|item| item.private_explicit)
+            .map(|item| item.attitude);
+        // 增量仍从中性起算；但历史 before 只在私下态度曾经明确存在时记录。
+        let current = existing
+            .as_ref()
+            .map(|item| item.attitude)
+            .unwrap_or_default();
         let attitude = Attitude {
             trust: (current.trust + delta.trust).clamp(-1.0, 1.0),
             affinity: (current.affinity + delta.affinity).clamp(-1.0, 1.0),

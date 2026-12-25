@@ -141,7 +141,7 @@ impl SnapshotStore {
         );
         let mut snapshot_id = base_id.clone();
         let mut suffix = 1u32;
-        while self.path_for(&snapshot_id).exists() {
+        while self.path_for(&snapshot_id).try_exists()? {
             suffix += 1;
             snapshot_id = format!("{base_id}_{suffix}");
         }
@@ -171,10 +171,11 @@ impl SnapshotStore {
             return Ok(None);
         }
         let path = self.path_for(snapshot_id);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&path)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
         match serde_json::from_slice::<Snapshot>(&bytes) {
             Ok(snapshot) => Ok(Some(snapshot)),
             Err(err) => Err(MemoryError::Corrupt(format!(
@@ -189,7 +190,7 @@ impl SnapshotStore {
         if id_or_name.is_empty() {
             return Ok(None);
         }
-        if is_safe_snapshot_id(id_or_name) && self.path_for(id_or_name).exists() {
+        if is_safe_snapshot_id(id_or_name) && self.path_for(id_or_name).try_exists()? {
             return Ok(Some(id_or_name.to_string()));
         }
         let ids = self.ids()?;

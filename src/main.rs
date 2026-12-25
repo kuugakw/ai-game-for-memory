@@ -1682,8 +1682,10 @@ fn run(cli: Cli) -> CliResult {
                 }
                 if added {
                     println!("已加入上下文。");
-                } else {
+                } else if text.is_empty() {
                     println!("文本为空，未写入。");
+                } else {
+                    println!("新条目因上下文预算与优先级被立即淘汰，未保留。");
                 }
                 let info = hub.context_info();
                 println!(

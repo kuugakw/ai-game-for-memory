@@ -1002,7 +1002,7 @@ impl KnowledgeStore {
             .keys()
             .any(|id| id != &doc.doc_id && util::path_identity(&self.doc_path(id)) == identity);
         let occupied_on_disk =
-            fs::symlink_metadata(&path).is_ok() && !self.docs.contains_key(&doc.doc_id);
+            !self.docs.contains_key(&doc.doc_id) && util::path_entry_exists(&path)?;
         if self.protected_paths.contains(&identity) || occupied_by_other || occupied_on_disk {
             return Err(MemoryError::Corrupt(format!(
                 "知识文件 {} 已被其它文档占用或无法作为正常文档加载（JSON 损坏、doc_id / 文件名不匹配或重复、文件名哈希碰撞）；拒绝覆盖，请先体检并备份后手动修复或清理",
@@ -1092,7 +1092,7 @@ impl KnowledgeStore {
                 let occupied_by_other = self.docs.keys().any(|other_id| {
                     other_id != id && util::path_identity(&self.doc_path(other_id)) == identity
                 });
-                let occupied_on_disk = fs::symlink_metadata(&path).is_ok();
+                let occupied_on_disk = util::path_entry_exists(&path)?;
                 if self.protected_paths.contains(&identity) || occupied_by_other || occupied_on_disk
                 {
                     return Err(MemoryError::Corrupt(format!(
@@ -1300,7 +1300,10 @@ impl KnowledgeStore {
             pinned: req.pinned,
             status: LifecycleStatus::Active,
             reinforcement_count: 0,
-            last_reinforced_at: req.last_reinforced_at.or(valid_from),
+            // `valid_from` 是有效期起点，不是一次真实强化；不把它复制成
+            // last_reinforced_at，否则之后修正 valid_from 时衰减时钟仍停在
+            // 旧值。lifecycle_anchor() 会在未真实强化时动态回退到 valid_from。
+            last_reinforced_at: req.last_reinforced_at,
             source,
             provenance: req.provenance,
             verified: req.verified,
@@ -2229,7 +2232,7 @@ fn updated_doc(
     doc.pinned = req.pinned;
     doc.status = LifecycleStatus::Active;
     doc.reinforcement_count = 0;
-    doc.last_reinforced_at = req.last_reinforced_at.or(valid_from);
+    doc.last_reinforced_at = req.last_reinforced_at;
     doc.source = source.to_string();
     doc.provenance = req.provenance;
     doc.verified = req.verified;

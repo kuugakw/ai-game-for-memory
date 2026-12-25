@@ -1,10 +1,11 @@
 use std::fs;
 
 use ai_game_for_memory::{
-    ActorForgettingPolicy, CommitmentKind, CommitmentRequest, CommitmentStatus, EpisodeRequest,
-    GameMemory, ObservationChannel, ObservationRequest, ObservationStatus, RecallOptions,
-    RecallSource, RelationshipContext, RelationshipRequest, RetellObservationRequest,
-    StorySummaryKind, StorySummaryRequest, StorySummaryStatus,
+    ActorForgettingPolicy, AttitudeDelta, CommitmentKind, CommitmentRequest, CommitmentStatus,
+    EpisodeRequest, GameMemory, ObservationChannel, ObservationRequest, ObservationStatus,
+    RecallOptions, RecallSource, RelationshipChannel, RelationshipContext, RelationshipEventKind,
+    RelationshipRequest, RetellObservationRequest, StorySummaryKind, StorySummaryRequest,
+    StorySummaryStatus,
 };
 use serde_json::{json, Value};
 
@@ -834,4 +835,136 @@ fn location_distance_overflow_is_an_error_not_silent_unreachability() {
         game.nearby_locations("a", i64::MAX).unwrap(),
         vec![("b".to_string(), i64::MAX)]
     );
+}
+
+#[test]
+fn identical_correct_episode_retry_is_idempotent_with_explicit_and_generated_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.record_episode(EpisodeRequest::new(10, "original").episode_id("ev_original"))
+        .unwrap();
+    let replacement = EpisodeRequest::new(10, "corrected").episode_id("ev_replacement");
+    let first = game
+        .correct_episode("ev_original", replacement.clone(), "fix record")
+        .unwrap();
+    assert_eq!(first.superseded_by.as_deref(), Some("ev_replacement"));
+    assert_eq!(game.pending_turn_info().unwrap().memory_operations, 2);
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(game.workspace().join("game/state.json")).unwrap())
+            .unwrap();
+    assert!(
+        persisted["pending"]["episode_corrections"]["ev_original"].is_object(),
+        "pending correction was not persisted: {persisted}"
+    );
+    let mut changed_importance = replacement.clone();
+    changed_importance.importance = 5;
+    assert!(matches!(
+        game.correct_episode("ev_original", changed_importance, "fix record"),
+        Err(ai_game_for_memory::MemoryError::InvalidInput(message))
+            if message.contains("不同的更正替换内容")
+    ));
+    assert_eq!(game.pending_turn_info().unwrap().memory_operations, 2);
+    let retried = game
+        .correct_episode("ev_original", replacement.clone(), "fix record")
+        .unwrap();
+    assert_eq!(retried, first);
+    assert_eq!(game.pending_turn_info().unwrap().memory_operations, 2);
+    let committed = game.commit_turn().unwrap();
+    assert_eq!(committed.memory.len(), 2);
+
+    game.begin_turn(20).unwrap();
+    let after_commit = game
+        .correct_episode("ev_original", replacement, "fix record")
+        .unwrap();
+    assert_eq!(after_commit, first);
+    assert_eq!(game.pending_turn_info().unwrap().memory_operations, 0);
+
+    let auto_dir = tempfile::tempdir().unwrap();
+    let mut auto = open_game(&auto_dir);
+    auto.begin_turn(10).unwrap();
+    auto.record_episode(EpisodeRequest::new(10, "original auto").episode_id("ev_auto_original"))
+        .unwrap();
+    let automatic = EpisodeRequest::new(10, "corrected auto");
+    let first_auto = auto
+        .correct_episode("ev_auto_original", automatic.clone(), "auto fix")
+        .unwrap();
+    let generated = first_auto.superseded_by.clone().unwrap();
+    assert!(generated.starts_with("ep_"));
+    assert_eq!(
+        auto.correct_episode("ev_auto_original", automatic.clone(), "auto fix")
+            .unwrap(),
+        first_auto
+    );
+    assert_eq!(auto.pending_turn_info().unwrap().memory_operations, 2);
+    let committed_auto = auto.commit_turn().unwrap();
+    assert_eq!(committed_auto.memory.len(), 2);
+    auto.begin_turn(20).unwrap();
+    assert_eq!(
+        auto.correct_episode("ev_auto_original", automatic, "auto fix")
+            .unwrap(),
+        first_auto
+    );
+}
+
+#[test]
+fn public_only_placeholder_first_private_change_has_no_private_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(&dir);
+    game.begin_turn(10).unwrap();
+    game.set_public_relationship_with_context(
+        RelationshipRequest::new("alice", "bob").trust(0.8),
+        RelationshipContext::new().reason("public stance"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+    let placeholder = game
+        .relationships(Some("alice"))
+        .into_iter()
+        .find(|relationship| relationship.to == "bob")
+        .unwrap();
+    assert!(!placeholder.private_explicit);
+    assert_eq!(placeholder.attitude, Default::default());
+
+    game.begin_turn(20).unwrap();
+    game.set_relationship_with_context(
+        RelationshipRequest::new("alice", "bob").trust(0.2),
+        RelationshipContext::new().reason("first private stance"),
+    )
+    .unwrap();
+    game.set_public_relationship_with_context(
+        RelationshipRequest::new("alice", "carol").trust(0.4),
+        RelationshipContext::new().reason("public carol"),
+    )
+    .unwrap();
+    game.adjust_relationship_with_context(
+        "alice",
+        "carol",
+        AttitudeDelta::new(0.1, 0.0, 0.0),
+        RelationshipContext::new().reason("first private adjustment"),
+    )
+    .unwrap();
+    game.commit_turn().unwrap();
+
+    let history = game.relationship_history(Some("alice"), None);
+    let bob_private = history
+        .iter()
+        .find(|event| {
+            event.to == "bob"
+                && event.channel == RelationshipChannel::Private
+                && event.kind == RelationshipEventKind::Set
+        })
+        .unwrap();
+    assert!(bob_private.before.is_none());
+    assert_eq!(bob_private.after.unwrap().trust, 0.2);
+    let carol_private = history
+        .iter()
+        .find(|event| {
+            event.to == "carol"
+                && event.channel == RelationshipChannel::Private
+                && event.kind == RelationshipEventKind::Adjusted
+        })
+        .unwrap();
+    assert!(carol_private.before.is_none());
+    assert_eq!(carol_private.after.unwrap().trust, 0.1);
 }

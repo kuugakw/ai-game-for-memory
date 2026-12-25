@@ -289,3 +289,37 @@ fn max_items_makes_batches_progress_and_archived_is_opt_in() {
     assert_eq!(report.items[0].episode_id, "ep_old_archived");
     assert_eq!(archived_hub.list_knowledge(None).len(), 2);
 }
+
+#[test]
+fn consolidated_knowledge_inherits_the_episode_decay_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = MemoryHub::open(dir.path()).unwrap();
+    record(
+        &mut hub,
+        "ep_anchor",
+        0,
+        "event",
+        5,
+        "An old oath anchors the northern gate",
+    );
+    let report = hub
+        .consolidate_episodes(&ConsolidationPolicy::new("episode_summary").min_importance(5))
+        .unwrap();
+    assert_eq!(report.created, 1);
+    let doc_id = report.items[0].doc_id.as_deref().unwrap();
+    let doc = hub.get_knowledge(doc_id).unwrap();
+    assert_eq!(doc.last_reinforced_at, Some(0));
+    assert_eq!(doc.lifecycle_anchor(), Some(0));
+
+    let lifecycle = hub
+        .apply_memory_lifecycle(50, LifecyclePolicy::new(10).archive_at_or_below(1))
+        .unwrap();
+    assert!(lifecycle
+        .archived_knowledge
+        .iter()
+        .any(|item| item.id == doc_id && item.decay_steps == 5));
+    assert_eq!(
+        hub.get_knowledge(doc_id).unwrap().status,
+        LifecycleStatus::Archived
+    );
+}

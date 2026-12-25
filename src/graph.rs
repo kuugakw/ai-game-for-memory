@@ -392,21 +392,11 @@ impl GraphStore {
                         store.path.display()
                     )));
                 }
-                for relation in graph.relations.values() {
-                    validate_relation(
-                        &relation.from,
-                        &relation.to,
-                        &relation.kind,
-                        relation.weight,
-                    )?;
-                    if !graph.concepts.contains_key(&relation.from)
-                        || !graph.concepts.contains_key(&relation.to)
-                    {
-                        return Err(MemoryError::Corrupt(format!(
-                            "关系 {} 引用了不存在的概念",
-                            relation.relation_id
-                        )));
-                    }
+                for (id, concept) in &graph.concepts {
+                    validate_concept_entry(id, concept)?;
+                }
+                for (key, relation) in &graph.relations {
+                    validate_relation_entry(key, relation, &graph.concepts)?;
                 }
                 store.concepts = graph.concepts;
                 store.relations = graph.relations;
@@ -743,6 +733,50 @@ fn relation_id(from: &str, kind: &str, to: &str) -> String {
     format!("rel_{}", &digest[..24])
 }
 
+fn validate_concept_entry(key: &str, concept: &Concept) -> Result<()> {
+    if key.trim().is_empty()
+        || key != key.trim()
+        || key != concept.concept_id
+        || concept.name.trim().is_empty()
+    {
+        return Err(MemoryError::Corrupt(format!(
+            "知识概念 `{key}` 的键 / 内嵌 concept_id / 名称不一致或为空"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relation_entry(
+    key: &str,
+    relation: &Relation,
+    concepts: &BTreeMap<String, Concept>,
+) -> Result<()> {
+    let canonical_id = relation_id(&relation.from, &relation.kind, &relation.to);
+    if relation.from.trim() != relation.from
+        || relation.to.trim() != relation.to
+        || relation.kind.trim() != relation.kind
+        || key != relation.relation_id
+        || key != canonical_id
+    {
+        return Err(MemoryError::Corrupt(format!(
+            "知识关系 `{key}` 的键 / 内嵌 relation_id / (from, kind, to) 派生 ID 不一致"
+        )));
+    }
+    validate_relation(
+        &relation.from,
+        &relation.to,
+        &relation.kind,
+        relation.weight,
+    )
+    .map_err(|err| MemoryError::Corrupt(format!("知识关系 `{key}` 无效: {err}")))?;
+    if !concepts.contains_key(&relation.from) || !concepts.contains_key(&relation.to) {
+        return Err(MemoryError::Corrupt(format!(
+            "关系 {key} 引用了不存在的概念"
+        )));
+    }
+    Ok(())
+}
+
 fn seed_match_score(
     concept: &Concept,
     query_canonical: &str,
@@ -801,32 +835,14 @@ pub(crate) fn diagnose(root: &Path) -> (usize, Vec<(PathBuf, String)>) {
     if graph.format != GRAPH_FORMAT || graph.version != GRAPH_VERSION {
         issues.push((path.clone(), "知识关系图格式或版本不匹配".to_string()));
     }
-    if graph.concepts.iter().any(|(id, concept)| {
-        id.trim().is_empty() || id != &concept.concept_id || concept.name.trim().is_empty()
-    }) {
-        issues.push((
-            path.clone(),
-            "知识关系图含空 ID / 空名称或不一致的 concept_id".to_string(),
-        ));
+    for (id, concept) in &graph.concepts {
+        if let Err(problem) = validate_concept_entry(id, concept) {
+            issues.push((path.clone(), problem.to_string()));
+        }
     }
-    for relation in graph.relations.values() {
-        let relation_problem = validate_relation(
-            &relation.from,
-            &relation.to,
-            &relation.kind,
-            relation.weight,
-        )
-        .err()
-        .or_else(|| {
-            (!graph.concepts.contains_key(&relation.from)
-                || !graph.concepts.contains_key(&relation.to))
-            .then_some(MemoryError::Corrupt("关系引用不存在的概念".into()))
-        });
-        if let Some(problem) = relation_problem {
-            issues.push((
-                path.clone(),
-                format!("关系 {} 无效: {problem}", relation.relation_id),
-            ));
+    for (key, relation) in &graph.relations {
+        if let Err(problem) = validate_relation_entry(key, relation, &graph.concepts) {
+            issues.push((path.clone(), problem.to_string()));
         }
     }
     (1, issues)

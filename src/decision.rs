@@ -277,7 +277,7 @@ impl DecisionStore {
             let candidate_path = self
                 .reviews_dir
                 .join(format!("{}.json", util::safe_stem(&candidate, "decision")));
-            if !candidate_path.exists() {
+            if !candidate_path.try_exists()? {
                 break candidate;
             }
         };

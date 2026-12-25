@@ -188,16 +188,29 @@ pub(crate) fn has_json_extension(path: &Path) -> bool {
 
 /// 读取 JSON 文件；文件不存在时返回 `Ok(None)`。
 pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let bytes = fs::read(path)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     match serde_json::from_slice(&bytes) {
         Ok(value) => Ok(Some(value)),
         Err(err) => Err(MemoryError::Corrupt(format!(
             "解析 {} 失败: {err}",
             path.display()
         ))),
+    }
+}
+
+/// 判断目录项是否存在（不跟随符号链接）；只有 NotFound 才返回 `false`。
+///
+/// 不能把 `symlink_metadata(...).is_ok()` 当作存在性检查：权限 / 共享冲突等
+/// 元数据错误也会变成 `false`，随后原子改名可能覆盖已有记录。
+pub(crate) fn path_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }
 
