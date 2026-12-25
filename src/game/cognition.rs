@@ -2,6 +2,7 @@
 
 use super::overlay;
 use super::*;
+use crate::episode::Episode;
 
 struct NormalizedSummary {
     title: String,
@@ -2489,14 +2490,14 @@ impl GameMemory {
     ///
     /// 同一键但正文 / 来源 / 父事件 / 序号不同会返回 `InvalidInput`。父事件必须已提交或
     /// 在本回合更早通过该入口 / `record_episode` 缓冲，形成明确因果链。
-    pub fn ingest_event(&mut self, request: EventIngestRequest) -> Result<EventIngestResult> {
+    pub fn ingest_event(&mut self, mut request: EventIngestRequest) -> Result<EventIngestResult> {
         let key = request.idempotency_key.trim().to_string();
         if key.is_empty() || key.len() > 512 {
             return Err(MemoryError::InvalidInput(
                 "idempotency_key 必须为 1~512 字节的非空字符串".into(),
             ));
         }
-        let payload_sha256 = util::sha256_hex(serde_json::to_vec(&request.episode)?);
+        let raw_payload_sha256 = util::sha256_hex(serde_json::to_vec(&request.episode)?);
         let source_event_id = match request.source_event_id.as_deref().map(str::trim) {
             Some("") => {
                 return Err(MemoryError::InvalidInput(
@@ -2522,11 +2523,39 @@ impl GameMemory {
             }
             parent_event_ids.push(parent.to_string());
         }
+        let inline_causes: Vec<String> = request
+            .episode
+            .caused_by
+            .iter()
+            .map(|value| value.trim().to_string())
+            .collect();
+        let effective_causes = if parent_event_ids.is_empty() {
+            inline_causes.clone()
+        } else if inline_causes.is_empty() || inline_causes == parent_event_ids {
+            parent_event_ids.clone()
+        } else {
+            return Err(MemoryError::InvalidInput(
+                "Episode.caused_by 与 parent_event_ids 同时提供时必须完全一致；拒绝记录含糊的因果边"
+                    .into(),
+            ));
+        };
+        let mut canonical_episode = request.episode.clone();
+        canonical_episode.caused_by = effective_causes.clone();
+        let payload_sha256 = util::sha256_hex(serde_json::to_vec(&canonical_episode)?);
+        // v0.8.1 只通过 parent_event_ids 传边，原始 Episode 不带 caused_by。升级后
+        // 调用方改用推荐的内联字段时，应仍能重放同一有效正文；只额外接受“仅移除
+        // 内联 causes 后”的旧哈希，并仍由下方的有效父列表相等比较约束语义。
+        let mut legacy_episode = request.episode.clone();
+        legacy_episode.caused_by.clear();
+        let legacy_payload_sha256 = util::sha256_hex(serde_json::to_vec(&legacy_episode)?);
         let existing = self.effective_receipts();
         if let Some(receipt) = existing.get(&key) {
-            if receipt.payload_sha256 != payload_sha256
+            let payload_matches = receipt.payload_sha256 == payload_sha256
+                || receipt.payload_sha256 == raw_payload_sha256
+                || receipt.payload_sha256 == legacy_payload_sha256;
+            if !payload_matches
                 || receipt.source_event_id != source_event_id
-                || receipt.parent_event_ids != parent_event_ids
+                || receipt.parent_event_ids != effective_causes
                 || receipt.sequence != request.sequence
             {
                 return Err(MemoryError::InvalidInput(format!(
@@ -2541,15 +2570,16 @@ impl GameMemory {
         let pending = self.pending_turn_for_mutation()?.clone();
         let turn = pending.turn_id;
         let now = pending.game_time;
-        for parent in &parent_event_ids {
+        for parent in &effective_causes {
             self.require_pending_episode(parent)?;
         }
+        request.episode.caused_by = effective_causes.clone();
         let episode = self.prepare_episode_request(request.episode)?;
         let episode_id = episode
             .episode_id
             .clone()
             .ok_or_else(|| MemoryError::Corrupt("准备 Episode 后缺少 ID".into()))?;
-        if parent_event_ids.iter().any(|parent| parent == &episode_id) {
+        if effective_causes.iter().any(|parent| parent == &episode_id) {
             return Err(MemoryError::InvalidInput(
                 "事件不能把自己列为因果父事件".into(),
             ));
@@ -2558,7 +2588,7 @@ impl GameMemory {
             idempotency_key: key.clone(),
             episode_id,
             source_event_id,
-            parent_event_ids,
+            parent_event_ids: effective_causes,
             sequence: request.sequence,
             payload_sha256,
             ingested_turn: turn,
@@ -2595,6 +2625,134 @@ impl GameMemory {
             .event_receipts
             .values()
             .find(|receipt| receipt.episode_id == episode_id.trim())
+    }
+
+    /// 旧版本把因果父 ID 只记在 EventReceipt；新 Episode 才内建 `caused_by`。
+    /// 读取投影时对缺少内建边的旧事件回退到回执，绝不因升级把旧因果图读丢。
+    pub(super) fn episode_causes_with_receipts(
+        episode: &Episode,
+        receipts: &BTreeMap<String, EventReceipt>,
+    ) -> Vec<String> {
+        if !episode.caused_by.is_empty() {
+            return episode.caused_by.clone();
+        }
+        receipts
+            .values()
+            .find(|receipt| receipt.episode_id == episode.episode_id)
+            .map(|receipt| receipt.parent_event_ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// 查询一条事件的直接前置与直接结果；包含已提交及本回合有效缓冲的事件。
+    ///
+    /// 这是对显式 `Episode.caused_by` 边的只读邻接查询，不解析摘要、不推断未声明原因，
+    /// 也不做传递闭包。结果可能包含已归档、已撤回或已更正而保留的历史事件；因果记录
+    /// 不是“这些原因都真实成立”的证明。`NotFound` 表示已提交和缓冲视图都没有该 ID。
+    pub fn episode_causality(&self, episode_id: &str) -> Result<EpisodeCausality> {
+        let episode_id = episode_id.trim();
+        if episode_id.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "episode_id 必须为非空字符串".into(),
+            ));
+        }
+        let receipts = self.effective_receipts();
+        let pending_causes = self.state.pending.as_ref().and_then(|pending| {
+            pending
+                .memory_ops
+                .iter()
+                .rev()
+                .find_map(|operation| match operation {
+                    PendingMemoryOp::RecordEpisode { request }
+                        if request.episode_id.as_deref() == Some(episode_id) =>
+                    {
+                        Some(request.caused_by.clone())
+                    }
+                    _ => None,
+                })
+        });
+        let hub_episode = self.hub.get_episode(episode_id);
+        if pending_causes.is_none() && hub_episode.is_none() {
+            return Err(MemoryError::NotFound(format!(
+                "Episode `{episode_id}` 不存在"
+            )));
+        }
+        let causes =
+            if let Some(causes) = pending_causes.as_ref().filter(|causes| !causes.is_empty()) {
+                causes.clone()
+            } else if pending_causes.is_some() {
+                // 只有当前 pending 回执能补它的旧形状父边；已删除旧事件的已提交回执
+                // 不能让同名的新 pending 事件继承不存在历史。
+                self.state
+                    .pending
+                    .as_ref()
+                    .and_then(|pending| {
+                        pending
+                            .event_receipts
+                            .values()
+                            .find(|receipt| receipt.episode_id == episode_id)
+                    })
+                    .map(|receipt| receipt.parent_event_ids.clone())
+                    .unwrap_or_default()
+            } else {
+                Self::episode_causes_with_receipts(
+                    hub_episode.expect("已确认已提交 Episode 存在"),
+                    &self.state.current.event_receipts,
+                )
+            };
+        let mut outcomes = BTreeSet::new();
+        if let Some(pending) = &self.state.pending {
+            for operation in &pending.memory_ops {
+                if let PendingMemoryOp::RecordEpisode { request } = operation {
+                    if request.caused_by.iter().any(|cause| cause == episode_id) {
+                        if let Some(outcome_id) = request.episode_id.as_deref() {
+                            if outcome_id != episode_id {
+                                outcomes.insert(outcome_id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 旧版 pending 的父边只在回执里，尚未提交也必须能在当前因果视图中读到。
+        for receipt in receipts.values() {
+            if receipt
+                .parent_event_ids
+                .iter()
+                .any(|cause| cause == episode_id)
+                && receipt.episode_id != episode_id
+            {
+                outcomes.insert(receipt.episode_id.clone());
+            }
+        }
+        for episode in self.hub.list_episodes(None) {
+            // 旧事件可能没有内建边，但接收它的已提交回执仍保存了父事件。
+            let causes =
+                Self::episode_causes_with_receipts(&episode, &self.state.current.event_receipts);
+            if causes.iter().any(|cause| cause == episode_id) && episode.episode_id != episode_id {
+                outcomes.insert(episode.episode_id.clone());
+            }
+        }
+        // 删除 Episode 不会删除历史回执；回执只能补现有事件 / 当前 pending 的边，
+        // 不能把已经不存在的 Episode ID 重新列为结果。
+        let pending_episode_ids: BTreeSet<&str> = self
+            .state
+            .pending
+            .iter()
+            .flat_map(|pending| pending.memory_ops.iter())
+            .filter_map(|operation| match operation {
+                PendingMemoryOp::RecordEpisode { request } => request.episode_id.as_deref(),
+                PendingMemoryOp::Remember { .. } => None,
+            })
+            .collect();
+        outcomes.retain(|outcome_id| {
+            pending_episode_ids.contains(outcome_id.as_str())
+                || self.hub.get_episode(outcome_id).is_some()
+        });
+        Ok(EpisodeCausality {
+            episode_id: episode_id.to_string(),
+            cause_episode_ids: causes,
+            outcome_episode_ids: outcomes.into_iter().collect(),
+        })
     }
 
     // ------------------------------------------------------------------

@@ -2004,6 +2004,17 @@ pub struct EventIngestResult {
     pub replayed: bool,
 }
 
+/// 一条事件的直接因果邻接；只含显式记录的边，不推断、不做传递闭包。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeCausality {
+    /// 查询的事件 ID。
+    pub episode_id: String,
+    /// 本事件显式声明的直接前置事件 ID。
+    pub cause_episode_ids: Vec<String>,
+    /// 其他已保留或本回合缓冲事件中，显式把本事件列为前置的事件 ID。
+    pub outcome_episode_ids: Vec<String>,
+}
+
 /// 持久化的游戏层快照（不含保存槽与未提交 / 恢复意图）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct GameSnapshot {

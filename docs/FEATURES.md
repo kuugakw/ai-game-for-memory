@@ -241,12 +241,13 @@ hub.remember_from_episode(
 - **字段**：`game_time`、`summary` 必填；`kind` 默认 `event`、`scope` 默认 `world`、
   `importance` 默认 3 且只接受 `1..=5`；可选 `participants / location / tags / source / details`；
   `recorded_at` 是实际保存时间，与游戏内时间分开。`participants` / `tags` 会 trim 并在规范化后去重。
+- **未发布的结构化事件扩展**：可选 `participant_roles` 用 `EpisodeRole::{Actor, Patient, Target, Beneficiary, Witness}` 标注“谁担任什么角色”，`.role(participant, role)` 自动并入普通参与者；可选 `caused_by` 保存直接前置 Episode ID，游戏层写入要求已存在或本回合更早缓冲，拒绝空 / 重复 / 自引用 / 未知前置。`EpisodeSearchOptions::role(participant, role)` 做精确角色过滤，命中与 `recall_for` 原样携带字段。`GameMemory::episode_causality` 返回直接前置与反向结果（含 pending；旧版仅有回执父边时读时回退，不改写旧事件文件）。这些字段缺省为空、旧 Episode 兼容，不参与 BM25 加分，不做因果推断 / 传递闭包。
 - **记录**：`record_episode` 原子写 `episodes/<stem>_<hash>.json`，成功后才进入索引；默认 ID
   `ep_<16hex>`，也可传 `episode_id`。事件只追加，重复显式 ID 返回 `InvalidInput`；
   若目标文件存在但加载失败，返回 `Corrupt` 拒绝覆盖，保留取证机会。
 - **检索**：`search_episodes(query, &EpisodeSearchOptions::default())` 支持 `top_k`、`scope`、
   必须全部出席的 `participant` 或 `participants([..])`、`location`、`kind`、
-  `game_time_range(from, to)`（闭区间）和 `min_importance`。作用域、参与者、地点、类型按
+  `game_time_range(from, to)`（闭区间）、`min_importance` 与可选 `role(participant, role)`。作用域、参与者、地点、类型按
   NFKC + 小写 + 压缩空白比较；地点 / 类型 / 作用域是“存在且相等”才通过。
 - **BM25 与排序**：在 `summary + kind + participants + location + tags` 上做本地词面检索，
   `k1=1.2, b=0.2`，没有共同 token 返回空；同分按重要度、游戏时间、保存时间、ID。

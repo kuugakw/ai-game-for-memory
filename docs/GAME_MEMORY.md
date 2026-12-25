@@ -100,3 +100,11 @@ save_game_bundle / load_game_bundle
 ```
 
 触发召回与使用强度、到期提醒均由宿主在适合的游戏时刻调用；没有后台线程、自动 LLM 摘要、自动事实抽取、自动谎言识别或自动违约判定。边界与后续方向见 [已知限制](LIMITATIONS.md)。
+
+## 9. 结构化事件角色与直接因果（未发布）
+
+- `EpisodeRole::{Actor, Patient, Target, Beneficiary, Witness}` + `EpisodeParticipantRole { participant, role }` 保存“谁在事件中担任什么角色”。用 `EpisodeRequest::role("alice", EpisodeRole::Actor)` 追加，指派者自动并入普通 `participants`；角色、参与者都是宿主显式给的结构化标签，库不从摘要或模型输出猜角色，首尾空白 / 同参与者同角色的重复会规范化。`Episode.participant_roles` / `EpisodeRequest.participant_roles` 缺省为空，旧 Episode 与旧 pending EpisodeRequest JSON 都因 serde 默认 / 空值跳过而可直接打开并保持旧幂等哈希，不需要迁移脚本。因旧二进制会忽略这些新持久字段，未发布 Hub `SCHEMA_VERSION` 从 2 升为 **3**，v1 / v2 自动写回 v3，旧二进制拒绝 v3。
+- `Episode.caused_by: Vec<String>` 保存**直接前置事件 ID**，用 `EpisodeRequest::caused_by("ev_fire")` 追加。`GameMemory::record_episode` / `ingest_event` 要求每个前置已提交或在本回合更早缓冲，拒绝空 ID、重复、自引用和未知 / 未来前置；失败发生在写入 pending 前。底层 `EpisodeStore::record` 只校验形状与自引用，不强制引用存在，游戏层才拥有时间线与 pending 的完整性约束。边是宿主声明，不是因果推断或真实性证明，也不做传递闭包。
+- `EventIngestRequest.parent_event_ids` 继续兼容：只给旧字段时自动回填 Episode 的 `caused_by`，只在 `EpisodeRequest.caused_by` 提供时同时写进回执 `parent_event_ids`；两边都提供必须一致，含糊时返回 `InvalidInput`。同幂等键校验来源 / 有效父事件 / 序号，并把正文哈希绑定到回填后的有效正文；为兼容 v0.8.1 旧回执，额外接受“只移除内联 causes”或“回填 causes”后哈希相符且有效父列表一致的旧形状。因此同一有效正文可从旧 parent-only / 新 inline-only / 双给形状互相重放，其他正文或原因变化仍拒绝，且不新增 Episode。
+- `GameMemory::episode_causality(id) -> Result<EpisodeCausality>` 返回 `cause_episode_ids`（内建直接前置）和 `outcome_episode_ids`（其他已保留事件中直接声明本事件为前置的 ID，按 ID 排序）。查询含当前 pending 视图；结果可能含已归档 / 撤回 / 更正的保留历史，不能把“图里有边”当成真实发生或应继续采信。空 / 未知 ID 分别 `InvalidInput / NotFound`。v0.8.1 旧已提交或旧 pending 事件没有内建 `caused_by` 时，读查询、pending 邻接与 `recall_for` 从仍保存的 `EventReceipt.parent_event_ids` 回退投影，不重写旧事件文件；`episode_causality` 包含 pending 与保留事件，直接调用底层 Hub 的旧事件字段可能仍是空集合。删除 Episode 不清幂等回执，但目标必须先真实存在，且结果只收仍存在的已提交 / 当前 pending 事件，死回执不能复活已删除 ID。
+- `EpisodeSearchOptions::participant_roles` / `.role(participant, role)` 可与普通 `participants`、scope、时间等同时过滤，只匹配显式精确角色；`EpisodeHit` 与 `RecallBundle.episodes` 原样携带完整 `participant_roles / caused_by`，任务逻辑可直接判断“谁是 Actor / Patient、谁导致谁”，无需解析摘要文本或 `details`。角色字段不改变 BM25 打分，也不是访问控制。

@@ -67,8 +67,8 @@ pub use context::{ContextEntry, ContextInfo, ContextState, ContextWindow};
 pub use decision::{DecisionAudit, DecisionGate, DecisionRequest, DecisionReview, DecisionStore};
 pub use doctor::{diagnose_workspace, DoctorReport, HealthIssue};
 pub use episode::{
-    Episode, EpisodeHit, EpisodeRequest, EpisodeSearchOptions, EpisodeStore, DEFAULT_EPISODE_TOP_K,
-    MAX_EPISODE_IMPORTANCE, MIN_EPISODE_IMPORTANCE,
+    Episode, EpisodeHit, EpisodeParticipantRole, EpisodeRequest, EpisodeRole, EpisodeSearchOptions,
+    EpisodeStore, DEFAULT_EPISODE_TOP_K, MAX_EPISODE_IMPORTANCE, MIN_EPISODE_IMPORTANCE,
 };
 pub use error::{MemoryError, Result};
 pub use game::*;

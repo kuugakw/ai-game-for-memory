@@ -706,13 +706,43 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   内存峰值，不假装它是恶意输入隔离。该协议只保证一个工作区内已复制负载与记忆槽的可见
   一致性和摘要核验，不是跨目录文件系统的通用分布式事务。
 
+### 3.15.6 v0.8.1 后（未发布）：结构化事件角色与直接因果
+
+- **强类型但不强迫**：`EpisodeRole` 是有限的常用角色枚举（Actor / Patient / Target /
+  Beneficiary / Witness），`EpisodeParticipantRole` 是参与者 ID + 角色；不与自由文本摘要或
+  `details` 混用。`EpisodeRequest::role` 自动并入 `participants`，写入与重开按同一规范化
+  去除首尾空白 / 重复；普通 `participants` 仍可没有角色。`participant_roles` 与 `caused_by`
+  都缺省为空，旧 Episode JSON / pending EpisodeRequest 直接可读（两字段 serde default 且空值不重写），无 GAME_VERSION 变化。因为旧二进制会忽略并丢弃这些已持久字段，Hub `SCHEMA_VERSION` 从 2 升为 **3**：旧 Episode / pending 仍可读，旧二进制拒绝新 workspace，避免强化 / 生命周期 / 提交静默去边。
+- **只记直接边，不造因果**：`caused_by` 是当前事件显式声明的直接前置 ID。游戏层在写入
+  pending 前要求前置已提交或本回合更早缓冲，拒绝空 / 重复 / 自引用 / 未知 ID；由于只能
+  指向已先存在的事件，API 产生的边天然向后且无环。底层 `EpisodeStore` 不做存在性检查，
+  支持独立导入；它仍检查形状与自引用。`recall_for` 不因这些字段改变 BM25 打分，只在命中
+  Episode 中完整返回结构；角色 / 因果标签是宿主声明，不是真值。
+- **旧因果回执迁移的读时兼容**：v0.7/v0.8.1 的幂等父边只在 `EventReceipt.parent_event_ids`。
+  新 `EventIngestRequest` 接受内联 `EpisodeRequest.caused_by`：旧字段单给时回填新 Episode，
+  新字段单给时回填旧回执字段，双给必须一致；幂等哈希绑定回填后的有效正文，并兼容旧版
+  “只给 parent_event_ids、Episode 无内联 causes”的哈希，因此旧形状 / 新内联 / 双给同一有效
+  正文可互相重放，其余正文差异仍拒绝。旧已提交或 pending Episode 没有内建边时，
+  `episode_causality` / pending 邻接与 `recall_for` 读取投影从既有回执补出父边（pending 提交前
+  也已覆盖），不重写旧
+  文件；直接访问底层 `EpisodeStore` 仍读到旧字段空值。被删除 Episode 的幂等回执不会删除，
+  但目标存在性先于回执回退检查，结果也会过滤到仍存活的已提交 / 当前 pending 集合，死回执
+  不能复活 ID。`outcome_episode_ids` 额外扫描当前
+  pending 与保留的全部 Episode / 回执，仅返回直接反向边并按 ID 排序，不返回传递闭包 /
+  推断边，可能包含归档 / 撤回 / 更正保留的历史。
+- **查询与过滤**：`GameMemory::episode_causality` 对单条事件给前置与结果邻接；id 空 /
+  不存在分别 `InvalidInput / NotFound`。`EpisodeSearchOptions::participant_roles` 要求每条
+  指派都精确匹配（可与普通 participants / scope / 时间 / 类型并用）；搜索仍先用原有候选
+  过滤，无倒排索引。代价是一次全表回执 / 事件扫描与克隆，面向任务分支的少量事件查询，
+  不冒充大型因果图数据库或自动叙事理解。
+
 ### 3.16 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝。当前是版本 2（v0.2.0 新增 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints）；版本 1 仍可打开，所有 Store
-  成功加载后把标记原子升级为 2，此后不支持版本 2 的旧二进制会拒绝打开，避免它忽略事件层或用旧的
+  缺失或类型错误按 `Corrupt` 拒绝。当前未发布为版本 3：v0.2.0 的版本 2 增加 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints；v3 防止旧二进制重写 Episode 时静默丢失结构化角色 / 因果字段。版本 1 / 2 仍可打开，所有 Store
+  成功加载后把标记原子升级为 3，此后不支持版本 3 的旧二进制会拒绝打开，避免它忽略事件层 / 因果字段或用旧的
   `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
   它会对已存在的 `.agfm.lock` 取共享锁并持有到扫描结束，因此活跃写者不能同时追加；若独占锁已被写者持有，

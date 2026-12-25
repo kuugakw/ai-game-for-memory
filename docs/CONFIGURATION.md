@@ -41,7 +41,7 @@ let hub = MemoryHub::with_config(config)?;
 
 ```text
 my_workspace/
-├── meta.json                    # {"format":"ai-game-for-memory","schema_version":2,...}
+├── meta.json                    # {"format":"ai-game-for-memory","schema_version":3,...}
 ├── .agfm.lock                   # 独占锁文件（内容无意义，不要删）
 ├── context_state.json           # 结构化上下文状态
 ├── staging/
@@ -79,7 +79,7 @@ my_workspace/
 - `restore_memory_checkpoint()` 先校验目标副本，再在 `.agfm-restore-tx/` 中保留当前业务文件与分支注册表备份，安装目标副本并重建全部内存 Store 后才提交。普通失败恢复旧文件 / 旧注册表 / 旧内存；若回滚也失败，`MemoryHub::poisoned_reason()` 报告原因并拒绝后续所有变更（包括 `close` 与 `clear_all`），必须 drop 后重新 `open` 让恢复完成。进程中断时下次打开会回滚未提交事务，已提交则只清理备份并保留新状态。registry 备份也原子写 + fsync，回滚前验证格式 / 版本。
 - `clear_all()` 是跨全部 Store 的 rename 事务：先把 staging、archival、snapshots、knowledge、episodes、relations、checkpoints、workflow 数据与 `context_state.json` 原子移入 workspace 下的 `.agfm-clear-tx/` 备份并写 `preparing` 清单，全部移走后才写 `committed`；移动或提交前失败会全部移回原处，内存状态不变；若回滚也失败则 Hub 进入 poisoned 状态并拒绝后续操作。成功提交后重置各 Store（包括检查点回到空 `main` 分支）、创建空目录并清理备份；进程中途退出时，下次打开会自动回滚未提交事务或完成已提交事务的清理。`meta.json`、锁与空目录结构保留，hub 可继续使用。
 
-**格式版本**：当前 `SCHEMA_VERSION = 2`（v0.2.0 新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）。新 workspace 写版本 2；已有版本 1 workspace 仍可打开，所有 Store 成功加载后自动把标记升级为 2。升级后仍不认识这些层的旧二进制会以 `UnsupportedFormat` 拒绝打开，避免旧 `clear_all` 漏删事件 / 关系图 / 检查点层。更高版本仍一律拒绝。
+**格式版本**：当前未发布 `SCHEMA_VERSION = 3`。v0.2.0 写出 v2（新增 `episodes/`、`relations/`、知识视角 / 生命周期字段与 `checkpoints/`）；当前未发布 v3 为 Episode 的结构化角色和因果字段防降级：旧二进制不认识这些已持久字段，重写强化 / 生命周期 / pending 时会静默丢边，所以新 workspace 写版本 3，已有版本 1 / 2 仍可打开，所有 Store 成功加载后自动把标记升级为 3。v0.8.1 等不支持 v3 的旧二进制以 `UnsupportedFormat` 拒绝打开。更高版本仍一律拒绝。
 
 `game/state.json` 是 `GameMemory` 的独立接入层文件，不参与底层 Hub 的 checkpoint / clear_all / doctor。v0.5 的 `GAME_VERSION = 3` 增加摘要修订历史、Episode 更正、触发幂等回执、角色遗忘、使用反馈、承诺知情人 / 结算原因与证据；v0.7 升为 `GAME_VERSION = 4`，包含宿主存档引用等新字段；当前未发布版本升为 **5**，增加私有托管负载来源标记、恢复意图是否要求宿主应用及持久化待应用引用，避免 v4 旧二进制静默丢失它们。v1 / v2 / v3 / v4 文件缺这些字段时按空 / 默认值加载并自动写回 v5；旧二进制会拒绝 v5 而不是静默重写丢失新字段。它的当前快照随 `save_game` 的每个保存槽整体复制，Hub checkpoint ID 只恢复底层业务记忆；`game/state.json` 自身仍不内嵌宿主真实游戏状态。v0.8 起新写入限制为 `MAX_GAME_STATE_BYTES = 32 MiB` 且 pending 变更条目不超过 `MAX_PENDING_GAME_MUTATIONS = 1024`；旧版已超限文件打开后只获准保持 / 缩小（按原大小和条目数 grandfather），不会锁死 discard / commit，但不能继续增长。`trigger_recalls` / `observe_many` 每批最多 `MAX_GAME_BATCH_REQUESTS = 256`，只在整批成功后做一次状态写盘。这些是 GameMemory 层的预算，底层 Hub 直接调用和单字段长度仍没有同等配额。
 

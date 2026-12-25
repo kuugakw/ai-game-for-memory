@@ -860,6 +860,7 @@ impl GameMemory {
             )));
         }
         request.scope = scope;
+        request.normalize_causality()?;
         let episode_id = match request.episode_id.take() {
             Some(id) => {
                 let id = id.trim().to_string();
@@ -879,6 +880,14 @@ impl GameMemory {
                 self.hub.get_episode(candidate).is_some() || self.pending_has_episode_id(candidate)
             }),
         };
+        if request.caused_by.iter().any(|cause| cause == &episode_id) {
+            return Err(MemoryError::InvalidInput(
+                "事件不能把自己列为因果前置".into(),
+            ));
+        }
+        for cause in &request.caused_by {
+            self.require_pending_episode(cause)?;
+        }
         request.episode_id = Some(episode_id.clone());
         self.hub.preflight_episode(&request)?;
         if self.state.pending.as_ref().is_some_and(|pending| {
@@ -2917,6 +2926,30 @@ impl GameMemory {
             })
             .collect();
 
+        let has_receipts = !self.state.current.event_receipts.is_empty()
+            || self
+                .state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.event_receipts.is_empty());
+        let causality_receipts = if has_receipts
+            && episodes
+                .iter()
+                .any(|(hit, _, _)| hit.episode.caused_by.is_empty())
+        {
+            self.effective_receipts()
+        } else {
+            BTreeMap::new()
+        };
+        let episodes = episodes
+            .into_iter()
+            .map(|(mut hit, _, _)| {
+                // 旧版 Episode 无内建边时从仍保留的接收回执投影，不修改旧事件文件。
+                hit.episode.caused_by =
+                    Self::episode_causes_with_receipts(&hit.episode, &causality_receipts);
+                hit
+            })
+            .collect();
         Ok(RecallBundle {
             actor_id: actor.actor_id.clone(),
             actor_name: actor.display_name.clone(),
@@ -2925,7 +2958,7 @@ impl GameMemory {
             game_time: now,
             scene,
             knowledge,
-            episodes: episodes.into_iter().map(|(hit, _, _)| hit).collect(),
+            episodes,
             commitments: commitments
                 .into_iter()
                 .map(|(commitment, _)| commitment)

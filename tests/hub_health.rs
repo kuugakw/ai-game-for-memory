@@ -56,7 +56,7 @@ fn meta_file_is_created_and_newer_schema_is_rejected() {
     let meta: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
     assert_eq!(meta["format"], "ai-game-for-memory");
-    assert_eq!(meta["schema_version"], 2);
+    assert_eq!(meta["schema_version"], 3);
 
     let mut newer = meta.clone();
     newer["schema_version"] = serde_json::json!(999);
@@ -75,7 +75,7 @@ fn meta_file_is_created_and_newer_schema_is_rejected() {
         let _hub = open_hub(&dir);
         let upgraded: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
-        assert_eq!(upgraded["schema_version"], 2);
+        assert_eq!(upgraded["schema_version"], 3);
         assert_eq!(upgraded["format"], "ai-game-for-memory");
     }
 }

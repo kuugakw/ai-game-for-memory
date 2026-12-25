@@ -50,6 +50,41 @@ fn default_importance() -> u8 {
     DEFAULT_IMPORTANCE
 }
 
+/// 参与者在事件中的类型化角色；与自由文本摘要、标签和任意 `details` 分开保存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeRole {
+    /// 发起或执行动作的角色。
+    Actor,
+    /// 动作直接承受者 / 状态被改变者。
+    Patient,
+    /// 动作指向但不一定为其结果承受者的目标角色。
+    Target,
+    /// 从事件结果获益的角色。
+    Beneficiary,
+    /// 在场目击但没有被建模为动作对象的角色。
+    Witness,
+}
+
+/// 一条“某角色在事件中担任某角色”的类型化指派。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EpisodeParticipantRole {
+    /// 被指派的参与者 ID。
+    pub participant: String,
+    /// 该参与者在事件中的角色。
+    pub role: EpisodeRole,
+}
+
+impl EpisodeParticipantRole {
+    /// 创建一条角色指派；保存 / 检索时参与者 ID 只做首尾空白与重复规范化。
+    pub fn new(participant: impl Into<String>, role: EpisodeRole) -> Self {
+        Self {
+            participant: participant.into(),
+            role,
+        }
+    }
+}
+
 /// 一条已持久化的游戏事件。
 ///
 /// `game_time` 是宿主定义的游戏内时间刻度（可以是分钟、回合数或任意单调整数），
@@ -72,6 +107,12 @@ pub struct Episode {
     /// 参与者标识；检索时要求同时包含过滤条件里的每一位。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// 类型化参与者角色；每位角色指派者同时出现在 `participants`，但普通参与者可以没有角色。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participant_roles: Vec<EpisodeParticipantRole>,
+    /// 导致本事件的直接前置 Episode ID（不包含传递闭包）；旧事件缺省为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caused_by: Vec<String>,
     /// 地点。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
@@ -137,6 +178,8 @@ impl Episode {
             kind: self.kind.clone(),
             scope: self.scope.clone(),
             participants: self.participants.clone(),
+            participant_roles: self.participant_roles.clone(),
+            caused_by: self.caused_by.clone(),
             location: self.location.clone(),
             importance: self.importance,
             pinned: self.pinned,
@@ -170,6 +213,12 @@ pub struct EpisodeRequest {
     pub scope: String,
     /// 参与者。
     pub participants: Vec<String>,
+    /// 类型化参与者角色；其参与者自动并入 `participants`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participant_roles: Vec<EpisodeParticipantRole>,
+    /// 直接因果前置 Episode ID；游戏层要求每条已存在或是本回合更早的缓冲事件。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caused_by: Vec<String>,
     /// 地点。
     pub location: Option<String>,
     /// 剧情重要度 `1..=5`。
@@ -194,6 +243,8 @@ impl EpisodeRequest {
             kind: DEFAULT_KIND.to_string(),
             scope: DEFAULT_SCOPE.to_string(),
             participants: Vec::new(),
+            participant_roles: Vec::new(),
+            caused_by: Vec::new(),
             location: None,
             importance: DEFAULT_IMPORTANCE,
             pinned: false,
@@ -223,13 +274,27 @@ impl EpisodeRequest {
                 "importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
             )));
         }
+        let mut participants = normalized_list(self.participants.clone(), "participant")?;
+        let participant_roles =
+            normalized_participant_roles(self.participant_roles.clone(), &mut participants)?;
+        let caused_by = normalized_episode_refs(self.caused_by.clone(), "caused_by")?;
+        if episode_id
+            .as_deref()
+            .is_some_and(|id| caused_by.iter().any(|cause| cause == id))
+        {
+            return Err(MemoryError::InvalidInput(
+                "事件不能把自己列为因果前置".into(),
+            ));
+        }
         Ok(Self {
             episode_id,
             game_time: self.game_time,
             summary: required_trimmed(&self.summary, "summary")?,
             kind: required_trimmed(&self.kind, "kind")?,
             scope: required_trimmed(&self.scope, "scope")?,
-            participants: normalized_list(self.participants.clone(), "participant")?,
+            participants,
+            participant_roles,
+            caused_by,
             location: normalized_optional(self.location.clone(), "location")?,
             importance: self.importance,
             pinned: self.pinned,
@@ -237,6 +302,20 @@ impl EpisodeRequest {
             source: normalized_optional(self.source.clone(), "source")?,
             details: self.details.clone(),
         })
+    }
+
+    /// 规范化可选的角色指派与因果前置，并让角色指派者自动并入参与者。
+    pub(crate) fn normalize_causality(&mut self) -> Result<()> {
+        let mut participants =
+            normalized_list(std::mem::take(&mut self.participants), "participant")?;
+        let participant_roles = normalized_participant_roles(
+            std::mem::take(&mut self.participant_roles),
+            &mut participants,
+        )?;
+        self.participants = participants;
+        self.participant_roles = participant_roles;
+        self.caused_by = normalized_episode_refs(std::mem::take(&mut self.caused_by), "caused_by")?;
+        Ok(())
     }
 
     /// 指定显式事件 ID。ID 已存在或对应损坏文件时，`record_episode` 会拒绝覆盖。
@@ -271,6 +350,21 @@ impl EpisodeRequest {
     {
         self.participants
             .extend(participants.into_iter().map(Into::into));
+        self
+    }
+
+    /// 追加一个类型化参与者角色；同时确保该参与者出现在普通参与者集合中。
+    pub fn role(mut self, participant: impl Into<String>, role: EpisodeRole) -> Self {
+        let participant = participant.into();
+        self.participant_roles
+            .push(EpisodeParticipantRole::new(participant.clone(), role));
+        self.participants.push(participant);
+        self
+    }
+
+    /// 追加一个直接因果前置事件；游戏层要求它已提交或是本回合更早的缓冲事件。
+    pub fn caused_by(mut self, episode_id: impl Into<String>) -> Self {
+        self.caused_by.push(episode_id.into());
         self
     }
 
@@ -334,6 +428,8 @@ pub struct EpisodeSearchOptions {
     pub scope: Option<String>,
     /// 必须全部出席的参与者。
     pub participants: Vec<String>,
+    /// 必须全部匹配的类型化角色指派；与 `participants` 同时生效。
+    pub participant_roles: Vec<EpisodeParticipantRole>,
     /// 限定地点。
     pub location: Option<String>,
     /// 限定事件类型。
@@ -375,6 +471,13 @@ impl EpisodeSearchOptions {
     {
         self.participants
             .extend(participants.into_iter().map(Into::into));
+        self
+    }
+
+    /// 追加一个必须匹配的角色指派；同一角色可同时担任多个角色。
+    pub fn role(mut self, participant: impl Into<String>, role: EpisodeRole) -> Self {
+        self.participant_roles
+            .push(EpisodeParticipantRole::new(participant, role));
         self
     }
 
@@ -523,7 +626,9 @@ impl EpisodeStore {
                 "importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
             )));
         }
-        normalized_list(request.participants.clone(), "participant")?;
+        let mut participants = normalized_list(request.participants.clone(), "participant")?;
+        normalized_participant_roles(request.participant_roles.clone(), &mut participants)?;
+        let caused_by = normalized_episode_refs(request.caused_by.clone(), "caused_by")?;
         normalized_list(request.tags.clone(), "tag")?;
         normalized_optional(request.location.clone(), "location")?;
         normalized_optional(request.source.clone(), "source")?;
@@ -543,6 +648,11 @@ impl EpisodeStore {
                 return Err(MemoryError::Corrupt(format!(
                     "episode_id `{id}` 存在文件名不一致或重复的取证文件，拒绝写入；请先备份后手动修复"
                 )));
+            }
+            if caused_by.iter().any(|cause| cause == id) {
+                return Err(MemoryError::InvalidInput(
+                    "事件不能把自己列为因果前置".into(),
+                ));
             }
             let path = self.episode_path(id);
             match fs::metadata(&path) {
@@ -569,7 +679,10 @@ impl EpisodeStore {
                 "importance 必须在 {MIN_EPISODE_IMPORTANCE}..={MAX_EPISODE_IMPORTANCE} 范围内"
             )));
         }
-        let participants = normalized_list(request.participants, "participant")?;
+        let mut participants = normalized_list(request.participants, "participant")?;
+        let participant_roles =
+            normalized_participant_roles(request.participant_roles, &mut participants)?;
+        let caused_by = normalized_episode_refs(request.caused_by, "caused_by")?;
         let tags = normalized_list(request.tags, "tag")?;
         let location = normalized_optional(request.location, "location")?;
         let source = normalized_optional(request.source, "source")?;
@@ -595,6 +708,11 @@ impl EpisodeStore {
             }
             None => self.next_episode_id()?,
         };
+        if caused_by.iter().any(|cause| cause == &episode_id) {
+            return Err(MemoryError::InvalidInput(
+                "事件不能把自己列为因果前置".into(),
+            ));
+        }
 
         let path = self.episode_path(&episode_id);
         if self.blocked_ids.contains(&episode_id) {
@@ -620,6 +738,8 @@ impl EpisodeStore {
             kind,
             scope,
             participants,
+            participant_roles,
+            caused_by,
             location,
             importance: request.importance,
             pinned: request.pinned,
@@ -815,6 +935,16 @@ impl EpisodeStore {
             .iter()
             .map(|participant| text::canonical_text(participant.trim()))
             .collect();
+        let filter_roles: Vec<(String, EpisodeRole)> = options
+            .participant_roles
+            .iter()
+            .map(|assignment| {
+                (
+                    text::canonical_text(assignment.participant.trim()),
+                    assignment.role,
+                )
+            })
+            .collect();
         let filter_location = options.location.as_deref().map(text::canonical_text);
         let filter_kind = options.kind.as_deref().map(text::canonical_text);
 
@@ -849,6 +979,12 @@ impl EpisodeStore {
                             .participants
                             .iter()
                             .any(|actual| canonical_equals(required, actual))
+                    })
+                    && filter_roles.iter().all(|(participant, role)| {
+                        episode.participant_roles.iter().any(|actual| {
+                            actual.role == *role
+                                && canonical_equals(participant, &actual.participant)
+                        })
                     })
             })
             .collect();
@@ -962,6 +1098,13 @@ impl EpisodeStore {
                 ));
             }
         }
+        for assignment in &options.participant_roles {
+            if assignment.participant.trim().is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "participant_roles 过滤条件的参与者必须为非空字符串".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -997,6 +1140,52 @@ fn normalized_list(values: Vec<String>, field: &str) -> Result<Vec<String>> {
         if seen.insert(canonical) {
             result.push(trimmed.to_string());
         }
+    }
+    Ok(result)
+}
+
+fn normalized_participant_roles(
+    values: Vec<EpisodeParticipantRole>,
+    participants: &mut Vec<String>,
+) -> Result<Vec<EpisodeParticipantRole>> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for assignment in values {
+        let participant = assignment.participant.trim();
+        if participant.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "participant_roles.participant 必须为非空字符串".into(),
+            ));
+        }
+        if seen.insert((text::canonical_text(participant), assignment.role)) {
+            if !participants
+                .iter()
+                .any(|existing| canonical_equals(existing, participant))
+            {
+                participants.push(participant.to_string());
+            }
+            result.push(EpisodeParticipantRole::new(participant, assignment.role));
+        }
+    }
+    Ok(result)
+}
+
+fn normalized_episode_refs(values: Vec<String>, field: &str) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for value in values {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(MemoryError::InvalidInput(format!(
+                "{field} 必须为非空 Episode ID"
+            )));
+        }
+        if !seen.insert(value.to_string()) {
+            return Err(MemoryError::InvalidInput(format!(
+                "{field} 重复引用 `{value}`"
+            )));
+        }
+        result.push(value.to_string());
     }
     Ok(result)
 }
