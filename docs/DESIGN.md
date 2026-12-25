@@ -279,14 +279,21 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   （`None` = 客观事实，`Some("alice")` = Alice 相信的命题），`is_belief()` 只是后者是否为 `Some`。
   旧 JSON 缺字段时 serde 默认 `world` / `None`，因此 `ai-game-for-memory 0.1.2` 的卡片无需迁移。
   `verified` 只表示宿主确认过这张卡；确认过“Alice 相信 X”不等于 X 客观为真。
-- **精确槽位是 `(category, scope, holder, valid_from, valid_until)`**：分类精确相同，`scope / holder`
-  规范化后相同，有效期端点也相同才精确去重。类似相似冲突只比较同视角且有效期有交集的条目；
+- **精确槽位是 `(category, scope, holder, perspective, valid_from, valid_until)`**：分类精确相同，`scope / holder`
+  规范化后相同、完整嵌套视角链相同，有效期端点也相同才精确去重。
+  `perspective` 是外 → 内的角色 ID 链（最多 8 层），`holder` 恒为最外层；单层链规范回空 perspective，
+  与旧 holder 完全等价。它表达“Alice 认为 Bob 相信 X”，只属于 Alice 的视角，Bob 作为内层被提及
+  不会获得读取权。`uncertainty` 是 Speculative / Uncertain / Probable / Confident 的宿主声明秩序，
+  不是校准概率，不与 numeric confidence 互相换算，也不改 BM25 / trust 权重。类似相似冲突只比较同视角且有效期有交集的条目；
   不同时间段可以有互相矛盾的事实，不会让旧时代的相似文本阻断新时代写法。同样正文可以同时作为世界事实、
   Alice 的信念、Bob 的信念存在。默认 world/事实/无有效期沿用旧确定性 ID 种子；带视角或有效期的新条目
   把它们纳入自动 ID。0 阈值仍做同槽精确去重。
   生成 ID 在非默认视角间只是几乎不碰撞，真正唯一性由域内 canonical 去重保证。
-- **`KnowledgeView` 只是过滤器**：`scopes` 是允许作用域并集，`holders` 是允许的持有者并集，
-  `None` 项表示客观事实。空集合是通配；`facts()` / `holder(name)` 是构造糖。`SearchOptions::view(view)`
+- **`KnowledgeView` 只是过滤器**：`scopes` 是允许作用域并集，`holders` 是允许的最外层持有者并集，
+  `None` 项表示客观事实。空集合是通配；`facts()` / `holder(name)` 是构造糖。可选 `perspectives`
+  要求完整链精确匹配任一允许项，与 holders 同时生效（不是并集），不会借内层角色扩宽 holder。
+  `RecallOptions::belief_perspective` 在 Character / World 原持有者与 scope 限制内继续按链收窄。
+  `SearchOptions::view(view)`
   在候选过滤阶段筛选，向量维度校验 / BM25 语料级 IDF 仍按原规则；`list_knowledge_in_view` 使用同一谓词。
   不设置 view 的旧检索、`list_knowledge` 与按 ID 读取仍全局可见；库无身份认证，NPC 可见性由宿主选 view。
 - **游戏内有效期**：`valid_from / valid_until: Option<i64>`，与 Episode 的 `game_time` 同尺度、两端均含，
@@ -296,7 +303,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **`as_of` 只是候选过滤**：`SearchOptions.as_of(Some(t))` 排除不在有效期内的知识；`list_knowledge_in_view_at`
   用同一谓词列历史视角。不设置时返回全部历史 / 未来文档，旧检索不变。`SearchHit` 带回有效期端点；
   有效期不进入 BM25 索引、不改变语料级 IDF，也不影响 Episode 的 `game_time` 查询和 checkpoint 的整库语义。
-- **更新与覆盖的原子校验**：`KnowledgeUpdate` 可设置 `scope`、`holder`、`valid_from/valid_until` 及对应 clear；
+- **更新与覆盖的原子校验**：`KnowledgeUpdate` 可设置 `scope`、`holder`、`perspective`、`uncertainty`、`valid_from/valid_until` 及对应 clear；
   分类 / 作用域 / 持有者 / 有效期按最终目标状态一起检查，若目标槽已有另一条规范化同文知识，返回
   `InvalidInput` 且不改内存；反向有效期也原子拒绝。
   显式 `doc_id + confirm` 覆盖同样检查目标域冲突，堵住以前可绕过“域内同文唯一”的路径；目标视角取自
@@ -306,8 +313,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   不进入 `docs`，而是加入 `protected_paths`。`upsert_doc` 在写前拒绝这些路径（`Corrupt`），所以显式同 ID
   remember / 自动哈希路径碰撞 / 元数据移动都不能覆盖取证文件；其它正常知识仍可写。只有 `clear_all`
   删除文件并清空保护，或人工备份后修复 / 清理再重开才能恢复。
-- **边界**：这是第一阶“谁相信什么”，不是多主体认知逻辑；没有嵌套信念（用 holder 字符串约定模拟不算）、
-  不确定度、自动信念修正、ACL 或 scoped 写入权限。检索的冲突启发式仍是词面 Jaccard，
+- **边界**：这是宿主显式声明的有限嵌套归属，不是多主体认知逻辑求解器；不做自动嵌套推理、
+  信念传递、可能性界、自动置信度传播或校准、自动修正、ACL 或 scoped 写入权限。内层 ID 只是
+  被归属的标签，不要求是已注册角色也没有认证效果。检索的冲突启发式仍是词面 Jaccard，
   “世界真相 vs 误信”的最终裁决与叙事效果由宿主负责。
 
 ### 3.11 全量记忆检查点与时间线分支：整份记忆的存档，不是 Git
@@ -799,7 +807,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 | 长文档切块、渐进披露、缓存 | 为万级知识库优化 | v0.1 全量内存索引 + 摘要片段；无 LRU / chunk 评分 |
 | 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 部分实现：`importance`、`pinned`、显式强化、按游戏时间计算的衰减、知识过期与不破坏性软归档；不按真实时间 TTL 自动调度，不自动推断重要度，不自动摘要 / 巩固，也不把重要度混入 BM25 打分 |
 | 知识关系图 | 概念 + 8 种关系 + 多跳 | 显式概念节点与知识引用；保留插件的关系类型思想但 `kind` 由宿主自定义，边带权重；做有界、带每跳衰减与路径解释的最佳分数联想，不自动抽边 / 不做图推理 / 向量图检索 |
-| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权与嵌套信念未做 |
+| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权未做；有限嵌套 perspective / uncertainty 只是未发布的显式归属与语气标签，不是自动认知推理或校准概率 |
 | 面板 / MCP / HTTP / SQLite / 本地模型 / 同步 / 修复 | DSH 平台能力 | 全部不做 |
 | 细节经验 | 大小写文件名冲突、索引去重、标签 / 分类入索引、内容归一化、删除不留幽灵命中、路径脱敏、原子写、锁、体检、“模型自述”测试 | 全部吸收并写入测试 |
 
@@ -874,9 +882,10 @@ reopen 报 Corrupt；v1 游戏状态缺字段默认迁移到当前 GAME_VERSION�
 
 ## 7. 后续工作（开放问题）
 
-1. **身份、授权与更深认知模型**：知识已有 scope / holder 与 KnowledgeView，Episode 有 scope 标签，
-   但都是调用方负责的过滤。真正的调用者身份 / ACL、作用域所有权、跨存档合并策略、嵌套信念与
-   不确定度 / 自动时间演化尚未实现；当前不把标签当安全边界。
+1. **身份、授权与更深认知模型**：知识已有 scope / holder / 有限嵌套 perspective / 离散
+   uncertainty 与 KnowledgeView，Episode 有 scope 标签，但都是调用方负责的过滤 / 显式声明。
+   真正的调用者身份 / ACL、作用域所有权、跨存档合并策略、自动信念传播、不确定度随证据演化 /
+   自动时间推理尚未实现；当前不把标签当安全边界，也不把离散语气当校准概率。
 2. **关系图进阶**：显式概念 / 类型权重边 / 多跳关联已落地；尚未做自动实体关系抽取、规则化的关系类型推理、
    图嵌入 / 向量图检索、负权重 / 抑制和更大规模图索引；不照搬插件的 400 行自动关系发现。
 3. **自动生命周期 / 全自动巩固**：已有显式批量原文巩固、重要度策略和证据幂等；尚未做后台定时调度、

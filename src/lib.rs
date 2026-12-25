@@ -78,9 +78,9 @@ pub use graph::{
 };
 pub use hub::{CleanupReport, HubStats, MemoryHub, FORMAT_NAME, SCHEMA_VERSION};
 pub use knowledge::{
-    ConflictReason, Evidence, KnowledgeChange, KnowledgeDoc, KnowledgeStore, KnowledgeUpdate,
-    KnowledgeView, RememberRequest, RememberResult, RememberStatus, SearchHit, SearchOptions,
-    DEFAULT_KNOWLEDGE_SCOPE,
+    BeliefUncertainty, ConflictReason, Evidence, KnowledgeChange, KnowledgeDoc, KnowledgeStore,
+    KnowledgeUpdate, KnowledgeView, RememberRequest, RememberResult, RememberStatus, SearchHit,
+    SearchOptions, DEFAULT_KNOWLEDGE_SCOPE, MAX_BELIEF_NESTING,
 };
 pub use lifecycle::{
     LifecycleArchiveReason, LifecycleArchivedItem, LifecyclePolicy, LifecycleReport,

@@ -31,6 +31,8 @@ const BM25_B: f64 = 0.2;
 pub const SNIPPET_MAX_CHARS: usize = 160;
 /// 未显式指定作用域时使用的通用作用域名。
 pub const DEFAULT_KNOWLEDGE_SCOPE: &str = "world";
+/// 嵌套信念视角链的最大长度（含最外层）；避免无界递归归属标签。
+pub const MAX_BELIEF_NESTING: usize = 8;
 
 /// 一条知识的外部证据引用。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +70,20 @@ pub struct KnowledgeChange {
     pub previous_text: Option<String>,
 }
 
+/// 宿主声明的有序信念语气。它只是与排序无关的离散标签，不是校准概率或统计置信区间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefUncertainty {
+    /// 仅作为可能性保留，证据很弱。
+    Speculative,
+    /// 有相互冲突或不足的信息。
+    Uncertain,
+    /// 倾向相信，但仍非确定。
+    Probable,
+    /// 强相信；仍不等于由宿主确认的客观事实。
+    Confident,
+}
+
 /// 一条知识文档（JSON 文件名由 `doc_id` 的脱敏主干 + 哈希构成）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeDoc {
@@ -85,6 +101,15 @@ pub struct KnowledgeDoc {
     /// 这是认知归属而不是读取权限；权限仍由宿主控制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// 嵌套信念视角链（外 → 内）；空表示单层 `holder` 或客观事实。
+    ///
+    /// 例如 `["alice", "bob"]` 表示“这张卡属于 Alice 的视角，Alice 认为 Bob 相信正文”。
+    /// `holder` 始终是最外层持有者；内层不会因为被提及就获得读取权。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perspective: Vec<String>,
+    /// 最外层持有者对整张卡（包括其中的嵌套归属）的离散语气；不换算成概率。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty: Option<BeliefUncertainty>,
     /// 有效期开始（含），使用宿主定义的游戏内整数时间；`None` 表示无下界。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<i64>,
@@ -236,6 +261,12 @@ pub struct RememberRequest {
     pub scope: String,
     /// 信念持有者；默认 `None`（客观事实）。
     pub holder: Option<String>,
+    /// 嵌套信念视角链（外 → 内）；单层等价于仅设 `holder`，空表示事实。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perspective: Vec<String>,
+    /// 离散语气标签；不改写 `confidence`，不参与 BM25 / trust 权重计算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty: Option<BeliefUncertainty>,
     /// 有效期开始（含，游戏内整数时间）；默认无下界。
     pub valid_from: Option<i64>,
     /// 有效期结束（含，游戏内整数时间）；默认无上界。
@@ -275,6 +306,8 @@ impl RememberRequest {
             category: category.into(),
             scope: DEFAULT_KNOWLEDGE_SCOPE.to_string(),
             holder: None,
+            perspective: Vec::new(),
+            uncertainty: None,
             valid_from: None,
             valid_until: None,
             importance: crate::lifecycle::DEFAULT_MEMORY_IMPORTANCE,
@@ -308,6 +341,31 @@ impl RememberRequest {
     pub fn holder(mut self, holder: impl Into<String>) -> Self {
         self.holder = Some(holder.into());
         self
+    }
+
+    /// 设置外 → 内的嵌套信念视角链；最外层自动成为 `holder`，不会给内层角色读取权。
+    pub fn perspective<I, S>(mut self, holders: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.perspective = holders.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// 设置最外层持有者面对整张卡时的离散语气；不会创建或修改数值 `confidence`。
+    pub fn uncertainty(mut self, uncertainty: BeliefUncertainty) -> Self {
+        self.uncertainty = Some(uncertainty);
+        self
+    }
+
+    /// 规范化嵌套视角并同步最外层 `holder`；游戏层在持久化缓冲前调用。
+    pub(crate) fn normalize_belief_metadata(&mut self) -> Result<()> {
+        let mut holder = self.holder.take().map(|value| value.trim().to_string());
+        let perspective = normalize_perspective(&self.perspective, &mut holder)?;
+        self.holder = holder;
+        self.perspective = perspective;
+        Ok(())
     }
 
     /// 设置有效期开始（含）。
@@ -428,6 +486,10 @@ pub struct KnowledgeUpdate {
     pub scope: Option<String>,
     /// 信念持有者更新；`Some(None)` 清空（变为客观事实）。
     pub holder: Option<Option<String>>,
+    /// 完整替换嵌套信念视角链；空向量归一为单层 holder / 事实。
+    pub perspective: Option<Vec<String>>,
+    /// 离散语气更新；`Some(None)` 清空，不改变数值置信度。
+    pub uncertainty: Option<Option<BeliefUncertainty>>,
     /// 有效期开始更新；`Some(None)` 清空下界。
     pub valid_from: Option<Option<i64>>,
     /// 有效期结束更新；`Some(None)` 清空上界。
@@ -483,6 +545,28 @@ impl KnowledgeUpdate {
     /// 清除持有者，把条目变为客观事实。
     pub fn clear_holder(mut self) -> Self {
         self.holder = Some(None);
+        self
+    }
+
+    /// 完整替换视角链（外 → 内）；最外层会成为 holder，单层等价于普通 holder。
+    pub fn perspective<I, S>(mut self, holders: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.perspective = Some(holders.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// 更新离散语气标签；不会写入或缩放 `confidence`。
+    pub fn uncertainty(mut self, uncertainty: BeliefUncertainty) -> Self {
+        self.uncertainty = Some(Some(uncertainty));
+        self
+    }
+
+    /// 清空离散语气标签。
+    pub fn clear_uncertainty(mut self) -> Self {
+        self.uncertainty = Some(None);
         self
     }
 
@@ -688,6 +772,8 @@ pub struct KnowledgeView {
     pub scopes: Vec<String>,
     /// 允许的持有者；`None` 项表示客观事实，`Some("alice")` 表示 Alice 的信念。
     pub holders: Vec<Option<String>>,
+    /// 可选的精确信念视角链（外 → 内）；空不限制。命中任一链才保留，和 holders 同时生效。
+    pub perspectives: Vec<Vec<String>>,
 }
 
 impl KnowledgeView {
@@ -720,6 +806,18 @@ impl KnowledgeView {
         self
     }
 
+    /// 追加一条精确的嵌套视角链；单层链 `["alice"]` 只匹配 Alice 的直接信念，
+    /// 不匹配 `["alice", "bob"]`。最外层仍受 `holders` 限制，不会扩宽可见性。
+    pub fn perspective<I, S>(mut self, holders: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.perspectives
+            .push(holders.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// 允许某位角色持有的信念。与 `.facts()` 连用可表示“事实 + 该角色的信念”。
     pub fn holder(mut self, holder: impl Into<String>) -> Self {
         self.holders.push(Some(holder.into()));
@@ -741,6 +839,15 @@ impl KnowledgeView {
                 "视角的 holder 必须为非空字符串".into(),
             ));
         }
+        if self.perspectives.iter().any(|perspective| {
+            perspective.is_empty()
+                || perspective.len() > MAX_BELIEF_NESTING
+                || perspective.iter().any(|holder| holder.trim().is_empty())
+        }) {
+            return Err(MemoryError::InvalidInput(format!(
+                "视角的 perspective 必须为 1..={MAX_BELIEF_NESTING} 个非空角色 ID"
+            )));
+        }
         Ok(())
     }
 
@@ -754,7 +861,7 @@ impl KnowledgeView {
         if !scope_allowed {
             return false;
         }
-        self.holders.is_empty()
+        (self.holders.is_empty()
             || self
                 .holders
                 .iter()
@@ -762,7 +869,20 @@ impl KnowledgeView {
                     (None, None) => true,
                     (Some(left), Some(right)) => same_identifier(left, right),
                     _ => false,
-                })
+                }))
+            && (self.perspectives.is_empty()
+                || self.perspectives.iter().any(|wanted| {
+                    let actual: Vec<&str> = if doc.perspective.is_empty() {
+                        doc.holder.iter().map(String::as_str).collect()
+                    } else {
+                        doc.perspective.iter().map(String::as_str).collect()
+                    };
+                    wanted.len() == actual.len()
+                        && wanted
+                            .iter()
+                            .zip(actual)
+                            .all(|(left, right)| same_identifier(left, right))
+                }))
     }
 }
 
@@ -867,6 +987,12 @@ pub struct SearchHit {
     /// 信念持有者；`None` 表示客观事实。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// 外 → 内嵌套信念视角链；空表示单层 holder 或事实。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub perspective: Vec<String>,
+    /// 最外层持有者的离散语气；与数值 confidence / trust 权重独立。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncertainty: Option<BeliefUncertainty>,
     /// 有效期开始（含）；`None` 表示无下界。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<i64>,
@@ -979,7 +1105,8 @@ impl KnowledgeStore {
                 self.protected_paths.insert(util::path_identity(&path));
                 continue;
             };
-            if doc.doc_id.is_empty()
+            if !valid_loaded_belief_metadata(&doc)
+                || doc.doc_id.is_empty()
                 || self.doc_path(&doc.doc_id) != path
                 || self.docs.contains_key(&doc.doc_id)
             {
@@ -1037,6 +1164,8 @@ impl KnowledgeStore {
                 "holder 必须为非空字符串；客观事实不要设置 holder".into(),
             ));
         }
+        let mut holder = req.holder.clone();
+        normalize_perspective(&req.perspective, &mut holder)?;
         validate_validity(req.valid_from, req.valid_until)?;
         validate_importance(req.importance)?;
         if let Some(id) = &req.doc_id {
@@ -1076,7 +1205,7 @@ impl KnowledgeStore {
                     let holder = req.holder.as_deref().map(str::trim);
                     if let Some(other) = self.docs.values().find(|other| {
                         other.doc_id != existing.doc_id
-                            && same_perspective(other, category, scope, holder)
+                            && same_perspective(other, category, scope, holder, &req.perspective)
                             && same_validity(other, req.valid_from, req.valid_until)
                             && text::canonical_text(&other.text) == canonical
                     }) {
@@ -1130,7 +1259,8 @@ impl KnowledgeStore {
         let text = req.text.trim().to_string();
         let category = req.category.trim().to_string();
         let scope = req.scope.trim().to_string();
-        let holder = req.holder.as_deref().map(str::trim).map(str::to_string);
+        let mut holder = req.holder.as_deref().map(str::trim).map(str::to_string);
+        let perspective = normalize_perspective(&req.perspective, &mut holder)?;
         let valid_from = req.valid_from;
         let valid_until = req.valid_until;
         let source = normalize_source(&req.source);
@@ -1159,7 +1289,7 @@ impl KnowledgeStore {
                 let canonical = text::canonical_text(&text);
                 if let Some(other) = self.docs.values().find(|doc| {
                     doc.doc_id != existing.doc_id
-                        && same_perspective(doc, &category, &scope, holder.as_deref())
+                        && same_perspective(doc, &category, &scope, holder.as_deref(), &perspective)
                         && same_validity(doc, valid_from, valid_until)
                         && text::canonical_text(&doc.text) == canonical
                 }) {
@@ -1175,6 +1305,7 @@ impl KnowledgeStore {
                     &category,
                     &scope,
                     holder.as_deref(),
+                    &perspective,
                     valid_from,
                     valid_until,
                     &source,
@@ -1198,7 +1329,7 @@ impl KnowledgeStore {
         // 关闭了“相似文本”拦截，重复写入同一句事实仍应幂等。
         let canonical = text::canonical_text(&text);
         if let Some(existing) = self.docs.values().find(|doc| {
-            same_perspective(doc, &category, &scope, holder.as_deref())
+            same_perspective(doc, &category, &scope, holder.as_deref(), &perspective)
                 && same_validity(doc, valid_from, valid_until)
                 && text::canonical_text(&doc.text) == canonical
         }) {
@@ -1215,7 +1346,7 @@ impl KnowledgeStore {
             let new_set = text::token_set(&text);
             let mut best: Option<(String, f64)> = None;
             for doc in self.docs.values() {
-                if !same_perspective(doc, &category, &scope, holder.as_deref()) {
+                if !same_perspective(doc, &category, &scope, holder.as_deref(), &perspective) {
                     continue;
                 }
                 if !doc.overlaps_validity(valid_from, valid_until) {
@@ -1253,6 +1384,7 @@ impl KnowledgeStore {
                         &category,
                         &scope,
                         holder.as_deref(),
+                        &perspective,
                         valid_from,
                         valid_until,
                         &source,
@@ -1283,6 +1415,7 @@ impl KnowledgeStore {
                 &category,
                 &scope,
                 holder.as_deref(),
+                &perspective,
                 valid_from,
                 valid_until,
                 &text,
@@ -1294,6 +1427,8 @@ impl KnowledgeStore {
             category,
             scope,
             holder,
+            perspective,
+            uncertainty: req.uncertainty,
             valid_from,
             valid_until,
             importance: req.importance,
@@ -1326,11 +1461,13 @@ impl KnowledgeStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_doc_id(
         &self,
         category: &str,
         scope: &str,
         holder: Option<&str>,
+        perspective: &[String],
         valid_from: Option<i64>,
         valid_until: Option<i64>,
         text: &str,
@@ -1344,7 +1481,12 @@ impl KnowledgeStore {
             let holder_key = holder
                 .map(|holder| format!("holder:{holder}"))
                 .unwrap_or_else(|| "fact".to_string());
-            format!("{scope}\n{holder_key}\n{category}\n{canonical}")
+            let perspective_key = if perspective.is_empty() {
+                String::new()
+            } else {
+                format!("\nperspective:{}", perspective.join("\u{001f}"))
+            };
+            format!("{scope}\n{holder_key}{perspective_key}\n{category}\n{canonical}")
         };
         if has_validity {
             seed.push_str(&format!(
@@ -1476,6 +1618,19 @@ impl KnowledgeStore {
             };
             if holder != doc.holder {
                 doc.holder = holder;
+                // 旧调用只认识 holder；修改它时把任何嵌套链收敛为新的单层视角，
+                // 不能留下“holder=carol 但 perspective=[alice,bob]”的不一致。
+                doc.perspective.clear();
+                changed = true;
+                perspective_changed = true;
+            }
+        }
+        if let Some(perspective) = update.perspective {
+            let mut holder = doc.holder.clone();
+            let perspective = normalize_perspective(&perspective, &mut holder)?;
+            if holder != doc.holder || perspective != doc.perspective {
+                doc.holder = holder;
+                doc.perspective = perspective;
                 changed = true;
                 perspective_changed = true;
             }
@@ -1520,7 +1675,13 @@ impl KnowledgeStore {
             let canonical = text::canonical_text(&existing.text);
             if let Some(other) = self.docs.values().find(|other| {
                 other.doc_id != existing.doc_id
-                    && same_perspective(other, &doc.category, &doc.scope, doc.holder.as_deref())
+                    && same_perspective(
+                        other,
+                        &doc.category,
+                        &doc.scope,
+                        doc.holder.as_deref(),
+                        &doc.perspective,
+                    )
                     && same_validity(other, doc.valid_from, doc.valid_until)
                     && text::canonical_text(&other.text) == canonical
             }) {
@@ -1547,6 +1708,7 @@ impl KnowledgeStore {
                                 &doc.category,
                                 &doc.scope,
                                 doc.holder.as_deref(),
+                                &doc.perspective,
                             )
                             && other.overlaps_validity(doc.valid_from, doc.valid_until)
                             // 同文可借助不同有效期端点表达不同时代的同一命题；
@@ -1600,6 +1762,12 @@ impl KnowledgeStore {
             }
             if confidence != doc.confidence {
                 doc.confidence = confidence;
+                changed = true;
+            }
+        }
+        if let Some(uncertainty) = update.uncertainty {
+            if uncertainty != doc.uncertainty {
+                doc.uncertainty = uncertainty;
                 changed = true;
             }
         }
@@ -2128,6 +2296,8 @@ impl KnowledgeStore {
             category: doc.category.clone(),
             scope: doc.scope.clone(),
             holder: doc.holder.clone(),
+            perspective: doc.perspective.clone(),
+            uncertainty: doc.uncertainty,
             valid_from: doc.valid_from,
             valid_until: doc.valid_until,
             importance: doc.importance,
@@ -2193,14 +2363,101 @@ fn same_identifier(left: &str, right: &str) -> bool {
     text::canonical_text(left) == text::canonical_text(right)
 }
 
-fn same_perspective(doc: &KnowledgeDoc, category: &str, scope: &str, holder: Option<&str>) -> bool {
+fn normalize_perspective(
+    perspective: &[String],
+    holder: &mut Option<String>,
+) -> Result<Vec<String>> {
+    if perspective.len() > MAX_BELIEF_NESTING {
+        return Err(MemoryError::InvalidInput(format!(
+            "perspective 最多 {MAX_BELIEF_NESTING} 层"
+        )));
+    }
+    let mut chain = Vec::with_capacity(perspective.len());
+    for value in perspective {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "perspective 不能包含空角色 ID".into(),
+            ));
+        }
+        chain.push(value.to_string());
+    }
+    if chain.is_empty() {
+        if holder
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(MemoryError::InvalidInput(
+                "holder 必须为非空字符串；客观事实不要设置 holder".into(),
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    match holder.as_deref() {
+        Some(value) if !same_identifier(value, &chain[0]) => {
+            return Err(MemoryError::InvalidInput(
+                "perspective 的最外层必须等于 holder".into(),
+            ))
+        }
+        Some(value) => chain[0] = value.trim().to_string(),
+        None => *holder = Some(chain[0].clone()),
+    }
+    // 单层视角与旧 holder 完全等价，保持空 perspective 以维持旧 ID / 哈希。
+    if chain.len() <= 1 {
+        chain.clear();
+    }
+    Ok(chain)
+}
+
+fn valid_loaded_belief_metadata(doc: &KnowledgeDoc) -> bool {
+    if doc
+        .holder
+        .as_deref()
+        .is_some_and(|holder| holder.trim().is_empty() || holder.trim() != holder)
+    {
+        return false;
+    }
+    if doc.perspective.is_empty() {
+        return true;
+    }
+    // 非空 perspective 必须是规范化多层链；单层应规范回 holder-only，不能靠手工
+    // JSON 造出“holder=Bob 但被 Alice→Bob 视角持有”的越权卡片。
+    let Some(holder) = doc.holder.as_deref() else {
+        return false;
+    };
+    doc.perspective.len() >= 2
+        && doc.perspective.len() <= MAX_BELIEF_NESTING
+        && doc
+            .perspective
+            .iter()
+            .all(|value| !value.trim().is_empty() && value.trim() == value)
+        && same_identifier(holder, &doc.perspective[0])
+}
+
+fn same_perspective(
+    doc: &KnowledgeDoc,
+    category: &str,
+    scope: &str,
+    holder: Option<&str>,
+    perspective: &[String],
+) -> bool {
+    let left_chain: Vec<&str> = if doc.perspective.is_empty() {
+        doc.holder.iter().map(String::as_str).collect()
+    } else {
+        doc.perspective.iter().map(String::as_str).collect()
+    };
+    let right_chain: Vec<&str> = if perspective.is_empty() {
+        holder.into_iter().collect()
+    } else {
+        perspective.iter().map(String::as_str).collect()
+    };
     doc.category == category
         && same_identifier(&doc.scope, scope)
-        && match (doc.holder.as_deref(), holder) {
-            (None, None) => true,
-            (Some(left), Some(right)) => same_identifier(left, right),
-            _ => false,
-        }
+        && left_chain.len() == right_chain.len()
+        && left_chain
+            .iter()
+            .zip(&right_chain)
+            .all(|(left, right)| same_identifier(left, right))
 }
 
 fn same_validity(doc: &KnowledgeDoc, valid_from: Option<i64>, valid_until: Option<i64>) -> bool {
@@ -2215,6 +2472,7 @@ fn updated_doc(
     category: &str,
     scope: &str,
     holder: Option<&str>,
+    perspective: &[String],
     valid_from: Option<i64>,
     valid_until: Option<i64>,
     source: &str,
@@ -2226,6 +2484,8 @@ fn updated_doc(
     doc.category = category.to_string();
     doc.scope = scope.to_string();
     doc.holder = holder.map(str::to_string);
+    doc.perspective = perspective.to_vec();
+    doc.uncertainty = req.uncertainty;
     doc.valid_from = valid_from;
     doc.valid_until = valid_until;
     doc.importance = req.importance;
@@ -2289,6 +2549,8 @@ mod tests {
             category: "c".to_string(),
             scope: DEFAULT_KNOWLEDGE_SCOPE.to_string(),
             holder: None,
+            perspective: vec![],
+            uncertainty: None,
             valid_from: None,
             valid_until: None,
             importance: crate::lifecycle::DEFAULT_MEMORY_IMPORTANCE,

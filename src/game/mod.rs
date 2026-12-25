@@ -692,6 +692,7 @@ impl GameMemory {
             )));
         }
         request.scope = scope;
+        request.normalize_belief_metadata()?;
         let scope_for_holder = request.scope.clone();
         if let Some(holder) = request.holder.as_deref() {
             let holder_profile = self
@@ -1079,6 +1080,17 @@ impl GameMemory {
                         category: doc.category,
                         scope: text::canonical_text(&doc.scope),
                         holder: doc.holder.as_deref().map(text::canonical_text),
+                        perspective: if doc.perspective.is_empty() {
+                            doc.holder
+                                .iter()
+                                .map(|holder| text::canonical_text(holder))
+                                .collect()
+                        } else {
+                            doc.perspective
+                                .iter()
+                                .map(|holder| text::canonical_text(holder))
+                                .collect()
+                        },
                         valid_from: doc.valid_from,
                         valid_until: doc.valid_until,
                     },
@@ -2348,6 +2360,9 @@ impl GameMemory {
                 view = view.holder(actor.actor_id.clone());
             } else {
                 view = view.facts().holder(actor.actor_id.clone());
+            }
+            if let Some(perspective) = &options.belief_perspective {
+                view = view.perspective(perspective.clone());
             }
             let search = SearchOptions::default()
                 // 先多取候选，再应用角色使用强度后重新截断；否则一条原本排在第
@@ -3815,6 +3830,7 @@ struct ProjectedKnowledge {
     category: String,
     scope: String,
     holder: Option<String>,
+    perspective: Vec<String>,
     valid_from: Option<i64>,
     valid_until: Option<i64>,
 }
@@ -3830,6 +3846,19 @@ impl ProjectedKnowledge {
                 .holder
                 .as_deref()
                 .map(|holder| text::canonical_text(holder.trim())),
+            perspective: if request.perspective.is_empty() {
+                request
+                    .holder
+                    .iter()
+                    .map(|holder| text::canonical_text(holder))
+                    .collect()
+            } else {
+                request
+                    .perspective
+                    .iter()
+                    .map(|holder| text::canonical_text(holder))
+                    .collect()
+            },
             valid_from: request.valid_from,
             valid_until: request.valid_until,
         }
@@ -3840,7 +3869,10 @@ impl ProjectedKnowledge {
     }
 
     fn same_perspective(&self, other: &Self) -> bool {
-        self.category == other.category && self.scope == other.scope && self.holder == other.holder
+        self.category == other.category
+            && self.scope == other.scope
+            && self.holder == other.holder
+            && self.perspective == other.perspective
     }
 
     fn same_validity(&self, other: &Self) -> bool {

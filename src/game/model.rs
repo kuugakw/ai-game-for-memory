@@ -134,6 +134,10 @@ pub struct RecallOptions {
     /// 只返回该角色有 Active 观察的 Episode；不混入仅凭 scope 可见的记录。
     #[serde(default)]
     pub observed_only: bool,
+    /// 只返回该精确嵌套信念视角链的知识（外 → 内）；`None` 保留全部直接与嵌套信念。
+    /// 它只缩窄 KnowledgeView，不会绕过角色 scope / 最外层 holder 可见性。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub belief_perspective: Option<Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -159,6 +163,7 @@ impl Default for RecallOptions {
             include_closed: false,
             include_observations: true,
             observed_only: false,
+            belief_perspective: None,
         }
     }
 }
@@ -237,6 +242,16 @@ impl RecallOptions {
     /// 只返回该角色明确观察过的 Episode。
     pub fn observed_only(mut self, only: bool) -> Self {
         self.observed_only = only;
+        self
+    }
+
+    /// 只检索该精确嵌套视角链的知识；单层 `["alice"]` 不匹配 `["alice", "bob"]`。
+    pub fn belief_perspective<I, S>(mut self, holders: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.belief_perspective = Some(holders.into_iter().map(Into::into).collect());
         self
     }
 

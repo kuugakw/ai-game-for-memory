@@ -110,6 +110,7 @@ assert_eq!(report.branch, "what-if");
   表示“这些作用域内的客观事实，加上 Alice 的信念”。`scopes([])` / `holders([])` 分别是不限制作用域 /
   不限制持有者；`.facts()` 表示 `holder=None`，`.holder(name)` 表示 `Some(name)`。作用域和持有者按
   NFKC + 小写 + 压缩空白比较。
+- **未发布的嵌套信念与离散不确定度**：`RememberRequest::perspective(["alice", "bob"])`（或 `KnowledgeUpdate::perspective`）保存外 → 内的归属链，最多 `MAX_BELIEF_NESTING = 8` 层；`holder` 恒为最外层，单层链与普通 `holder` 等价，内层角色不获得读取权。`uncertainty(BeliefUncertainty::{Speculative, Uncertain, Probable, Confident})` 只是宿主声明的秩序标签，不改数值 `confidence`、不参与排名、不是概率。`KnowledgeView::perspective([..])` 按完整链精确过滤（与 holders 为 AND）；`RecallOptions::belief_perspective([..])` 只在原 scope / holder 可见性内继续收窄，`SearchHit` 携带 `perspective / uncertainty`。长 1/2/3… 层与旧 holder 卡片是不同槽位，链进入冲突、自动 ID 与更新校验；旧 JSON 两字段缺省为空，`SCHEMA_VERSION=3` 拒绝旧二进制丢字段。
 
 ```rust
 use ai_game_for_memory::{KnowledgeView, SearchOptions};
@@ -124,7 +125,7 @@ let readable = hub.list_knowledge_in_view(Some("lore"), &view)?;
 
 - **这是读取视角，不是权限系统**：默认 `SearchOptions::default()` 与 `list_knowledge()` 仍返回全部卡片，
   保持旧 API 行为；`get_knowledge(doc_id)` 也按 ID 全局可见。NPC 只能看到什么由宿主选择 `KnowledgeView`
-  并决定是否调用全局入口，库内没有认证。只是第一阶的“谁相信什么”，没有嵌套信念 / 可能世界语义。
+  并决定是否调用全局入口，库内没有认证。嵌套 perspective 只是显式的有限归属，不是可能世界语义、自动信念传播、校准概率或授权机制。
 
 **游戏内有效期与 `as_of` 历史查询**
 
