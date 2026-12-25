@@ -1,6 +1,6 @@
 # 游戏接入层 GameMemory
 
-> [主页](../README.md) · [文档索引](README.md) · [使用指南](USAGE.md) · [v0.7.0 发布说明](release-notes-v0.7.0.md) · [v0.6.0 发布说明](release-notes-v0.6.0.md)
+> [主页](../README.md) · [文档索引](README.md) · [使用指南](USAGE.md) · [v0.8.1 发布说明](release-notes-v0.8.1.md) · [v0.8.0 发布说明](release-notes-v0.8.0.md)
 
 `GameMemory` 是面向游戏循环的高层入口：在底层 `MemoryHub` 之上管理角色可见性、角色获知、触发式召回、上下文、回合、承诺 / 计划、关系、叙事摘要和游戏存档。`MemoryHub` 仍是存储 / 检索内核；`GameMemory` 私有持有它，不暴露可变 Hub。
 

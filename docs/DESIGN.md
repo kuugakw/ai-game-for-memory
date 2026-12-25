@@ -741,7 +741,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
    `estimate_tokens`；原子写、短临时名、换行修复；staging 滚动与恢复（用注入的时间 `append_at` 验证跨小时）与 `close_with` 注入 flush 失败；上下文
   截断与旧格式；枚举 ↔ 字符串；trust 权重；审计统计；`clear_all` 未提交回滚、已提交清理恢复与无清单事务壳清理；
   检查点恢复事务在提交前崩溃会回滚 live 与注册表，提交后重开会保留新状态并清理事务。
-- 0.8.0 后未发布加固：`GameMemory` 注入 poisoned Hub 后普通 / 管理 / 读档写入均拒绝且 `game/state.json`
+- 0.8.1 恢复 / 语义加固：`GameMemory` 注入 poisoned Hub 后普通 / 管理 / 读档写入均拒绝且 `game/state.json`
   与 `pending_load` 不变；中断 commit 重开后的 `commit_started` 回合拒绝新 remember、反馈与新触发并最终可重试成功；
   `sha256_hex` 用空串 / `abc` 标准答案向量验证 0.11 API 迁移；clear 无清单事务壳 open 时清理。
 - 集成测试只走公共 API（202）：每个子场景一个临时 workspace；重现原型修复过的所有问题，并覆盖新增的

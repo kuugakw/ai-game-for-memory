@@ -26,6 +26,7 @@
 ## 版本
 
 - [更新记录](../CHANGELOG.md)
+- [v0.8.1 发布说明](release-notes-v0.8.1.md)：恢复 / 持久化加固、生命周期与更正幂等修正、依赖更新
 - [v0.8.0 发布说明](release-notes-v0.8.0.md)：恢复隔离、fail-closed 召回、多 NPC 扩展、资源边界与供应链加固
 - [NPC 数量扩展诊断](NPC_SCALE.md)：1 / 12 / 32 个在线角色的只读召回、批量触发、commit 与 save 采样
 - [v0.7.0 发布说明](release-notes-v0.7.0.md)：观察转述 / 谣言来源链、摘要失效生命周期历史、宿主存档引用

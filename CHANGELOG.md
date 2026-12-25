@@ -1,6 +1,6 @@
 # 更新记录
 
-## 未发布
+## 0.8.1 — 2026-12-25 · 恢复与持久化加固、生命周期及更正修正
 
 - **依赖与 CI 维护**：`fs4` 0.13 升至 1.1.1，锁接口迁移到 `FileExt::try_lock` / `try_lock_shared` 与 `TryLockError`；只有 `WouldBlock` 映射为已有的 `Locked` / 诊断占用，其他 I/O 错误继续向上返回。`sha2` 升至并精确锁定仍支持 Rust 1.85.1 的 0.11.0，并通过 Dependabot 规则暂不追需要 Rust 1.88 的 0.11.1+；`actions/checkout` 升至 v7.0.1 并维持完整 commit SHA pin。未修改状态格式、公开 API 或 MSRV。
 - **中断提交 / 读档的隔离收口**：`commit_started=true` 的 pending 回合现在冻结，所有缓冲写入口只允许重试 `commit_turn`，不能追加会绕过首轮顺序预检的操作；`GameMemory` 的两种落盘入口统一拒绝已 poisoned 的 `MemoryHub`，失败读档仍保留恢复意图，不再被下一次读档 / 宿主管理操作误清。`clear_all` / restore 恢复扫描不再用 `is_dir()` 把目录类型查询错误吞成“不是事务目录”，只有明确目录才入队；清单读取只有确认 NotFound 才按无清单处理。未提交回滚后的备份 / 已提交事务清理失败不再忽略，避免打开成功后在下次重启延迟回滚新写入。
@@ -11,7 +11,7 @@
 - **生命周期锚点收敛**：`remember` 不再把 `valid_from` 永久复制进 `last_reinforced_at`；未真实强化时锚点动态取 `valid_from`，修正有效起始时间会同步纠正衰减时钟，真实强化后仍固定在最近强化时间。Episode 巩固生成的知识以来源 Episode 的生命周期锚点（最近强化时间，否则事件 game_time）初始化，不再永久跳过衰减；复用已有知识时保留原锚点，原本无锚点的旧条目仍不自动衰减。新语义适用于升级后的新写入 / 覆盖；v0.8 及更早已把旧 `valid_from` 实体化到 `last_reinforced_at`，与显式初始锚点无法可靠区分，因此不做自动迁移。
 - **关系历史不再伪造私下前态**：仅公开立场占位（`private_explicit=false`）首次 `set_relationship` / `adjust_relationship` 的 Private 事件 `before=None`；增量仍从中性起算。`context add` 的人类可读输出也区分空文本与“非空但被预算 / 优先级立即淘汰”，JSON 的 `added=false` 语义不变。
 - **图谱持久身份校验**：打开与 doctor 现在同时校验概念 map key == 内嵌 `concept_id`、关系 map key == `relation_id` == `(from, kind, to)` 的稳定派生 ID，并拒绝非规范空白；损坏的键 / 内嵌 ID 不再出现“列表显示一个 ID、按该 ID 操作却 NotFound”。
-- **回归 / 验证**：当前未发布分支共 **266** 项（63 单元 + 202 集成 + 1 文档），新增纠正重试、私下关系 before、valid_from 锚点、巩固锚点、图谱键校验与 CLI 淘汰文案回归。
+- **回归 / 验证**：本版共 **266** 项（63 单元 + 202 集成 + 1 文档），新增纠正重试、私下关系 before、valid_from 锚点、巩固锚点、图谱键校验与 CLI 淘汰文案回归。完整说明见 [v0.8.1 发布说明](docs/release-notes-v0.8.1.md)。
 
 ## 0.8.0 — 2026-12-24 · 恢复隔离、安全与多 NPC 扩展
 
