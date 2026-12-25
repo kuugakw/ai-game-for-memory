@@ -668,6 +668,44 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   commit / save 仍是整状态与全量 checkpoint。探针只验证相对趋势和回归对照，不替代目标
   硬件上的容量规划；真正超大规模需要分片 / 增量存储，超出当前本地单写者设计。
 
+### 3.15.5 v0.8.1 后（未发布）：自包含原子存档包
+
+- **为什么不把宿主字节写进 `state.json`**：宿主世界可能远大于记忆状态，而且每
+  `commit_turn` 都重写整张表会让保存成本进入热路径。`save_game_bundle` 把原始字节作为
+  独立、不可变、内容寻址的负载文件；`state.json` 在 `HostStateRef` 之外保存私有托管来源
+  标记，并用 `digest=SHA-256(payload)` 指向它。`GAME_VERSION` 从 4 升为 **5**：旧二进制
+  默认忽略不认识的私有字段，若不升版会静默丢弃托管来源 / 待宿主应用意图，甚至清理仍在用
+  的负载。v1 / v2 / v3 / v4 旧槽缺标记按非托管槽兼容加载并写回 v5。
+- **提交顺序**：先写 `host_payloads/<sha256>.bin` 的临时文件、`sync_all`、原子改名；已存在
+  同内容文件直接复用，已存在不同内容则返回 `Corrupt`，不覆盖可能的唯一副本。之后创建
+  MemoryHub checkpoint，最后用 `GameMemory::write_state` 的原子替换提交保存槽指针。
+  指针是最小提交点：提交前退出只留下孤儿负载 / 孤儿 checkpoint，原槽、原 active 状态和
+  原宿主负载不变；提交后槽同时可达完整记忆与完整负载。下次 `open` 在锁内尽力删除没有被
+  任何槽引用的 64 位小写十六进制 `.bin` 普通文件与本库 `.agfm-tmp-<pid>-<counter>`
+  临时文件；同内容的多个槽共享一份，不误删仍引用项，不碰未知文件或符号链接，单个孤儿
+  被占用不会阻塞打开。该目录不参与 MemoryHub checkpoint / `clear_all` / doctor。
+- **读取顺序与宿主确认**：`load_game_bundle` 只接受带私有托管来源标记的槽（所以旧
+  `save_game_with_host_state` 即使恰好使用 64 位 SHA-256 也仍是外部引用），读取完整字节
+  并重算摘要；只有通过后才调用普通读档。最终状态提交同时持久化
+  `pending_host_apply=host_state`，从提交前直到宿主应用成功之间任一时刻中断都能恢复：
+  `pending_load.requires_host_apply` 让 open 的恢复收尾把待应用项写进最终状态；正常返回后
+  该项已在状态中。存在待应用项时，公共 `&mut self` 入口在副作用前返回 `InvalidInput`：
+  回合缓冲经 `pending_turn_for_mutation`，管理操作经 `ensure_admin_operation_allowed`，
+  `commit_turn / maintain / host_confirm_knowledge / record_memory_feedback` 与批量/
+  trigger 入口另有前置门禁；不能等 Hub 已修改或最后 `write_state` 才拒绝。
+  因此缺失或篡改在执行安全槽保存、Hub 恢复或写 pending_load 前失败，UI 仍停留在旧状态。
+  成功返回 `GameBundleLoadReport`，其中既有 `game` 报告，也有核验后的原始 `host_payload`。
+  宿主完成 `pending_host_payload()` 的核验读取、把字节幂等应用到自身状态后调用
+  `acknowledge_host_applied()`，才清除标记并继续。若宿主在应用后、确认前崩溃，重启会看到
+  同一持久化待应用项（不是只存在内存中的恢复报告），重复应用同一字节后确认即可。普通
+  `load_game` 拒绝托管包槽，防止绕过。库无法撤销一个已经完成的宿主应用，故“把字节写入
+  宿主文件”仍由宿主采用临时文件替换 / 幂等加载；旧 `save_game_with_host_state` 的外部
+  文件不在保护范围，其 `host_payload()` 返回 `None`。
+- **预算与信任**：负载不计入 `MAX_GAME_STATE_BYTES` / pending 条目预算，不压缩、不加密、
+  不计算业务真伪；可信宿主控制其大小和内容。资源风险是累计磁盘占用与读取时整块字节的
+  内存峰值，不假装它是恶意输入隔离。该协议只保证一个工作区内已复制负载与记忆槽的可见
+  一致性和摘要核验，不是跨目录文件系统的通用分布式事务。
+
 ### 3.16 错误与体检
 
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
@@ -785,7 +823,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   superseded_by / 失效后禁止复活 / 有效时间窗；关系 before-after 历史与原因、计划步骤状态与承诺历史、
   承诺与步骤到期提醒边界、到期过期历史；幂等事件的 pending / committed 重放、同键冲突、父因果、sequence
   排序、重启回执；全部新字段随 save_game / load_game 一起恢复；同一输入自动 ID 可复现；新字段坏数据
-  reopen 报 Corrupt；v1 游戏状态缺字段默认迁移到当前 GAME_VERSION（v4）。
+reopen 报 Corrupt；v1 游戏状态缺字段默认迁移到当前 GAME_VERSION（v5）。
   `tests/game_cognition_audit.rs` 覆盖 0.4.1 语义修正：同幂等键修改 source / parent / sequence 在 pending /
   committed 都拒绝、规范化空白可重放；observed_only 命中 participants、同 actor+episode 只允许一条 Active
   观察、撤回后新建可被选中；pending recall / trigger / due 使用有效回合时间及 pending 承诺 / 关系 / 摘要

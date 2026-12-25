@@ -1,5 +1,11 @@
 # 更新记录
 
+## 未发布
+
+- **自包含原子存档包**：新增 `GameMemory::save_game_bundle(save_id, label, state_id, revision, payload)`、`load_game_bundle`、`host_payload`、`pending_host_apply`、`pending_host_payload`、`acknowledge_host_applied` 与 `prune_orphan_host_payloads`。宿主状态作为不透明原始字节写入 `game/host_payloads/<sha256>.bin`（内容寻址、原子写 + fsync），随后创建 MemoryHub checkpoint，并以一次 `game/state.json` 原子替换发布槽；崩溃在指针提交前只会留下下次 open 尽力回收的孤儿 / 临时文件，仍被任一槽引用的共享负载不会删除，瞬时占用不阻塞打开。读包先核对完整 SHA-256，再恢复记忆并返回 `GameBundleLoadReport { game, host_payload }`；缺失或篡改在恢复记忆 / 创建安全槽前返回 `Corrupt`。`.digest` 是库计算的负载 SHA-256；零字节合法，负载不压缩 / 加密、不受 32 MiB 状态预算约束。读包成功会持久化 `pending_host_apply`，宿主应用字节并调用 `acknowledge_host_applied` 前所有会改变游戏状态 / Hub 的公共 `&mut self` 入口都在副作用前拒绝（含 `commit_turn / maintain / host_confirm_knowledge / record_memory_feedback` 与批量 trigger）；崩溃或重开后可用 `pending_host_payload()` 重取已核验的同一字节继续恢复。托管来源用私有槽标记保存，不靠摘要格式猜测，旧 SHA-256 外部绑定不会被误认。`save_game_with_host_state` 的外部引用语义不变；宿主把字节应用到自己的运行时 / 文件仍须使用幂等加载或原子替换。
+- **游戏状态版本**：为不让仍只认识旧字段的已发布二进制静默丢弃托管来源标记、待宿主应用意图并误清理负载，`GAME_VERSION` 从 4 升为 **5**；v1 / v2 / v3 / v4 缺字段自动迁移并写回 v5，旧二进制会拒绝 v5。底层 Hub `SCHEMA_VERSION` 不变。
+- **回归与示例**：`tests/game_save_bundle.rs` 5 项覆盖二进制 / 空负载往返、重开与重新取字节、篡改 / 缺失在读档前拒绝、覆盖与共享内容寻址的孤儿 / 临时文件回收、无效请求不留负载、旧普通 / 外部绑定读取边界，待宿主应用意图跨重开阻止状态分歧直到显式确认，以及 `maintain / host_confirm_knowledge` 等直写 Hub 入口在确认前不留任何副作用；模块内新增 1 项模拟 `requires_host_apply` 读档中断并在 open 中转入持久待应用项的恢复回归；`examples/game_memory.rs` 改用原子存档包演示。
+
 ## 0.8.1 — 2026-12-25 · 恢复与持久化加固、生命周期及更正修正
 
 - **依赖与 CI 维护**：`fs4` 0.13 升至 1.1.1，锁接口迁移到 `FileExt::try_lock` / `try_lock_shared` 与 `TryLockError`；只有 `WouldBlock` 映射为已有的 `Locked` / 诊断占用，其他 I/O 错误继续向上返回。`sha2` 升至并精确锁定仍支持 Rust 1.85.1 的 0.11.0，并通过 Dependabot 规则暂不追需要 Rust 1.88 的 0.11.1+；`actions/checkout` 升至 v7.0.1 并维持完整 commit SHA pin。未修改状态格式、公开 API 或 MSRV。

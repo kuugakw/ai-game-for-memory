@@ -5,6 +5,7 @@
 //! 保存的角色、关系、承诺、场景一起绑定。直接使用 [`MemoryHub`] 会绕过这些约束，不应与同一
 //! 工作区的 `GameMemory` 混用。
 
+mod bundle;
 mod cognition;
 mod model;
 mod overlay;
@@ -28,7 +29,7 @@ use crate::util;
 pub use model::*;
 
 const GAME_FORMAT: &str = "agfm-game-memory";
-const GAME_VERSION: u32 = 4;
+const GAME_VERSION: u32 = 5;
 
 /// 单个游戏工作区 `state.json` 的持久化上限。每次缓冲写入都会检查，
 /// 包含已提交快照、存档槽与完整 pending；超限返回 `InvalidInput` 且不改变状态。
@@ -71,6 +72,9 @@ fn pending_mutation_count(state: &GameStateFile) -> usize {
 struct SaveSlot {
     info: SaveSlotInfo,
     snapshot: GameSnapshot,
+    /// 由 `save_game_bundle` 托管的内容寻址负载摘要；旧槽与外部引用槽没有这个标记。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_payload_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +84,9 @@ struct PendingLoad {
     safety_save_id: Option<String>,
     #[serde(default)]
     safety_checkpoint: Option<String>,
+    /// 原子存档包读档在提交最终快照时还必须转入持久化的宿主待应用意图。
+    #[serde(default)]
+    requires_host_apply: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +142,9 @@ struct GameStateFile {
     saves: BTreeMap<String, SaveSlot>,
     pending: Option<PendingTurn>,
     pending_load: Option<PendingLoad>,
+    /// 记忆已恢复到目标，但宿主尚未确认已幂等应用对应负载；确认前拒绝其他变更。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_host_apply: Option<HostStateRef>,
     active_save_id: Option<String>,
 }
 
@@ -147,6 +157,7 @@ impl GameStateFile {
             saves: BTreeMap::new(),
             pending: None,
             pending_load: None,
+            pending_host_apply: None,
             active_save_id: None,
         }
     }
@@ -202,6 +213,10 @@ impl GameMemory {
             game.write_state_unchecked(&game.state)?;
         }
         game.recover_pending_load()?;
+        // 内容寻址负载先落盘、存档槽后提交；若在两者之间退出，留下的只是不可达
+        // 的完整文件。每次打开持有独占锁后回收这些孤儿，不改仍被任何槽引用的负载。
+        // 清理只是卫生工作；瞬时占用 / 权限问题不能让所有记忆与存档都打不开。
+        let _ = game.prune_orphan_host_payloads();
         Ok(game)
     }
 
@@ -225,12 +240,28 @@ impl GameMemory {
         Ok(bytes)
     }
 
+    fn ensure_host_payload_applied(&self) -> Result<()> {
+        if self.state.pending_host_apply.is_some() {
+            return Err(MemoryError::InvalidInput(
+                "上一个原子存档包的宿主负载尚未确认应用；请先完成宿主恢复并调用 acknowledge_host_applied"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 写状态并执行本实例预算。默认预算即公开常量；旧版已超限文件仅获准保持 / 缩小，
     /// 不允许继续增长，因此不会在 open 后失去 discard / commit 的自救路径。
     fn write_state(&mut self, state: &GameStateFile) -> Result<()> {
         // MemoryHub 一旦因回滚失败被隔离，就不能再提交只改游戏状态文件的操作；
         // 否则调用方会误以为管理 / 读档已修复，而上层 Hub 实际仍保留不可用状态。
         self.hub.ensure_usable()?;
+        if self.state.pending_host_apply.is_some() && state.pending_host_apply.is_some() {
+            return Err(MemoryError::InvalidInput(
+                "原子存档包的宿主负载尚未确认应用；请先完成宿主恢复并调用 acknowledge_host_applied"
+                    .into(),
+            ));
+        }
         let mutations = pending_mutation_count(state);
         if mutations > self.pending_mutation_limit {
             return Err(MemoryError::InvalidInput(format!(
@@ -296,6 +327,7 @@ impl GameMemory {
     /// 可能已被部分改写，pending 必须冻结，只允许重试 `commit_turn`，不能追加
     /// 操作、调整关系或通过其他缓冲写入口绕过重试时的顺序预检。
     fn pending_turn_for_mutation(&self) -> Result<&PendingTurn> {
+        self.ensure_host_payload_applied()?;
         let pending = self.pending_turn()?;
         self.ensure_pending_not_frozen()?;
         Ok(pending)
@@ -348,6 +380,7 @@ impl GameMemory {
 
     fn ensure_admin_operation_allowed(&mut self) -> Result<()> {
         self.recover_pending_load()?;
+        self.ensure_host_payload_applied()?;
         if self.state.pending.is_some() {
             return Err(MemoryError::InvalidInput(
                 "角色 / scope / 场景是宿主管理操作，有未提交回合时不能修改；请先 commit_turn / discard_turn"
@@ -524,6 +557,7 @@ impl GameMemory {
     /// 不需要确认——`holder` 已经表达归属；此方法只用于独立的人类 / 宿主确认。
     pub fn host_confirm_knowledge(&mut self, doc_id: &str) -> Result<KnowledgeDoc> {
         self.recover_pending_load()?;
+        self.ensure_host_payload_applied()?;
         if self.state.pending.is_some() {
             return Err(MemoryError::InvalidInput(
                 "确认知识是已提交治理操作；请先 commit_turn / discard_turn".into(),
@@ -539,6 +573,7 @@ impl GameMemory {
     /// 打开一个新回合；游戏时间不得早于当前已提交时间。
     pub fn begin_turn(&mut self, game_time: i64) -> Result<u64> {
         self.recover_pending_load()?;
+        self.ensure_host_payload_applied()?;
         if self.state.pending.is_some() {
             return Err(MemoryError::InvalidInput(
                 "已有未提交回合；请先 commit_turn / discard_turn".into(),
@@ -603,6 +638,7 @@ impl GameMemory {
 
     /// 丢弃当前未提交回合；底层 Hub 从未被改写。
     pub fn discard_turn(&mut self) -> Result<bool> {
+        self.ensure_host_payload_applied()?;
         if self.state.pending.is_none() {
             return Ok(false);
         }
@@ -872,6 +908,7 @@ impl GameMemory {
     /// `Updated` 等幂等结果，Episode 重试报告 `EpisodeAlreadyPresent`。同一回合内不允许对同一
     /// 知识 / Episode ID 缓冲多条写入，避免重放破坏幂等。
     pub fn commit_turn(&mut self) -> Result<TurnCommitReport> {
+        self.ensure_host_payload_applied()?;
         let pending = self.state.pending.clone().ok_or_else(|| {
             MemoryError::InvalidInput("当前没有打开的回合；请先 begin_turn".into())
         })?;
@@ -2911,6 +2948,7 @@ impl GameMemory {
     /// 需要没有未提交回合；不会后台调度。底层生命周期 / 巩固可能部分完成，重试幂等。
     pub fn maintain(&mut self, policy: &MaintenancePolicy) -> Result<MaintenanceReport> {
         self.recover_pending_load()?;
+        self.ensure_host_payload_applied()?;
         if self.state.pending.is_some() {
             return Err(MemoryError::InvalidInput(
                 "整理不能在未提交回合中运行；请先 commit_turn / discard_turn".into(),
@@ -2978,7 +3016,7 @@ impl GameMemory {
                 "save_id 前缀 `__safety_` 为自动保护槽保留".into(),
             ));
         }
-        self.save_game_internal(save_id, label, false, None)
+        self.save_game_internal(save_id, label, false, None, None)
     }
 
     /// 保存记忆并将宿主真实游戏存档引用绑定到此槽；宿主状态本体仍由宿主保存。
@@ -2993,7 +3031,7 @@ impl GameMemory {
         host_state: HostStateRef,
     ) -> Result<GameSaveReport> {
         validate_host_state_ref(&host_state)?;
-        self.save_game_internal(save_id, label, false, Some(host_state))
+        self.save_game_internal(save_id, label, false, Some(host_state), None)
     }
 
     fn save_game_internal(
@@ -3002,6 +3040,7 @@ impl GameMemory {
         label: Option<&str>,
         is_safety: bool,
         host_state: Option<HostStateRef>,
+        host_payload_digest: Option<&str>,
     ) -> Result<GameSaveReport> {
         let save_id = save_id.trim();
         if save_id.is_empty() {
@@ -3020,7 +3059,25 @@ impl GameMemory {
         if let Some(reference) = &host_state {
             validate_host_state_ref(reference)?;
         }
+        if let Some(digest) = host_payload_digest {
+            if is_safety
+                || !bundle::is_managed_digest(digest)
+                || host_state
+                    .as_ref()
+                    .and_then(|reference| reference.digest.as_deref())
+                    != Some(digest)
+            {
+                return Err(MemoryError::InvalidInput(
+                    "托管宿主负载必须由普通槽携带与 SHA-256 一致的引用".into(),
+                ));
+            }
+        }
         self.recover_pending_load()?;
+        if self.state.pending_host_apply.is_some() {
+            return Err(MemoryError::InvalidInput(
+                "上一个原子存档包的宿主负载尚未确认应用；请先完成宿主恢复并调用 acknowledge_host_applied".into(),
+            ));
+        }
         let label = label
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -3050,6 +3107,7 @@ impl GameMemory {
             SaveSlot {
                 info: info.clone(),
                 snapshot: next.current.clone(),
+                host_payload_digest: host_payload_digest.map(str::to_string),
             },
         );
         // checkpoint 可能已经成为孤儿，但未被当前状态引用；重试会创建新的完整绑定。
@@ -3095,6 +3153,14 @@ impl GameMemory {
     /// 读取前会把当前完整游戏状态自动保存为一个 `__safety_*` 槽；返回的 `safety_save_id`
     /// 可通过 `load_game` 整体回到读档前。中途退出时下次打开会按恢复意图重试；有未提交回合时拒绝。
     pub fn load_game(&mut self, save_id: &str) -> Result<GameLoadReport> {
+        self.load_game_internal(save_id, false)
+    }
+
+    fn load_game_internal(
+        &mut self,
+        save_id: &str,
+        requires_host_apply: bool,
+    ) -> Result<GameLoadReport> {
         let save_id = save_id.trim().to_string();
         if self.state.pending.is_some() {
             return Err(MemoryError::InvalidInput(
@@ -3104,12 +3170,24 @@ impl GameMemory {
         if self.state.pending_load.is_some() {
             self.recover_pending_load()?;
         }
+        if self.state.pending_host_apply.is_some() {
+            return Err(MemoryError::InvalidInput(
+                "上一个原子存档包的宿主负载尚未确认应用；请先完成宿主恢复并调用 acknowledge_host_applied".into(),
+            ));
+        }
         let slot = self
             .state
             .saves
             .get(&save_id)
             .cloned()
             .ok_or_else(|| MemoryError::NotFound(format!("保存槽 `{save_id}` 不存在")))?;
+        if slot.host_payload_digest.is_some() != requires_host_apply {
+            return Err(MemoryError::InvalidInput(if requires_host_apply {
+                format!("保存槽 `{save_id}` 不是由 save_game_bundle 创建，不能按原子存档包读取")
+            } else {
+                format!("保存槽 `{save_id}` 是原子存档包，请使用 load_game_bundle 读取")
+            }));
+        }
         let safety_id = loop {
             let candidate = format!("__safety_{}", util::unique_hex(12));
             if !self.state.saves.contains_key(&candidate) {
@@ -3117,12 +3195,13 @@ impl GameMemory {
             }
         };
         let safety =
-            self.save_game_internal(&safety_id, Some("自动保护：读取存档之前"), true, None)?;
+            self.save_game_internal(&safety_id, Some("自动保护：读取存档之前"), true, None, None)?;
         let mut intent = self.state.clone();
         intent.pending_load = Some(PendingLoad {
             save_id: save_id.clone(),
             safety_save_id: Some(safety.save_id.clone()),
             safety_checkpoint: Some(safety.checkpoint_id.clone()),
+            requires_host_apply,
         });
         self.write_state(&intent)?;
         self.state = intent;
@@ -3143,6 +3222,9 @@ impl GameMemory {
         next.current = slot.snapshot;
         next.pending = None;
         next.pending_load = None;
+        if requires_host_apply {
+            next.pending_host_apply = slot.info.host_state.clone();
+        }
         next.active_save_id = Some(save_id.clone());
         self.write_state(&next)?;
         self.state = next;
@@ -3187,6 +3269,19 @@ impl GameMemory {
         next.current = slot.snapshot;
         next.pending = None;
         next.pending_load = None;
+        if intent.requires_host_apply {
+            let reference = slot.info.host_state.clone().ok_or_else(|| {
+                MemoryError::Corrupt("原子存档包恢复意图引用的槽缺少 host_state".into())
+            })?;
+            if slot.host_payload_digest.as_deref()
+                != Some(reference.digest.as_deref().unwrap_or_default())
+            {
+                return Err(MemoryError::Corrupt(
+                    "原子存档包恢复意图引用的槽缺少匹配的托管负载摘要".into(),
+                ));
+            }
+            next.pending_host_apply = Some(reference);
+        }
         next.active_save_id = Some(intent.save_id.clone());
         self.write_state_unchecked(&next)?;
         self.state = next;
@@ -4268,14 +4363,60 @@ fn validate_state(state: &GameStateFile) -> Result<()> {
                 )));
             }
         }
+        if let Some(digest) = &slot.host_payload_digest {
+            if slot.info.is_safety
+                || !bundle::is_managed_digest(digest)
+                || slot
+                    .info
+                    .host_state
+                    .as_ref()
+                    .and_then(|reference| reference.digest.as_deref())
+                    != Some(digest.as_str())
+            {
+                return Err(MemoryError::Corrupt(format!(
+                    "game 保存槽 `{id}` 的托管宿主负载摘要与引用不一致"
+                )));
+            }
+        }
         validate_snapshot(&slot.snapshot)?;
     }
+    if let Some(reference) = &state.pending_host_apply {
+        if state.pending_load.is_some() {
+            return Err(MemoryError::Corrupt(
+                "pending_load 与 pending_host_apply 不能同时存在".into(),
+            ));
+        }
+        validate_host_state_ref(reference)
+            .map_err(|err| MemoryError::Corrupt(format!("pending_host_apply 不合法：{err}")))?;
+        let valid_reference = state.saves.values().any(|slot| {
+            slot.host_payload_digest.as_deref() == reference.digest.as_deref()
+                && slot.info.host_state.as_ref() == Some(reference)
+        });
+        if !valid_reference {
+            return Err(MemoryError::Corrupt(
+                "pending_host_apply 没有匹配的托管存档槽引用".into(),
+            ));
+        }
+    }
     if let Some(intent) = &state.pending_load {
-        if !state.saves.contains_key(&intent.save_id) {
+        let Some(target_slot) = state.saves.get(&intent.save_id) else {
             return Err(MemoryError::Corrupt(format!(
                 "game 恢复意图引用了不存在的保存槽 `{}`",
                 intent.save_id
             )));
+        };
+        if intent.requires_host_apply
+            && (target_slot.host_payload_digest.is_none()
+                || target_slot.host_payload_digest.as_deref()
+                    != target_slot
+                        .info
+                        .host_state
+                        .as_ref()
+                        .and_then(|reference| reference.digest.as_deref()))
+        {
+            return Err(MemoryError::Corrupt(
+                "原子存档包恢复意图引用的槽缺少匹配的 host_state".into(),
+            ));
         }
         let valid_safety = match (&intent.safety_save_id, &intent.safety_checkpoint) {
             (None, None) => true,
@@ -4499,6 +4640,7 @@ mod tests {
             save_id: "slot".into(),
             safety_save_id: None,
             safety_checkpoint: None,
+            requires_host_apply: false,
         });
         game.state = intent;
         let snapshot = game.state.clone();
@@ -4548,7 +4690,13 @@ mod tests {
         game.commit_turn().unwrap();
         let slot = game.state.saves.get("slot").unwrap().clone();
         let safety = game
-            .save_game_internal("__safety_recovery", Some("自动保护：恢复报告"), true, None)
+            .save_game_internal(
+                "__safety_recovery",
+                Some("自动保护：恢复报告"),
+                true,
+                None,
+                None,
+            )
             .unwrap();
 
         // 模拟：恢复意图已写盘且 MemoryHub 已恢复到目标，但最终游戏快照写入前进程退出。
@@ -4556,6 +4704,7 @@ mod tests {
             save_id: "slot".into(),
             safety_save_id: Some(safety.save_id.clone()),
             safety_checkpoint: Some(safety.checkpoint_id.clone()),
+            requires_host_apply: false,
         });
         let snapshot = game.state.clone();
         game.write_state(&snapshot).unwrap();
@@ -4599,6 +4748,7 @@ mod tests {
             save_id: "slot".into(),
             safety_save_id: None,
             safety_checkpoint: None,
+            requires_host_apply: false,
         });
         let snapshot = game.state.clone();
         game.write_state(&snapshot).unwrap();
@@ -4615,6 +4765,73 @@ mod tests {
         assert_eq!(legacy_report.host_state.as_ref(), Some(&host_state));
         assert!(legacy_report.safety_save_id.is_none());
         assert!(legacy_report.safety_checkpoint.is_none());
+    }
+
+    #[test]
+    fn interrupted_bundle_load_recovers_host_apply_intent_and_blocks_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(10).unwrap();
+        game.remember(
+            RememberRequest::new("The bridge is intact", "world").doc_id("bridge_before"),
+        )
+        .unwrap();
+        game.commit_turn().unwrap();
+        let payload = b"host state paired with the bridge".to_vec();
+        let saved = game
+            .save_game_bundle("slot", None, "host-slot", 3, &payload)
+            .unwrap();
+        let reference = saved.host_state.unwrap();
+        game.begin_turn(20).unwrap();
+        game.remember(
+            RememberRequest::new("The bridge is destroyed", "world").doc_id("bridge_after"),
+        )
+        .unwrap();
+        game.commit_turn().unwrap();
+        let slot = game.state.saves.get("slot").unwrap().clone();
+
+        // 模拟：原子包读档已写 requires_host_apply 意图并恢复 Hub，但最终游戏快照
+        // 尚未提交时进程退出。open 必须同时收尾记忆快照与持久待宿主应用项。
+        game.state.pending_load = Some(PendingLoad {
+            save_id: "slot".into(),
+            safety_save_id: None,
+            safety_checkpoint: None,
+            requires_host_apply: true,
+        });
+        let snapshot = game.state.clone();
+        game.write_state(&snapshot).unwrap();
+        game.hub
+            .restore_memory_checkpoint(
+                &slot.info.checkpoint_id,
+                crate::checkpoint::MemoryRestoreOptions::new().save_current(false),
+            )
+            .unwrap();
+        drop(game);
+
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        assert!(game.state.pending_load.is_none());
+        let recovered = game.take_recovery_report().unwrap();
+        assert_eq!(recovered.save_id, "slot");
+        assert_eq!(recovered.host_state.as_ref(), Some(&reference));
+        assert_eq!(game.pending_host_apply(), Some(&reference));
+        assert_eq!(
+            game.pending_host_payload().unwrap(),
+            Some((reference.clone(), payload))
+        );
+        assert!(matches!(
+            game.save_game("blocked", None),
+            Err(MemoryError::InvalidInput(_))
+        ));
+        let recalled = game
+            .recall_for("alice", &RecallOptions::world("bridge"))
+            .unwrap();
+        assert_eq!(recalled.knowledge.len(), 1);
+        assert_eq!(recalled.knowledge[0].doc_id, "bridge_before");
+        game.acknowledge_host_applied().unwrap();
+        assert!(game.pending_host_apply().is_none());
+        assert!(game.pending_host_payload().unwrap().is_none());
+        game.save_game("after_apply", None).unwrap();
     }
 
     #[test]
@@ -4813,6 +5030,7 @@ mod tests {
             save_id: "unfinished".into(),
             safety_save_id: None,
             safety_checkpoint: None,
+            requires_host_apply: false,
         });
         assert!(matches!(
             game.record_memory_feedback(

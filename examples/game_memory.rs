@@ -71,11 +71,29 @@ fn main() -> Result<(), MemoryError> {
     assert!(prompt.text.contains("天亮前把银色地窖钥匙带回给 Bob"));
     assert!(prompt.text.contains("信任 +0.30"));
 
-    // 把完整记忆和角色 / 关系 / 承诺快照绑定到游戏存档。
-    let saved = game.save_game("before_dawn", Some("天亮前"))?;
+    // 把完整记忆、角色 / 关系 / 承诺快照与宿主状态放进同一个可原子发布的存档包。
+    // 真实宿主可以传入序列化后的游戏世界；这里用一小段不透明字节作演示。
+    let host_payload = br#"{"scene":"east_tower","player_alive":true,"game_time":10}"#;
+    let saved = game.save_game_bundle(
+        "before_dawn",
+        Some("天亮前（含宿主状态）"),
+        "host-before-dawn",
+        1,
+        host_payload,
+    )?;
     println!(
-        "\n已存档 {}：turn={} time={} checkpoint={}",
-        saved.save_id, saved.turn, saved.game_time, saved.checkpoint_id
+        "\n已存档 {}：turn={} time={} checkpoint={} host_digest={}",
+        saved.save_id,
+        saved.turn,
+        saved.game_time,
+        saved.checkpoint_id,
+        saved
+            .host_state
+            .as_ref()
+            .unwrap()
+            .digest
+            .as_deref()
+            .unwrap()
     );
 
     // 一条没有被存档的坏结局时间线。
@@ -96,14 +114,18 @@ fn main() -> Result<(), MemoryError> {
         1
     );
 
-    // 读档恢复底层记忆，也恢复 Alice 仍活着、承诺仍 Open、时间仍为 10 的游戏层快照。
-    let loaded = game.load_game("before_dawn")?;
+    // 先核验摘要再恢复记忆，并归还宿主原本保存的完整字节；宿主随后应用这些字节。
+    let loaded_bundle = game.load_game_bundle("before_dawn")?;
+    let loaded = loaded_bundle.game;
+    assert_eq!(loaded_bundle.host_payload, host_payload);
     assert_eq!(loaded.turn, 1);
     assert_eq!(loaded.game_time, 10);
     let after_load = game.recall_for("alice", &RecallOptions::new("钥匙"))?;
     assert_eq!(after_load.episodes[0].episode.episode_id, "ep_key_offer");
     assert_eq!(after_load.commitments[0].commitment_id, "cm_key_promise");
     assert_eq!(game.info().turn, 1);
+    // 真实宿主在这里应用 host_payload；确认成功后，记忆才继续接受新的回合写入。
+    game.acknowledge_host_applied()?;
     println!(
         "\n读档 {} 成功：回到 turn={} time={}，坏结局时间线已被丢弃。",
         loaded.save_id,

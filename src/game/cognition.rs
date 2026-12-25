@@ -435,6 +435,7 @@ impl GameMemory {
     {
         let request_count = requests.len();
         self.ensure_no_pending_load()?;
+        self.ensure_host_payload_applied()?;
         if request_count > MAX_GAME_BATCH_REQUESTS {
             return Err(MemoryError::InvalidInput(format!(
                 "{operation} 单批最多 {MAX_GAME_BATCH_REQUESTS} 个请求"
@@ -1610,6 +1611,7 @@ impl GameMemory {
         feedback: MemoryFeedback,
     ) -> Result<MemoryUsage> {
         self.ensure_no_pending_load()?;
+        self.ensure_host_payload_applied()?;
         self.ensure_pending_not_frozen()?;
         let actor_id = actor_id.trim();
         if !self.state.current.actors.contains_key(actor_id) {
@@ -2256,6 +2258,7 @@ impl GameMemory {
         write_mode: StateWriteMode,
     ) -> Result<TriggeredRecall> {
         self.ensure_no_pending_load()?;
+        self.ensure_host_payload_applied()?;
         if request.due_window < 0 {
             return Err(MemoryError::InvalidInput(
                 "到期提醒窗口 due_window 不能为负数".into(),

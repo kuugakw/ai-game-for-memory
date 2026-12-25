@@ -22,7 +22,7 @@ cargo run --locked --example game_cognition
 cargo package --locked
 ```
 
-当前发布的 v0.8.1 为 **266** 项测试（63 个单元测试 + 202 个集成测试 + 1 个文档测试；较 v0.8.0 新增 SHA-256 固定向量、冻结 pending、恢复隔离、持久化错误处理、更正幂等、关系 before、生命周期锚点、图谱身份与 CLI 回归）。已发布的 v0.8.0 为 **257** 项（60 个单元测试 + 196 个集成测试 + 1 个文档测试），v0.7.0 当时为 233 项。当前集成覆盖：流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 游戏宿主绑定 v0.7 / 多人 NPC 扩展 v0.8 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归。覆盖包括：
+已发布的 v0.8.1 为 **266** 项测试（63 个单元测试 + 202 个集成测试 + 1 个文档测试）；当前 main 新增自包含原子存档包，未发布分支为 **272** 项（64 单元 + 207 集成 + 1 文档）。已发布的 v0.8.0 为 **257** 项（60 个单元测试 + 196 个集成测试 + 1 个文档测试），v0.7.0 当时为 233 项。当前集成覆盖：流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 游戏宿主绑定 v0.7 / 多人 NPC 扩展 v0.8 / 游戏原子存档包 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归。覆盖包括：
 
 - 供应链门禁：Actions 全部 pin 到 commit SHA；独立 `audit` job 用 rustsec/audit-check 检查 `Cargo.lock`（仅有 checks: write 额外权限），Dependabot 每周检查 Cargo 与 Actions；`SECURITY.md` 说明私有漏洞报告与发布验证边界。
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
@@ -49,6 +49,8 @@ cargo package --locked
 - 0.8 安全 / 工程回归：`src/hub.rs` 验证 poisoned 后 stage / remember / checkpoint / clear_all / close 均拒绝且重开恢复；`src/game/mod.rs` 覆盖 32 MiB 状态与 pending 条目上限、未完成读档时反馈拒绝；`src/util.rs` 覆盖 Windows 设备名哈希；`src/checkpoint.rs` 覆盖非 UTF-8 原生路径 round-trip。
 - 0.8.1 恢复 / 持久化加固回归：`interrupted_commit_retry_is_idempotent` 在真实中断重开后断言冻结 pending 拒绝 remember / 反馈 / 新触发且状态字节不变，重试仍成功；`poisoned_hub_blocks_game_state_writes_and_preserves_recovery_intent` 覆盖 Hub 隔离后普通写、清场、begin_turn、失败读档不落盘且保留恢复意图，重开能自动恢复；`sha256_matches_standard_known_answer_vectors` 固定空串 / `abc` 向量；`clear_transaction_shell_without_manifest_is_removed_on_open` 覆盖无清单事务壳回收；Dependabot 升级由 Windows / WSL 原门禁复跑。
 - 0.8.1 游戏语义回归：`tests/game_social_v07.rs` 覆盖显式 / 自动 replacement ID 的更正重试在同回合与提交后幂等返回、不重复缓冲，以及仅公开占位首次写私下 set / adjust 的 `before=None`；`tests/memory_lifecycle.rs` 覆盖 `valid_from` 修正移动未强化锚点、真实强化优先；`tests/episode_consolidation.rs` 覆盖巩固知识继承来源 Episode 锚点并实际衰减；`tests/knowledge_graph.rs` 覆盖错配概念 / 关系 ID 同时被 doctor 报告并阻止打开；`tests/cli.rs` 覆盖非空 context 被预算淘汰与空文本的人类可读文案区分。
+- 未发布原子存档包回归（`tests/game_save_bundle.rs` 5 项）：非 UTF-8 二进制 / 零字节负载与记忆往返、重开按引用重新取得负载、篡改 / 缺失在创建安全槽和恢复记忆前拒绝、覆盖同槽后回收旧孤儿 / 本库临时文件但保留共享新负载、未知文件不碰、无效请求不留负载，旧普通槽 / 外部引用槽不被误当成托管包，读包后的宿主待应用意图跨重开持续阻止 `begin_turn / save_game`，只有显式确认才解除并可继续保存；`host_confirm_knowledge` 与 `maintain` 在确认前被拒绝且已提交知识文件字节不变，证明门禁发生在任何 Hub 副作用之前。
+- 原子包中断恢复单元回归：模拟 `requires_host_apply` 的 `pending_load` 已写盘且 Hub 已恢复、最终游戏快照尚未提交；重开同时完成快照并保留持久 `pending_host_apply`，记忆已到目标但宿主状态仍待恢复时拒绝新的存档，显式确认后才可继续。
 - 0.8 多 NPC 扩展（`tests/game_npc_scale_v08.rs` 7 个公共 API 回归）：1 / 12 NPC 批量触发后每角色使用次数与回执隔离、重开持久、同批第二个重复 trigger_id 幂等且不增加计数；失败批不写盘且不留下前项使用记录；同批冲突回滚已成功的前项；超 256 trigger / observation 请求在写前拒绝；1 / 12 NPC 批量观察全部成功并重开可召回、失败批恢复且不留下观察；批量与逐次触发返回及最终持久状态（除独立墙钟 `started_at`）逐字段一致。lib 内部回归另注入近满预算使最终写拒绝，确认 trigger / observation 批都恢复批前内存且磁盘字节不变；social 回归覆盖 World + observed_only 断链祖先 fail-closed。`examples/npc_scale_probe.rs` 是可复现的相对诊断探针，测量 1 / 12 / 32 NPC 的召回、顺序 / 批量触发、commit、save。
 - `game/overlay.rs` 的 3 个单元回归直接验证共享有效视图规则：pending 同 key 覆盖不改 current、过滤替换无需保留旧项且新匹配项被加入、显式 delete 后 upsert 优先且过滤可移除另一角色的替代项。全局与按角色视图共用这些函数，避免性能专用路径另写一套叠加语义。
 - lib 的游戏关系视图回归在 pending 同时含同 key delete + upsert 时断言 `effective_relationship` 仍返回 upsert（与 overlay / commit 投影一致），覆盖旧状态或内部损坏数据的防御性边界；正常写 API 不产生这种冲突。

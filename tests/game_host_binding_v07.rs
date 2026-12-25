@@ -61,7 +61,7 @@ fn host_state_reference_round_trips_through_save_load_and_old_slots_default_none
     let game = GameMemory::open(dir.path()).unwrap();
     assert!(game.get_save("slot-one").unwrap().host_state.is_none());
     let migrated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(migrated["version"], json!(4));
+    assert_eq!(migrated["version"], json!(5));
 }
 
 #[test]

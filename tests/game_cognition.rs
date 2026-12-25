@@ -804,7 +804,7 @@ fn v1_game_state_migrates_with_new_fields_defaulted() {
         "evt_legacy"
     );
     let migrated: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(migrated["version"], json!(4));
+    assert_eq!(migrated["version"], json!(5));
     assert!(migrated["current"].get("observations").is_some());
 }
 

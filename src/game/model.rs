@@ -413,6 +413,15 @@ pub struct GameLoadReport {
     pub host_state: Option<HostStateRef>,
 }
 
+/// 读取原子存档包的结果：完整游戏 / 记忆已恢复，并附经摘要核验的宿主状态字节。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameBundleLoadReport {
+    /// 与普通 `load_game` 相同的记忆、安全槽和宿主绑定恢复报告。
+    pub game: GameLoadReport,
+    /// 与该保存槽绑定的宿主状态原始字节，已核验等于保存时登记的 SHA-256。
+    pub host_payload: Vec<u8>,
+}
+
 /// 结构化游戏层状态摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GameInfo {
