@@ -83,6 +83,12 @@
 `GameMemory::write_state` 写盘，不直接接触 Hub、路径或第二写通道。`GameMemory` 的 Deref 仅为
 兼容已有内部字段访问，不把状态仓库或 Domain 方法暴露成新的公开入口。
 
+存档 / 读档与中断恢复由 `src/game/archive.rs` 的短生命周期 `GameArchive` 编排：它借用
+`GameMemory`，顺序写恢复意图、创建 `__safety_*` 自动保护槽、调用 Hub checkpoint 恢复并写回
+游戏快照；原子存档包仍经同一个对象进入托管负载分支。`GameMemory` 只保留公开入口与供内部调用
+的薄桥接，不拥有这份恢复状态机。`GameArchive` 没有 `Drop` 提交、独立状态或第二锁，退出中断
+仍由原有 `pending_load / pending_host_apply` 栅栏恢复。
+
 workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-memory` 不依赖 bridge；bridge
 `agfm-engine-bridge` 依赖根包路径与版本，当前 `publish = false`，待包含所需游戏 API 的核心版本
 发布后再单独发版。根包的 `exclude = ["bridge"]` 防止桥接源码混入核心发布包。
@@ -101,7 +107,8 @@ workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-me
 |---|---|
 | `src/hub.rs` | `MemoryHub` 编排、`stats`、`full_cleanup`、`clear_all` |
 | `bridge/src/lib.rs` | 独立 crate 的 `EngineMemory` 安全句柄、带版本的 JSON 命令协议、错误码归一化；不直接拥有 Store |
-| `src/game/mod.rs` | `GameMemory` 回合缓冲、提交入口、恢复、存档绑定、角色可见性与模型上下文 |
+| `src/game/mod.rs` | `GameMemory` 回合缓冲、提交 / 存档 / 恢复的薄公开入口、角色可见性与模型上下文 |
+| `src/game/archive.rs` | `GameArchive`：保存槽绑定、自动保护槽、读档 / 中断恢复、Hub 恢复与意图次序 |
 | `src/game/turn.rs` | `TurnTransaction`：提交门、顺序投影 / Hub 写入、应用 pending、最后写回 `state.json` |
 | `src/game/store.rs` | `GameStateStore`：游戏状态、路径、序列化、体积 / pending 预算、恢复报告与原子写 |
 | `src/game/social.rs` | 社交领域编排：承诺、关系、派系声望、地点与对应历史；无第二写通道 |

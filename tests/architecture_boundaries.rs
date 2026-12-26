@@ -84,6 +84,27 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
         !social.contains("self.hub") && !social.contains("util::write_atomic"),
         "social operations must use GameMemory's single state-write / Hub boundary"
     );
+    assert!(game.contains("GameArchive::new(self).save_game(save_id, label)"));
+    assert!(game.contains("GameArchive::new(self).load_game(save_id)"));
+    let production = game
+        .split("\n#[cfg(test)]\nmod tests {")
+        .next()
+        .expect("production source precedes tests");
+    assert!(
+        !production.contains("restore_memory_checkpoint"),
+        "save/load/recovery orchestration belongs to GameArchive; only crash simulations may restore directly"
+    );
+    let archive = source("src/game/archive.rs");
+    assert!(archive.contains("pub(super) struct GameArchive<'a>"));
+    assert!(archive.contains("game: &'a mut GameMemory"));
+    assert!(archive.contains("pub(super) fn recover_pending_load"));
+    assert!(archive.contains("self.hub.restore_memory_checkpoint"));
+    assert!(archive.contains("self.write_state(&intent)?"));
+    assert!(archive.contains("intent.requires_host_apply"));
+    assert!(
+        !archive.contains("util::write_atomic"),
+        "GameArchive must write through GameMemory's guarded state boundary"
+    );
 }
 
 #[test]
@@ -96,6 +117,7 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/continuity.rs` |",
         "| `src/game/store.rs` |",
         "| `src/game/social.rs` |",
+        "| `src/game/archive.rs` |",
         "| `src/game/bundle.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",
