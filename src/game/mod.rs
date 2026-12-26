@@ -7,6 +7,7 @@
 
 mod bundle;
 mod cognition;
+mod continuity;
 mod model;
 mod overlay;
 
@@ -26,6 +27,7 @@ use crate::knowledge::{
 use crate::text;
 use crate::util;
 
+use self::continuity::PendingTurn;
 pub use model::*;
 
 const GAME_FORMAT: &str = "agfm-game-memory";
@@ -94,44 +96,6 @@ struct PendingLoad {
 enum PendingMemoryOp {
     Remember { request: Box<RememberRequest> },
     RecordEpisode { request: EpisodeRequest },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingTurn {
-    turn_id: u64,
-    game_time: i64,
-    started_at: String,
-    memory_ops: Vec<PendingMemoryOp>,
-    commitment_upserts: BTreeMap<String, Commitment>,
-    relationship_upserts: BTreeMap<String, Relationship>,
-    #[serde(default)]
-    relationship_deletes: BTreeSet<String>,
-    #[serde(default)]
-    observation_upserts: BTreeMap<String, Observation>,
-    #[serde(default)]
-    summary_upserts: BTreeMap<String, StorySummary>,
-    #[serde(default)]
-    relationship_events: Vec<RelationshipEvent>,
-    #[serde(default)]
-    commitment_events: Vec<CommitmentEvent>,
-    #[serde(default)]
-    usage_upserts: BTreeMap<String, MemoryUsage>,
-    #[serde(default)]
-    event_receipts: BTreeMap<String, EventReceipt>,
-    #[serde(default)]
-    summary_revisions: BTreeMap<String, Vec<StorySummaryRevision>>,
-    #[serde(default)]
-    episode_corrections: BTreeMap<String, EpisodeCorrection>,
-    #[serde(default)]
-    trigger_receipts: BTreeMap<String, TriggerReceipt>,
-    #[serde(default)]
-    actor_suppressions: BTreeMap<String, ActorMemorySuppression>,
-    #[serde(default)]
-    actor_suppression_deletes: BTreeSet<String>,
-    #[serde(default)]
-    faction_reputation_upserts: BTreeMap<String, FactionReputation>,
-    #[serde(default)]
-    commit_started: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,28 +556,7 @@ impl GameMemory {
             .checked_add(1)
             .ok_or_else(|| MemoryError::Corrupt("回合号已耗尽".into()))?;
         let mut next = self.state.clone();
-        next.pending = Some(PendingTurn {
-            turn_id,
-            game_time,
-            started_at: util::now_timestamp(),
-            memory_ops: Vec::new(),
-            commitment_upserts: BTreeMap::new(),
-            relationship_upserts: BTreeMap::new(),
-            relationship_deletes: BTreeSet::new(),
-            observation_upserts: BTreeMap::new(),
-            summary_upserts: BTreeMap::new(),
-            relationship_events: Vec::new(),
-            commitment_events: Vec::new(),
-            usage_upserts: BTreeMap::new(),
-            event_receipts: BTreeMap::new(),
-            summary_revisions: BTreeMap::new(),
-            episode_corrections: BTreeMap::new(),
-            trigger_receipts: BTreeMap::new(),
-            actor_suppressions: BTreeMap::new(),
-            actor_suppression_deletes: BTreeSet::new(),
-            faction_reputation_upserts: BTreeMap::new(),
-            commit_started: false,
-        });
+        next.pending = Some(PendingTurn::new(turn_id, game_time, util::now_timestamp()));
         self.write_state(&next)?;
         self.state = next;
         Ok(turn_id)
@@ -998,47 +941,16 @@ impl GameMemory {
         let trigger_receipts_applied = pending.trigger_receipts.len();
         let actor_suppressions_applied = pending.actor_suppressions.len();
         let faction_reputations_applied = pending.faction_reputation_upserts.len();
+        // 附加账本一次取走；核心回合字段仍在 pending 中供报告与清理使用。
+        let applied = pending.continuity.clone();
         next.current.commitments.extend(pending.commitment_upserts);
-        for key in &pending.relationship_deletes {
+        for key in &applied.relationship_deletes {
             next.current.relationships.remove(key);
         }
         next.current
             .relationships
             .extend(pending.relationship_upserts);
-        next.current
-            .observations
-            .extend(pending.observation_upserts);
-        next.current.summaries.extend(pending.summary_upserts);
-        next.current
-            .relationship_events
-            .extend(pending.relationship_events);
-        next.current
-            .commitment_events
-            .extend(pending.commitment_events);
-        next.current.memory_usage.extend(pending.usage_upserts);
-        next.current.event_receipts.extend(pending.event_receipts);
-        for (summary_id, revisions) in pending.summary_revisions {
-            next.current
-                .summary_revisions
-                .entry(summary_id)
-                .or_default()
-                .extend(revisions);
-        }
-        next.current
-            .episode_corrections
-            .extend(pending.episode_corrections);
-        next.current
-            .trigger_receipts
-            .extend(pending.trigger_receipts);
-        for key in &pending.actor_suppression_deletes {
-            next.current.actor_suppressions.remove(key);
-        }
-        next.current
-            .actor_suppressions
-            .extend(pending.actor_suppressions);
-        next.current
-            .faction_reputations
-            .extend(pending.faction_reputation_upserts);
+        next.current.continuity.apply_pending(applied);
         next.current.turn = pending.turn_id;
         next.current.game_time = pending.game_time;
         next.pending = None;

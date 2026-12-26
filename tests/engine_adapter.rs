@@ -5,10 +5,14 @@ use ai_game_for_memory::{
 use serde_json::{json, Value};
 
 fn call(engine: &mut EngineMemory, command: &EngineCommand) -> Value {
-    let input = serde_json::to_string(command).unwrap();
+    let input = EngineMemory::encode_command(command).unwrap();
     let output = engine.execute_json(&input);
     EngineMemory::parse_envelope(&output)
         .unwrap_or_else(|error| panic!("unexpected error: {error}"))
+}
+
+fn wire(command: &EngineCommand) -> String {
+    EngineMemory::encode_command(command).unwrap()
 }
 
 fn call_raw(engine: &mut EngineMemory, input: &str) -> Value {
@@ -27,6 +31,34 @@ fn json_handle_runs_game_loop_and_atomic_host_restore_across_restart() {
         EngineMemory::parse_envelope("null").unwrap_err().code,
         "invalid_response"
     );
+    let future_response = serde_json::json!({
+        "protocol_version": ai_game_for_memory::ENGINE_PROTOCOL_VERSION + 1,
+        "ok": true,
+        "result": {}
+    });
+    assert_eq!(
+        EngineMemory::parse_envelope(&future_response.to_string())
+            .unwrap_err()
+            .code,
+        "unsupported_protocol_version"
+    );
+    let no_version = call_raw(&mut engine, r#"{"op":"status"}"#);
+    assert_eq!(no_version["protocol_version"], 1);
+    assert_eq!(no_version["ok"], false);
+    assert_eq!(no_version["error"]["code"], "invalid_command");
+    let future_request = call_raw(&mut engine, r#"{"protocol_version":2,"op":"status"}"#);
+    assert_eq!(future_request["protocol_version"], 1);
+    assert_eq!(future_request["ok"], false);
+    assert_eq!(
+        future_request["error"]["code"],
+        "unsupported_protocol_version"
+    );
+    let current = call_raw(&mut engine, r#"{"protocol_version":1,"op":"status"}"#);
+    assert_eq!(
+        current["protocol_version"],
+        ai_game_for_memory::ENGINE_PROTOCOL_VERSION
+    );
+    assert_eq!(current["ok"], true);
     let actor = call(
         &mut engine,
         &EngineCommand::RegisterActor {
@@ -203,7 +235,7 @@ fn json_handle_runs_game_loop_and_atomic_host_restore_across_restart() {
     let mut engine = EngineMemory::open(dir.path()).unwrap();
     let blocked = call_raw(
         &mut engine,
-        &serde_json::to_string(&EngineCommand::BeginTurn { game_time: 30 }).unwrap(),
+        &wire(&EngineCommand::BeginTurn { game_time: 30 }),
     );
     assert_eq!(blocked["ok"], false);
     assert_eq!(blocked["error"]["code"], "invalid_input");
@@ -345,10 +377,9 @@ fn stale_acknowledgement_cannot_clear_the_next_restore_generation() {
     // 迟到 / 重放的 A 确认不能解除 B 的栅栏。
     let stale = call_raw(
         &mut engine,
-        &serde_json::to_string(&EngineCommand::AcknowledgeHostApplied {
+        &wire(&EngineCommand::AcknowledgeHostApplied {
             expected: expected_a.clone(),
-        })
-        .unwrap(),
+        }),
     );
     assert_eq!(stale["ok"], false);
     assert_eq!(stale["error"]["code"], "invalid_input");
@@ -356,7 +387,7 @@ fn stale_acknowledgement_cannot_clear_the_next_restore_generation() {
     assert_eq!(pending["pending"]["payload"], json!([2]));
     let blocked = call_raw(
         &mut engine,
-        &serde_json::to_string(&EngineCommand::BeginTurn { game_time: 4 }).unwrap(),
+        &wire(&EngineCommand::BeginTurn { game_time: 4 }),
     );
     assert_eq!(blocked["ok"], false);
     assert_eq!(blocked["error"]["code"], "invalid_input");
@@ -390,8 +421,8 @@ fn json_protocol_returns_stable_errors_without_partial_state_changes() {
     for malformed in [
         "not json",
         "{",
-        r#"{"op":"teleport"}"#,
-        r#"{"op":"begin_turn"}"#,
+        r#"{"protocol_version":1,"op":"teleport"}"#,
+        r#"{"protocol_version":1,"op":"begin_turn"}"#,
     ] {
         let envelope = call_raw(&mut engine, malformed);
         assert_eq!(envelope["ok"], false);
@@ -400,7 +431,7 @@ fn json_protocol_returns_stable_errors_without_partial_state_changes() {
     }
     let locked_validation = call_raw(
         &mut engine,
-        r#"{"op":"register_actor","actor_id":"Alice","display_name":"Alice"}"#,
+        r#"{"protocol_version":1,"op":"register_actor","actor_id":"Alice","display_name":"Alice"}"#,
     );
     assert_eq!(locked_validation["ok"], false);
     assert_eq!(locked_validation["error"]["code"], "invalid_input");
@@ -424,18 +455,21 @@ fn json_protocol_returns_stable_errors_without_partial_state_changes() {
             request
         },
     };
-    let invalid = call_raw(&mut engine, &serde_json::to_string(&invalid_chain).unwrap());
+    let invalid = call_raw(&mut engine, &wire(&invalid_chain));
     assert_eq!(invalid["ok"], false);
     assert_eq!(invalid["error"]["code"], "invalid_input");
 
     call(&mut engine, &EngineCommand::BeginTurn { game_time: 5 });
-    let duplicate = call_raw(&mut engine, r#"{"op":"begin_turn","game_time":6}"#);
+    let duplicate = call_raw(
+        &mut engine,
+        r#"{"protocol_version":1,"op":"begin_turn","game_time":6}"#,
+    );
     assert_eq!(duplicate["error"]["code"], "invalid_input");
     let recall = EngineCommand::Recall {
         actor_id: "nobody".into(),
         request: EngineRecallRequest::new("anything"),
     };
-    let unknown_actor = call_raw(&mut engine, &serde_json::to_string(&recall).unwrap());
+    let unknown_actor = call_raw(&mut engine, &wire(&recall));
     assert_eq!(unknown_actor["ok"], false);
     assert_eq!(unknown_actor["error"]["code"], "not_found");
     assert_eq!(

@@ -2039,34 +2039,22 @@ pub(crate) struct GameSnapshot {
     pub(crate) turn: u64,
     pub(crate) commitments: BTreeMap<String, Commitment>,
     pub(crate) relationships: BTreeMap<String, Relationship>,
-    #[serde(default)]
-    pub(crate) observations: BTreeMap<String, Observation>,
-    #[serde(default)]
-    pub(crate) summaries: BTreeMap<String, StorySummary>,
-    #[serde(default)]
-    pub(crate) relationship_events: Vec<RelationshipEvent>,
-    #[serde(default)]
-    pub(crate) commitment_events: Vec<CommitmentEvent>,
-    #[serde(default)]
-    pub(crate) memory_usage: BTreeMap<String, MemoryUsage>,
-    #[serde(default)]
-    pub(crate) event_receipts: BTreeMap<String, EventReceipt>,
-    /// 每个摘要 ID 的历史修订快照。
-    #[serde(default)]
-    pub(crate) summary_revisions: BTreeMap<String, Vec<StorySummaryRevision>>,
-    /// Episode 的撤回 / 更正标记。
-    #[serde(default)]
-    pub(crate) episode_corrections: BTreeMap<String, EpisodeCorrection>,
-    /// 触发召回幂等回执。
-    #[serde(default)]
-    pub(crate) trigger_receipts: BTreeMap<String, TriggerReceipt>,
-    /// 角色级明确遗忘 / 屏蔽。
-    #[serde(default)]
-    pub(crate) actor_suppressions: BTreeMap<String, ActorMemorySuppression>,
-    #[serde(default)]
-    pub(crate) factions: BTreeMap<String, Faction>,
-    #[serde(default)]
-    pub(crate) faction_reputations: BTreeMap<String, FactionReputation>,
-    #[serde(default)]
-    pub(crate) locations: BTreeMap<String, LocationNode>,
+    /// 观察 / 摘要 / 历史 / 回执 / 遗忘与阵营地点的附加账本。flatten 保持旧 JSON 形状；
+    /// 字段访问通过 Deref 保持原语义，新增能力应优先加在 `GameContinuityState`。
+    #[serde(flatten)]
+    pub(crate) continuity: crate::game::continuity::GameContinuityState,
+}
+
+impl std::ops::Deref for GameSnapshot {
+    type Target = crate::game::continuity::GameContinuityState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.continuity
+    }
+}
+
+impl std::ops::DerefMut for GameSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.continuity
+    }
 }

@@ -69,7 +69,7 @@ pub use decision::{DecisionAudit, DecisionGate, DecisionRequest, DecisionReview,
 pub use doctor::{diagnose_workspace, DoctorReport, HealthIssue};
 pub use engine::{
     EngineCommand, EngineEnvelope, EngineError, EngineMemory, EnginePendingHost,
-    EngineRecallRequest, EngineReply,
+    EngineRecallRequest, EngineReply, ENGINE_PROTOCOL_VERSION,
 };
 pub use episode::{
     Episode, EpisodeHit, EpisodeParticipantRole, EpisodeRequest, EpisodeRole, EpisodeSearchOptions,

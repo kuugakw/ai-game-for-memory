@@ -50,6 +50,29 @@
                           └───────────────────────────────────────────┘
 ```
 
+上层入口不改变内核的存储所有权：
+
+```text
+        agfm CLI / 其它 Rust 调用方               引擎桥接层（C# / C++ / GDScript 等）
+                    │                                      │ 显式 protocol_version 的 JSON
+                    ▼                                      ▼
+                 MemoryHub ───────────────┐          EngineMemory（安全句柄 / 错误码归一化）
+                    │                     │              │ 只调用公开 GameMemory API
+                    │  十个存储 / 查询组件  └──────────────┤
+                    ▼                                    ▼
+        文件：JSON / JSONL（单写者）                 GameMemory（游戏回合 + 认知账本）
+                                                       ├─ 核心：角色 / 场景 / 时间 / 关系 / 承诺 / pending 写入
+                                                       ├─ GameContinuityState：观察 / 摘要 / 历史 / 回执 / 遗忘
+                                                       ├─ 阵营声望 / 地点；由 continuity 模块拥有
+                                                       └─ game/state.json + Hub checkpoint 存档绑定
+```
+
+`GameMemory` 私有持有 `MemoryHub`，`EngineMemory` 只依赖其公开外观；没有反向依赖或第二套存储。
+核心回合状态与 `GameContinuityState / PendingContinuity` 在 Rust 内是不同所有者，但为了让
+`GAME_VERSION = 5` 的旧 JSON 无需迁移，附加账本仍用 `serde(flatten)` 写为原来的扁平字段。
+这降低了新增认知字段对回合主结构的侵入，**没有**把 `game/state.json` 与 Hub 文件变成同一事务。
+`SCHEMA_VERSION = 3` 约束 Hub 文件格式；跨语言入口目前只有 JSON 命令协议，没有 C ABI。
+
 `MemoryHub` 打开 workspace 时按固定顺序做：校验配置 → 创建目录 → 取独占文件锁 → 检查 / 写入
 `meta.json`（`schema_version`）→ 初始化十个组件。组件之间不互相引用，编排只在 `MemoryHub` 层发生
 （快照包含上下文、清上下文前打快照、归档消耗 staging 等）。
@@ -63,6 +86,13 @@
 | 文件 | 职责 |
 |---|---|
 | `src/hub.rs` | `MemoryHub` 编排、`stats`、`full_cleanup`、`clear_all` |
+| `src/engine.rs` | `EngineMemory` 安全句柄、带版本的 JSON 命令协议、错误码归一化；不直接拥有 Store |
+| `src/game/mod.rs` | `GameMemory` 回合缓冲、顺序投影、提交 / 恢复、存档绑定、角色可见性与模型上下文 |
+| `src/game/cognition.rs` | `GameMemory` 认知操作：观察、转述、召回强度、摘要、遗忘等 |
+| `src/game/continuity.rs` | `GameContinuityState / PendingContinuity` 的附加账本所有权；flatten 保持磁盘兼容 |
+| `src/game/bundle.rs` | 原子宿主存档包：内容寻址负载、待应用栅栏与孤儿回收 |
+| `src/game/model.rs` | 游戏层公共模型与 `GameSnapshot`（组合 continuity，对旧访问保留 Deref） |
+| `src/game/overlay.rs` | pending 覆盖已提交值的纯合并规则（全局 / 按角色共用） |
 | `src/staging.rs` | 第一层：流水记录、滚动文件、崩溃尾巴修复、扫描 |
 | `src/archival.rs` | 第二层：路由、幂等、START_MARKER、计数 |
 | `src/snapshot.rs` | 第三层：快照 CRUD、名称 / 前缀解析、安全 ID |
@@ -578,8 +608,9 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - **整合边界**：`game/` 不属于 `MEMORY_DATA_TARGETS` / `clear_all` / doctor；GameMemory 通过保存槽自己
   保存 / 恢复它，底层 Hub 的 checkpoint 不会捕获游戏层状态。不要直接混用两者写同一 workspace，否则会绕过
   可见性、pending 与存档绑定；`doctor` 目前只诊断 Hub 数据。合法 game pending 在 open 时保留，需显式
-  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3、v0.7 为 4；旧 v1 / v2 / v3 状态缺新字段按
-  empty / 默认步骤加载后写回 v4；Hub 的 `SCHEMA_VERSION` 仍是 2；重开时校验 current / 保存槽并把 pending
+  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3、v0.7 为 4，当前未发布版本为
+  `GAME_VERSION = 5`；旧 v1 / v2 / v3 / v4 状态缺新字段按 empty / 默认步骤加载后写回 v5；
+  Hub 的 `SCHEMA_VERSION = 3`；重开时校验 current / 保存槽并把 pending
   投影为提交后快照再校验（观察置信度 / 摘要证据 / 状态 / 读者 / 有效替代 / 修订历史 / 历史时间 / 使用与反馈 /
   回执 / 更正 / 遗忘 / 公开立场 / 阵营声望 / 地点连接 / 转述链 / 宿主状态引用），同时检查 Active 摘要不得带替代、失效摘要替代必须存在。v0.5 的
   `settle_commitment` 要求 Fulfilled / Broken 有 Episode 证据并写承诺历史；`audit_game_memory` 只读检查
@@ -747,7 +778,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 ### 3.15.7 v0.8.1 后（未发布）：引擎无关安全句柄与长回合保留基准
 
 - **边界选择**：crate 继续保持 `#![forbid(unsafe_code)]`，新增纯安全 Rust `EngineMemory` 而不是在核心中放 `extern "C"` / cdylib 或复制业务逻辑。引擎桥接层（C# / C++ / GDScript 等）可把 JSON 请求转交 `execute_json`；Rust 可调用类型化 `execute`。这是可嵌入的命令句柄协议，不声称已提供目标引擎插件、C ABI、内部线程安全或异步消息泵。
-- **统一错误与命令**：`EngineCommand` 内部标签 `op`（snake_case），`EngineReply` 内部标签 `kind`；所有响应包为 `ok + Option<result> + Option<error>`。`EngineError.code` 稳定映射 `MemoryError`，`message` 仅日志。坏 JSON / 未知命令 / 缺参数都变成 `invalid_command`，未提交失败不会由适配层偷偷提交或丢弃；类型化方法返回 `Result<_, EngineError>`。协议只镜像闭环所需操作，高级 API 仍以原生 Rust 为准。
+- **统一错误、命令与版本边界**：`EngineCommand` 内部标签 `op`（snake_case），`EngineReply` 内部标签 `kind`；所有响应包为 `protocol_version + ok + Option<result> + Option<error>`。线协议当前为 `ENGINE_PROTOCOL_VERSION = 1`；外部请求必须带同值 `protocol_version`，`encode_command` 是规范编码器。缺失字段为 `invalid_command`、其他版本为 `unsupported_protocol_version`，都在反序列化 / 执行业务命令前拒绝；错误响应也回报当前版本，解析器核验它。`EngineError.code` 稳定映射 `MemoryError`，`message` 仅日志。坏 JSON / 未知命令 / 缺参数都变成 `invalid_command`，未提交失败不会由适配层偷偷提交或丢弃；类型化方法返回 `Result<_, EngineError>` 且不经过线格式。协议只镜像闭环所需操作，高级 API 仍以原生 Rust 为准。
 - **原样透传存档状态机**：命令 `save` 调 `save_game_bundle`，`load` 调 `load_game_bundle` 返回记忆报告与已核验宿主字节，`pending_host_payload` / `acknowledge_host_applied` 共用底层持久栅栏。协议确认必须带完整 `expected HostStateRef { state_id, revision, digest }`，而不是裸确认：无待应用时同引用可幂等重放；若新一次加载已有不同待应用引用，迟到旧确认返回 `invalid_input` 且不清栅栏。引擎在待应用时尝试推进同样得到 `invalid_input`，跨句柄重开仍如此。协议不把宿主应用原子化，也不把字节丢进日志；严格 `parse_envelope` 只把成功信封的 result 作为 Ok。JSON 数组传字节（0..255）是互操作折中，桥接层可为真实存档另行做二进制分帧；无新压缩 / 加密 / 远端传输。
 - **确定性保留基准**：`examples/retention_benchmark.rs` 接受 rounds / seed（至少 3 回合），首回合写最早知识锚点、嵌套归因锚点与 Episode 锚点，并用 Alice Witnessed Active 观察让三类锚点都能以默认 Character 模式验证；其后随机唯一词写入新知识，每 3 回合一条随机 Episode、每 5 回合另一嵌套链。约 10 个中途检查点外，保证半程重开一次并在最终状态关闭重开后再跑最后检查，`reopens >= 2` 纳入 passed，丢失返回非零。输出样本 p50 / p95 / max、工作区字节与写入计数。固定种子使回归可重复，但不等于统计分布；默认 720 回合只是较长冒烟，更长的目标引擎测量仍应由宿主完成。无自动衰减 / 后台巩固，因此该基准不是遗忘曲线、吞吐或 SLA。
 

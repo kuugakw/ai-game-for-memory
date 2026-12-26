@@ -25,6 +25,10 @@ use crate::game::{
 };
 use crate::knowledge::RememberRequest;
 
+/// 当前 JSON 线协议版本。请求必须显式携带 `protocol_version`；不兼容版本在反序列化
+/// 业务命令前拒绝，响应信封也总回报本版本。类型化 [`EngineMemory::execute`] 不需要版本字段。
+pub const ENGINE_PROTOCOL_VERSION: u32 = 1;
+
 /// 引擎边界返回的稳定错误；`code` 适合程序分支，`message` 只供日志 / 人读。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineError {
@@ -286,6 +290,8 @@ pub enum EngineReply {
 /// JSON 协议的统一响应包；成功与失败都可直接反序列化为结构化字段。
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineEnvelope {
+    /// 本响应使用的线协议版本。
+    pub protocol_version: u32,
     /// 是否成功。
     pub ok: bool,
     /// 成功结果；失败时缺省。
@@ -410,30 +416,69 @@ impl EngineMemory {
         Ok(reply)
     }
 
-    /// 执行一条 JSON 命令并返回 JSON 响应；坏 JSON / 未知命令也转为统一错误包，
-    /// 不 panic、不退出进程。宿主必须检查顶层 `ok` 后再读 `result` / `error`。
+    /// 把类型化命令编码为当前版本的线格式，供桥接层发送。
+    pub fn encode_command(command: &EngineCommand) -> Result<String, EngineError> {
+        let mut value = serde_json::to_value(command)
+            .map_err(|error| EngineError::new("serialization", error.to_string()))?;
+        value
+            .as_object_mut()
+            .ok_or_else(|| EngineError::new("serialization", "command must encode as an object"))?
+            .insert(
+                "protocol_version".into(),
+                Value::from(ENGINE_PROTOCOL_VERSION),
+            );
+        serde_json::to_string(&value)
+            .map_err(|error| EngineError::new("serialization", error.to_string()))
+    }
+
+    /// 执行一条 JSON 命令并返回 JSON 响应；缺少 / 不兼容 `protocol_version`、坏 JSON
+    /// 或未知命令都转为统一错误包，不 panic、不退出进程。宿主必须检查顶层 `ok`
+    /// 后再读 `result` / `error`，并核对响应版本。
     pub fn execute_json(&mut self, input: &str) -> String {
-        let envelope = match serde_json::from_str::<EngineCommand>(input) {
+        let parsed = match serde_json::from_str::<Value>(input) {
+            Ok(value) => match value.get("protocol_version") {
+                None => Err(EngineError::new(
+                    "invalid_command",
+                    "protocol_version is required",
+                )),
+                Some(version) if version.as_u64() == Some(u64::from(ENGINE_PROTOCOL_VERSION)) => {
+                    serde_json::from_value::<EngineCommand>(value).map_err(|error| {
+                        EngineError::new("invalid_command", error.to_string())
+                    })
+                }
+                Some(_) => Err(EngineError::new(
+                    "unsupported_protocol_version",
+                    format!(
+                        "protocol_version must be {ENGINE_PROTOCOL_VERSION}; refusing incompatible request"
+                    ),
+                )),
+            },
+            Err(error) => Err(EngineError::new("invalid_command", error.to_string())),
+        };
+        let envelope = match parsed {
             Ok(command) => match self.execute(command) {
                 Ok(result) => EngineEnvelope {
+                    protocol_version: ENGINE_PROTOCOL_VERSION,
                     ok: true,
                     result: Some(result),
                     error: None,
                 },
                 Err(error) => EngineEnvelope {
+                    protocol_version: ENGINE_PROTOCOL_VERSION,
                     ok: false,
                     result: None,
                     error: Some(error),
                 },
             },
             Err(error) => EngineEnvelope {
+                protocol_version: ENGINE_PROTOCOL_VERSION,
                 ok: false,
                 result: None,
-                error: Some(EngineError::new("invalid_command", error.to_string())),
+                error: Some(error),
             },
         };
         serde_json::to_string(&envelope).unwrap_or_else(|_| {
-            r#"{"ok":false,"error":{"code":"serialization","message":"response serialization failed"}}"#
+            r#"{"protocol_version":1,"ok":false,"error":{"code":"serialization","message":"response serialization failed"}}"#
                 .to_string()
         })
     }
@@ -446,6 +491,21 @@ impl EngineMemory {
         let object = value
             .as_object()
             .ok_or_else(|| EngineError::new("invalid_response", "response must be an object"))?;
+        match object.get("protocol_version").and_then(Value::as_u64) {
+            Some(version) if version == u64::from(ENGINE_PROTOCOL_VERSION) => {}
+            Some(_) => {
+                return Err(EngineError::new(
+                    "unsupported_protocol_version",
+                    format!("response protocol_version must be {ENGINE_PROTOCOL_VERSION}"),
+                ))
+            }
+            None => {
+                return Err(EngineError::new(
+                    "invalid_response",
+                    "response lacks numeric protocol_version",
+                ))
+            }
+        }
         match object.get("ok").and_then(Value::as_bool) {
             Some(true)
                 if object.get("result").is_some()
