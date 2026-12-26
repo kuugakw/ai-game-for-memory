@@ -89,6 +89,10 @@
 的薄桥接，不拥有这份恢复状态机。`GameArchive` 没有 `Drop` 提交、独立状态或第二锁，退出中断
 仍由原有 `pending_load / pending_host_apply` 栅栏恢复。
 
+快照 / 状态 / 宿主引用及关系态的取值范围校验由 `src/game/validation.rs` 的纯函数独占：只读
+已构造值与请求，返回原 `MemoryError`，不写盘、不取锁、不碰 Hub 或 pending 缓冲。状态仓库、
+回合提交、领域写入、存档和测试通过同一组 `pub(super)` 校验函数共享不变量，不再各自维护版本。
+
 workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-memory` 不依赖 bridge；bridge
 `agfm-engine-bridge` 依赖根包路径与版本，当前 `publish = false`，待包含所需游戏 API 的核心版本
 发布后再单独发版。根包的 `exclude = ["bridge"]` 防止桥接源码混入核心发布包。
@@ -109,6 +113,7 @@ workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-me
 | `bridge/src/lib.rs` | 独立 crate 的 `EngineMemory` 安全句柄、带版本的 JSON 命令协议、错误码归一化；不直接拥有 Store |
 | `src/game/mod.rs` | `GameMemory` 回合缓冲、提交 / 存档 / 恢复的薄公开入口、角色可见性与模型上下文 |
 | `src/game/archive.rs` | `GameArchive`：保存槽绑定、自动保护槽、读档 / 中断恢复、Hub 恢复与意图次序 |
+| `src/game/validation.rs` | 纯游戏状态不变量：快照 / pending 投影、状态全集、关系态度、宿主引用 |
 | `src/game/turn.rs` | `TurnTransaction`：提交门、顺序投影 / Hub 写入、应用 pending、最后写回 `state.json` |
 | `src/game/store.rs` | `GameStateStore`：游戏状态、路径、序列化、体积 / pending 预算、恢复报告与原子写 |
 | `src/game/social.rs` | 社交领域编排：承诺、关系、派系声望、地点与对应历史；无第二写通道 |

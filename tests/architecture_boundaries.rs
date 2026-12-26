@@ -101,9 +101,34 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     assert!(archive.contains("self.hub.restore_memory_checkpoint"));
     assert!(archive.contains("self.write_state(&intent)?"));
     assert!(archive.contains("intent.requires_host_apply"));
+    assert!(archive.contains("fn hub_restore_outcome_unknown"));
+    assert!(archive.contains("hub.poisoned_reason()"));
     assert!(
         !archive.contains("util::write_atomic"),
         "GameArchive must write through GameMemory's guarded state boundary"
+    );
+    assert!(!game.contains("fn validate_snapshot"));
+    assert!(!game.contains("fn validate_state"));
+    assert!(!game.contains("fn validate_attitude"));
+    assert!(!game.contains("fn validate_host_state_ref"));
+    assert!(!game.contains("fn hub_restore_outcome_unknown"));
+    let validation = source("src/game/validation.rs");
+    for validator in [
+        "pub(super) fn validate_attitude",
+        "pub(super) fn validate_snapshot",
+        "pub(super) fn validate_host_state_ref",
+        "pub(super) fn validate_state",
+    ] {
+        assert!(
+            validation.contains(validator),
+            "validation module lacks {validator}"
+        );
+    }
+    assert!(
+        !validation.contains("util::write_atomic")
+            && !validation.contains("std::fs")
+            && !validation.contains("MemoryHub"),
+        "game-state validation must stay pure: no storage, lock or Hub ownership"
     );
 }
 
@@ -118,6 +143,7 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/store.rs` |",
         "| `src/game/social.rs` |",
         "| `src/game/archive.rs` |",
+        "| `src/game/validation.rs` |",
         "| `src/game/bundle.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",

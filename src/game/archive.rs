@@ -304,3 +304,21 @@ impl DerefMut for GameArchive<'_> {
         self.game
     }
 }
+
+/// Hub restore 的错误若非“回滚也失败 / 事务保留待恢复”，可确认旧数据已回滚，
+/// 不应留下永久恢复意图。结构化 poisoned 状态优先于错误文本，避免隔离实例
+/// 被下一次读档 / 管理操作误判为可清理。
+fn hub_restore_outcome_unknown(hub: &MemoryHub, err: &MemoryError) -> bool {
+    if hub.poisoned_reason().is_some() {
+        return true;
+    }
+    match err {
+        MemoryError::Io(io) => {
+            let message = io.to_string();
+            message.contains("回滚也失败")
+                || message.contains("继续恢复事务")
+                || message.contains("事务保留")
+        }
+        _ => false,
+    }
+}
