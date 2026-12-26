@@ -39,24 +39,24 @@ fn typed_participant_roles_round_trip_and_filter_without_text_parsing() {
     let dir = tempfile::tempdir().unwrap();
     let mut game = open_game(dir.path());
     game.begin_turn(10).unwrap();
-    game.record_episode(
-        EpisodeRequest::new(10, "Alice poisoned Bob's tea")
-            .episode_id("ev_poison")
-            .role("alice", EpisodeRole::Actor)
-            .role("bob", EpisodeRole::Patient),
-    )
-    .unwrap();
-    game.record_episode(
-        EpisodeRequest::new(10, "Bob received an antidote")
-            .episode_id("ev_antidote")
-            .role("bob", EpisodeRole::Beneficiary),
-    )
-    .unwrap();
+    let poison_request = EpisodeRequest::new(10, "Alice poisoned Bob's tea")
+        .episode_id("ev_poison")
+        .role("alice", EpisodeRole::Actor)
+        .role("bob", EpisodeRole::Patient);
+    let antidote_request = EpisodeRequest::new(10, "Bob received an antidote")
+        .episode_id("ev_antidote")
+        .role("bob", EpisodeRole::Beneficiary);
+    game.record_episode(poison_request.clone()).unwrap();
+    game.record_episode(antidote_request.clone()).unwrap();
     game.commit_turn().unwrap();
     drop(game);
 
-    let hub = MemoryHub::open(dir.path()).unwrap();
-    let poison = hub.get_episode("ev_poison").unwrap();
+    // GameMemory 写入的持久化格式仍可直接反序列化为核心 Episode；游戏工作区
+    // 不再交给普通 MemoryHub 读取或检索。
+    let poison: Episode = serde_json::from_slice(
+        &fs::read(find_episode_file(&dir.path().join("episodes"), "ev_poison")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(poison.participants, vec!["alice", "bob"]);
     assert_eq!(
         poison.participant_roles,
@@ -67,6 +67,11 @@ fn typed_participant_roles_round_trip_and_filter_without_text_parsing() {
     );
     assert!(poison.caused_by.is_empty());
 
+    // 角色过滤是核心 EpisodeStore 能力；在没有游戏状态的独立核心工作区验证。
+    let filter_dir = tempfile::tempdir().unwrap();
+    let mut hub = MemoryHub::open(filter_dir.path()).unwrap();
+    hub.record_episode(poison_request).unwrap();
+    hub.record_episode(antidote_request).unwrap();
     let options = EpisodeSearchOptions::default();
     let actors = hub
         .search_episodes("", &options.clone().role("alice", EpisodeRole::Actor))
@@ -320,18 +325,22 @@ fn idempotent_ingest_keeps_inline_and_legacy_cause_views_consistent() {
     assert_eq!(game.event_receipts().len(), 3);
     drop(game);
 
-    let hub = MemoryHub::open(dir.path()).unwrap();
-    assert_eq!(
-        hub.get_episode("ev_inline").unwrap().caused_by,
-        vec!["ev_fire"]
-    );
-    let legacy_episode = hub.get_episode("ev_legacy").unwrap();
+    let inline: Episode = serde_json::from_slice(
+        &fs::read(find_episode_file(&dir.path().join("episodes"), "ev_inline")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inline.caused_by, vec!["ev_fire"]);
+    let legacy_episode: Episode = serde_json::from_slice(
+        &fs::read(find_episode_file(&dir.path().join("episodes"), "ev_legacy")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(legacy_episode.caused_by, vec!["ev_fire"]);
     assert!(legacy_episode.participant_roles.is_empty());
-    assert_eq!(
-        hub.get_episode("ev_prices").unwrap().caused_by,
-        vec!["ev_inline"]
-    );
+    let prices: Episode = serde_json::from_slice(
+        &fs::read(find_episode_file(&dir.path().join("episodes"), "ev_prices")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prices.caused_by, vec!["ev_inline"]);
 }
 
 #[test]
@@ -395,15 +404,11 @@ fn legacy_receipt_only_causes_remain_visible_without_rewriting_old_events() {
         "legacy file stays untouched"
     );
 
-    let mut hub = MemoryHub::open(dir.path()).unwrap();
-    assert!(hub
-        .get_episode("ev_old_child")
-        .unwrap()
-        .caused_by
-        .is_empty());
-    assert!(hub.remove_episode("ev_old_child").unwrap());
-    drop(hub);
-    // 删除 Episode 不清除幂等回执；回执也不能把已不存在的 ID 复活成可查询结果。
+    let legacy: Episode = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(legacy.caused_by.is_empty());
+    // 直接移除磁盘上的 Episode 文件模拟外部数据丢失。普通 Hub 的 remove_episode
+    // 不再允许跨入口作用于游戏工作区；缺失文件也不得被幂等回执复活。
+    fs::remove_file(&path).unwrap();
     let game = GameMemory::open(dir.path()).unwrap();
     assert!(matches!(
         game.episode_causality("ev_old_child"),
@@ -468,12 +473,11 @@ fn legacy_pending_request_without_new_fields_opens_and_projects_receipt_edges() 
         vec!["ev_root"]
     );
     drop(game);
-    let hub = MemoryHub::open(dir.path()).unwrap();
-    assert!(hub
-        .get_episode("ev_pending_child")
-        .unwrap()
-        .caused_by
-        .is_empty());
+    let stored: Episode = serde_json::from_slice(
+        &fs::read(find_episode_file(dir.path(), "ev_pending_child")).unwrap(),
+    )
+    .unwrap();
+    assert!(stored.caused_by.is_empty());
     let meta: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.path().join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["schema_version"], 3);

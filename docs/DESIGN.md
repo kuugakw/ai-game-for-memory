@@ -16,7 +16,7 @@
 ### 目标
 
 - 面向**本地 / 离线 AI 应用与游戏**：单机 NPC、游戏服务器、离线 Agent、本地桌面 AI；
-- 单 crate 库 + `agfm` CLI；纯文件 JSON / JSONL，零网络依赖，无数据库 / 无外部服务；
+- 根库 crate + `agfm` CLI，以及独立的 `publish = false` 引擎桥 crate；纯文件 JSON / JSONL，零网络依赖，无数据库 / 无外部服务；
 - 把原型已经验证的“分层”做扎实：崩溃安全、幂等、可恢复、可审计；
 - 吸收插件**跨场景通用**的成熟经验，而不是复制插件架构；
 - 有类型、有测试、有文档、可持续演进。
@@ -628,20 +628,26 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   Created / Updated / StatusChanged / StepChanged 追加 `CommitmentEvent`。关系新增 `set_relationship_with_context /
   adjust_relationship_with_context / remove_relationship_with_context`，上下文可带 reason 和已存在 Episode；
   每次变化在 `RelationshipEvent` 保存 before / after / kind，当前 `Relationship.last_reason` 供提示显示。
-  `maintain` 无 pending 时在当前已提交时间调用 Hub apply_lifecycle、可选 consolidate，再把 due 已过的 Open
-  承诺标 Expired（也追加 StatusChanged 历史）；无后台线程、不自动判违约、不自动由事件改关系。
+  `maintain` 无 pending 时先在 `game/state.json` 持久化 `pending_maintenance`，固定原回合 / 游戏时间 /
+  完整策略，再调用 Hub apply_lifecycle、可选 consolidate，并把 due 已过的 Open 承诺标 Expired（也追加
+  StatusChanged 历史）后清除意图。核心操作失败或两者之间中断时，`open` 或重试 `maintain` 继续同一幂等
+  意图，不按重试时另传的新策略整理；其它入口自动恢复或明确拒绝。自动恢复报告由
+  `take_maintenance_recovery_report()` 一次性取走。无后台线程、不自动判违约、不自动由事件改关系。
   `due_commitments / due_commitment_steps` 与 trigger 的 reminders 都是显式计算，窗口含边界，步骤提醒只含
   Pending / Blocked。角色 / scope / set_scene 是立即写盘的管理操作，不在回合缓冲里，有 pending 时拒绝修改。
   `host_confirm_knowledge` 是独立可信宿主 / 人类 / GM 入口，写 provenance=user，绝不能作为 NPC / 模型工具；
   角色信念不靠确认证明为真。
 - **整合边界**：`game/` 不属于 `MEMORY_DATA_TARGETS` / `clear_all` / doctor；GameMemory 通过保存槽自己
-  保存 / 恢复它，底层 Hub 的 checkpoint 不会捕获游戏层状态。不要直接混用两者写同一 workspace，否则会绕过
-  可见性、pending 与存档绑定；`doctor` 目前只诊断 Hub 数据。合法 game pending 在 open 时保留，需显式
+  保存 / 恢复它，底层 Hub 的 checkpoint 不会捕获游戏层状态。普通 `MemoryHub::open / with_config`
+  发现 `game/state.json` 时在加载或修改前以 `Config` 拒绝接管；只有包内 `with_config_for_game` 供
+  `GameMemory` 使用，从入口上避免普通 Hub 清理 / 恢复游戏工作区的核心半边真相。`doctor` 目前只诊断 Hub
+  数据；已经手工以普通 Hub 改写的旧工作区不在检测范围。合法 game pending 在 open 时保留，需显式
   commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3、v0.7 为 4，当前未发布版本为
   `GAME_VERSION = 5`；旧 v1 / v2 / v3 / v4 状态缺新字段按 empty / 默认步骤加载后写回 v5；
   Hub 的 `SCHEMA_VERSION = 3`；重开时校验 current / 保存槽并把 pending
   投影为提交后快照再校验（观察置信度 / 摘要证据 / 状态 / 读者 / 有效替代 / 修订历史 / 历史时间 / 使用与反馈 /
-  回执 / 更正 / 遗忘 / 公开立场 / 阵营声望 / 地点连接 / 转述链 / 宿主状态引用），同时检查 Active 摘要不得带替代、失效摘要替代必须存在。v0.5 的
+  回执 / 更正 / 遗忘 / 公开立场 / 阵营声望 / 地点连接 / 转述链 / 宿主状态引用），并校验持久维护意图的回合 /
+  时间 / 策略且不得与 pending 回合 / 读档 / 宿主待应用意图并存；同时检查 Active 摘要不得带替代、失效摘要替代必须存在。v0.5 的
   `settle_commitment` 要求 Fulfilled / Broken 有 Episode 证据并写承诺历史；`audit_game_memory` 只读检查
   world 事实未转信念、过期 Open 承诺、孤立观察 / 无证据结算等。摘要 / 观察 / 关系原因 / 步骤提醒都要求宿主或 GM 明确写入，
   不自动从对话抽取；v0.6 / v0.7 的双态度、阵营声望、地点图、转述来源链与冷启动遗忘约束见 §3.15.1–§3.15.2，已不再只有私下数值态度。

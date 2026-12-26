@@ -13,6 +13,8 @@ pub struct GameStateStore {
     pub(super) state: GameStateFile,
     pub(super) state_path: PathBuf,
     pub(super) recovery_report: Option<GameLoadReport>,
+    /// 最近一次自动完成的中断维护报告；只存在内存，取出后清空。
+    pub(super) maintenance_recovery_report: Option<MaintenanceReport>,
     /// 当前实例允许写出的状态上限。默认是 [`MAX_GAME_STATE_BYTES`]；为兼容
     /// v0.7 已合法写出的超大状态，打开时只会抬到该旧文件的实际大小，之后不得再增长。
     pub(super) state_write_limit: usize,
@@ -42,6 +44,7 @@ impl GameStateStore {
                 state,
                 state_path,
                 recovery_report: None,
+                maintenance_recovery_report: None,
                 state_write_limit,
                 pending_mutation_limit,
             },
@@ -58,6 +61,7 @@ impl GameStateStore {
     /// 写状态并执行本实例预算。默认预算即公开常量；旧版已超限文件仅获准保持 / 缩小，
     /// 不允许继续增长，因此不会在 open 后失去 discard / commit 的自救路径。
     pub(super) fn write_state(&mut self, state: &GameStateFile) -> Result<()> {
+        self.ensure_maintenance_transition_allowed(state)?;
         if self.state.pending_host_apply.is_some() && state.pending_host_apply.is_some() {
             return Err(MemoryError::InvalidInput(
                 "原子存档包的宿主负载尚未确认应用；请先完成宿主恢复并调用 acknowledge_host_applied"
@@ -90,7 +94,18 @@ impl GameStateStore {
     /// 仅用于首次创建、旧 GAME_VERSION 升级与中断恢复收尾：这些写不增长新的用户输入，
     /// 必须能在新预算之外完成，否则旧 workspace 会卡在无法 open 的状态。
     pub(super) fn write_state_unchecked(&self, state: &GameStateFile) -> Result<()> {
+        self.ensure_maintenance_transition_allowed(state)?;
         util::write_atomic(&self.state_path, &Self::encode_state(state)?)
+    }
+
+    fn ensure_maintenance_transition_allowed(&self, state: &GameStateFile) -> Result<()> {
+        if self.state.pending_maintenance.is_some() && state.pending_maintenance.is_some() {
+            return Err(MemoryError::InvalidInput(
+                "存在未完成的维护恢复；请重试 maintain 或重新打开 GameMemory，不能继续写入旧快照"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 中断恢复可能恢复到比原 state.json 更大的既有快照；以实际恢复结果重新设定上限。

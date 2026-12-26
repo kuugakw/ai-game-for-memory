@@ -38,6 +38,16 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
         "src/decision.rs",
         "src/behavior.rs",
         "src/context.rs",
+        "src/consolidation.rs",
+        "src/lifecycle.rs",
+        "src/config.rs",
+        "src/doctor.rs",
+        "src/model.rs",
+        "src/util.rs",
+        "src/text.rs",
+        "src/lock.rs",
+        "src/error.rs",
+        "src/hub.rs",
     ] {
         let text = source(path);
         assert!(
@@ -53,6 +63,23 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     );
     assert!(!game.contains("pub hub: MemoryHub"));
     assert!(game.contains("TurnTransaction::new(self).commit()"));
+    let hub = source("src/hub.rs");
+    assert!(
+        hub.contains("pub(crate) fn with_config_for_game(config: Config)")
+            && hub.contains("Self::with_config_inner(config, true)"),
+        "only the crate-internal game constructor may opt into an existing game workspace"
+    );
+    assert!(
+        hub.contains("Self::with_config_inner(config, false)")
+            && hub.contains("workspace.join(\"game\").join(\"state.json\").try_exists()?"),
+        "public MemoryHub constructors must reject game-owned state at open"
+    );
+    assert!(game.contains("MemoryHub::with_config_for_game(config)?"));
+    assert!(!game.contains("MemoryHub::with_config(config)?"));
+    assert!(game.contains("pending_maintenance: Option<PendingMaintenance>"));
+    assert!(game.contains("self.write_state(&next)?;\n        self.state = next;\n        self.store.maintenance_recovery_report = None;\n        self.finish_pending_maintenance()?"));
+    assert!(game.contains("next.pending_maintenance = None;"));
+    assert!(game.contains("pub fn take_maintenance_recovery_report"));
     assert!(
         !game.contains("fn preflight_pending_knowledge"),
         "turn commit ordering belongs to the transaction module"
@@ -73,6 +100,9 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     assert!(store.contains("pub struct GameStateStore"));
     assert!(store.contains("pub(super) fn write_state"));
     assert!(store.contains("pub(super) fn refresh_limits_after_recovery"));
+    assert!(store.contains(
+        "self.state.pending_maintenance.is_some() && state.pending_maintenance.is_some()"
+    ));
     assert!(store.contains("util::write_atomic(&self.state_path"));
     assert!(!store.contains("MemoryHub"));
     assert!(!game.contains("pub fn add_commitment"));
@@ -130,6 +160,7 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
             && !validation.contains("MemoryHub"),
         "game-state validation must stay pure: no storage, lock or Hub ownership"
     );
+    assert!(validation.contains("pending_maintenance 不能与未提交回合"));
 }
 
 #[test]

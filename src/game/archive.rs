@@ -157,9 +157,7 @@ impl<'a> GameArchive<'a> {
                 "有未提交回合，不能读档；请先 commit_turn / discard_turn".into(),
             ));
         }
-        if self.state.pending_load.is_some() {
-            self.recover_pending_load()?;
-        }
+        self.recover_pending_load()?;
         if self.state.pending_host_apply.is_some() {
             return Err(MemoryError::InvalidInput(
                 "上一个原子存档包的宿主负载尚未确认应用；请先完成宿主恢复并调用 acknowledge_host_applied".into(),
@@ -219,6 +217,7 @@ impl<'a> GameArchive<'a> {
         self.write_state(&next)?;
         self.state = next;
         self.recovery_report = None;
+        self.store.maintenance_recovery_report = None;
         let host_state = slot.info.host_state;
         Ok(GameLoadReport {
             save_id,

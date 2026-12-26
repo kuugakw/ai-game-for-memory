@@ -548,6 +548,29 @@ pub(super) fn validate_state(state: &GameStateFile) -> Result<()> {
         }
         validate_snapshot(&slot.snapshot)?;
     }
+    if let Some(intent) = &state.pending_maintenance {
+        if state.pending.is_some()
+            || state.pending_load.is_some()
+            || state.pending_host_apply.is_some()
+        {
+            return Err(MemoryError::Corrupt(
+                "pending_maintenance 不能与未提交回合 / 恢复意图 / 待宿主应用同时存在".into(),
+            ));
+        }
+        if intent.turn != state.current.turn || intent.game_time != state.current.game_time {
+            return Err(MemoryError::Corrupt(
+                "pending_maintenance 的回合 / 游戏时间与当前快照不一致".into(),
+            ));
+        }
+        intent.policy.lifecycle.validate().map_err(|err| {
+            MemoryError::Corrupt(format!("pending_maintenance 的生命周期策略不合法：{err}"))
+        })?;
+        if let Some(policy) = &intent.policy.consolidation {
+            policy.validate().map_err(|err| {
+                MemoryError::Corrupt(format!("pending_maintenance 的巩固策略不合法：{err}"))
+            })?;
+        }
+    }
     if let Some(reference) = &state.pending_host_apply {
         if state.pending_load.is_some() {
             return Err(MemoryError::Corrupt(

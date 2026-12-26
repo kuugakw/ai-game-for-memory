@@ -119,7 +119,22 @@ struct GameStateFile {
     /// 记忆已恢复到目标，但宿主尚未确认已幂等应用对应负载；确认前拒绝其他变更。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_host_apply: Option<HostStateRef>,
+    /// 维护已决定在某个已提交回合上执行；Hub 的归档 / 巩固可能已完成，但游戏层提交尚未落盘。
+    /// 持久保存原策略与时间，使 open 或重试 `maintain` 能继续幂等完成而不是重复选择新策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_maintenance: Option<PendingMaintenance>,
     active_save_id: Option<String>,
+}
+
+/// 跨 Hub 与游戏状态的显式维护意图。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingMaintenance {
+    /// 发起维护时已提交的回合；执行期间不允许再开回合。
+    turn: u64,
+    /// 发起维护时的游戏时间，生命周期 / 承诺到期都按此固定时间计算，重试不漂移。
+    game_time: i64,
+    /// 原始策略，包含生命周期与可选 Episode 巩固。
+    policy: MaintenancePolicy,
 }
 
 impl GameStateFile {
@@ -132,6 +147,7 @@ impl GameStateFile {
             pending: None,
             pending_load: None,
             pending_host_apply: None,
+            pending_maintenance: None,
             active_save_id: None,
         }
     }
@@ -151,8 +167,13 @@ impl GameMemory {
     }
 
     /// 使用完整 MemoryHub 配置打开 / 创建游戏记忆工作区。
+    ///
+    /// 这是包内唯一允许打开已有 `game/state.json` 目录的 Hub 所有权入口。普通
+    /// `MemoryHub::open / with_config` 会拒绝该目录，防止绕过游戏层的恢复协议。
     pub fn with_config(config: Config) -> Result<Self> {
-        let hub = MemoryHub::with_config(config)?;
+        // 游戏层是唯一允许进入已有 game 状态目录的 Hub 持有者；普通 MemoryHub
+        // 构造入口会拒绝接管，防止绕过 pending / 存档 / 回执恢复协议。
+        let hub = MemoryHub::with_config_for_game(config)?;
         let (store, needs_version_write) = GameStateStore::open(hub.workspace())?;
         let mut game = Self { hub, store };
         // 没有已有文件或需要从旧 GAME_VERSION 升级时才写。当前版本文件原样保留，
@@ -242,6 +263,7 @@ impl GameMemory {
     /// 可能已被部分改写，pending 必须冻结，只允许重试 `commit_turn`，不能追加
     /// 操作、调整关系或通过其他缓冲写入口绕过重试时的顺序预检。
     fn pending_turn_for_mutation(&self) -> Result<&PendingTurn> {
+        self.ensure_no_pending_maintenance()?;
         self.ensure_host_payload_applied()?;
         let pending = self.pending_turn()?;
         self.ensure_pending_not_frozen()?;
@@ -264,9 +286,19 @@ impl GameMemory {
     }
 
     fn ensure_no_pending_load(&self) -> Result<()> {
+        self.ensure_no_pending_maintenance()?;
         if self.state.pending_load.is_some() {
             return Err(MemoryError::Corrupt(
                 "存在未完成的读档恢复；请重新打开 GameMemory 或重试 load_game".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_no_pending_maintenance(&self) -> Result<()> {
+        if self.state.pending_maintenance.is_some() {
+            return Err(MemoryError::Corrupt(
+                "存在未完成的维护恢复；请重试 maintain 或重新打开 GameMemory".into(),
             ));
         }
         Ok(())
@@ -812,6 +844,7 @@ impl GameMemory {
     /// `Updated` 等幂等结果，Episode 重试报告 `EpisodeAlreadyPresent`。同一回合内不允许对同一
     /// 知识 / Episode ID 缓冲多条写入，避免重放破坏幂等。
     pub fn commit_turn(&mut self) -> Result<TurnCommitReport> {
+        self.recover_pending_load()?;
         TurnTransaction::new(self).commit()
     }
 
@@ -1530,8 +1563,16 @@ impl GameMemory {
 
     /// 在当前已提交游戏时间显式运行生命周期 / 可选巩固，并把到期 Open 承诺标为 Expired。
     ///
-    /// 需要没有未提交回合；不会后台调度。底层生命周期 / 巩固可能部分完成，重试幂等。
+    /// 需要没有未提交回合；不会后台调度。先用持久 `pending_maintenance` 固定原回合、时间与
+    /// 策略，再写 Hub 并提交游戏层到期结果。失败 / 中断后重试本方法会继续原意图，而不是
+    /// 用新传入的策略重复整理；其它入口由自动恢复或明确拒绝保护。恢复报告统计这次重放
+    /// 实际产生的增量，不恢复退出前已丢失的计数；已经完成的核心效果不会重复累计。
     pub fn maintain(&mut self, policy: &MaintenancePolicy) -> Result<MaintenanceReport> {
+        if self.state.pending_maintenance.is_some() {
+            return self
+                .finish_pending_maintenance()?
+                .ok_or_else(|| MemoryError::Corrupt("维护恢复意图在重试时消失".into()));
+        }
         self.recover_pending_load()?;
         self.ensure_host_payload_applied()?;
         if self.state.pending.is_some() {
@@ -1539,12 +1580,37 @@ impl GameMemory {
                 "整理不能在未提交回合中运行；请先 commit_turn / discard_turn".into(),
             ));
         }
+        policy.lifecycle.validate()?;
+        if let Some(consolidation) = &policy.consolidation {
+            consolidation.validate()?;
+        }
         let game_time = self.state.current.game_time;
         let turn = self.state.current.turn;
+        let mut next = self.state.clone();
+        next.pending_maintenance = Some(PendingMaintenance {
+            turn,
+            game_time,
+            policy: policy.clone(),
+        });
+        // 意图必须先过常规预算写盘；写失败时 Hub 尚未改变。完成阶段才使用恢复写，
+        // 因为它要在 intent 之外追加到期事件并最终清除 intent。
+        self.write_state(&next)?;
+        self.state = next;
+        self.store.maintenance_recovery_report = None;
+        self.finish_pending_maintenance()?
+            .ok_or_else(|| MemoryError::Corrupt("维护意图写入后无法读取".into()))
+    }
+
+    fn finish_pending_maintenance(&mut self) -> Result<Option<MaintenanceReport>> {
+        let Some(intent) = self.state.pending_maintenance.clone() else {
+            return Ok(None);
+        };
+        let game_time = intent.game_time;
+        let turn = intent.turn;
         let lifecycle = self
             .hub
-            .apply_memory_lifecycle(game_time, policy.lifecycle)?;
-        let consolidation = match &policy.consolidation {
+            .apply_memory_lifecycle(game_time, intent.policy.lifecycle)?;
+        let consolidation = match &intent.policy.consolidation {
             Some(policy) => Some(self.hub.consolidate_episodes(policy)?),
             None => None,
         };
@@ -1574,18 +1640,37 @@ impl GameMemory {
                 });
             }
         }
-        if expired_commitments > 0 {
-            next.current.commitment_events.extend(expiry_events);
-            self.write_state(&next)?;
-            self.state = next;
-        }
-        Ok(MaintenanceReport {
+        next.current.commitment_events.extend(expiry_events);
+        next.pending_maintenance = None;
+        // 到这里 Hub 的归档 / 巩固可能已经完成。使用恢复写允许完成原意图追加的到期
+        // 历史并清除 intent；写失败则 intent 仍留在磁盘，后续 open / 重试 maintain 重放。
+        self.write_state_unchecked(&next)?;
+        self.state = next;
+        self.store.refresh_limits_after_recovery()?;
+        Ok(Some(MaintenanceReport {
             turn,
             game_time,
             expired_commitments,
             lifecycle,
             consolidation,
-        })
+        }))
+    }
+
+    fn recover_pending_maintenance(&mut self) -> Result<()> {
+        if let Some(report) = self.finish_pending_maintenance()? {
+            if self.store.maintenance_recovery_report.is_none() {
+                self.store.maintenance_recovery_report = Some(report);
+            }
+        }
+        Ok(())
+    }
+
+    /// 取走最近一次**自动完成的中断维护**报告；不持久化，取出后清空。
+    ///
+    /// `open` 或其它入口自动恢复 `pending_maintenance` 时存入递增式报告；直接重试
+    /// `maintain` 的报告由该调用返回，不重复入队。
+    pub fn take_maintenance_recovery_report(&mut self) -> Option<MaintenanceReport> {
+        self.store.maintenance_recovery_report.take()
     }
 
     // ------------------------------------------------------------------
@@ -1673,6 +1758,7 @@ impl GameMemory {
 
     /// 私有桥接：供打开与前序操作幂等完成中断读档。
     fn recover_pending_load(&mut self) -> Result<()> {
+        self.recover_pending_maintenance()?;
         GameArchive::new(self).recover_pending_load()
     }
 
@@ -2825,5 +2911,159 @@ mod tests {
                 .trust,
             0.8
         );
+    }
+
+    fn maintenance_fixture() -> (tempfile::TempDir, GameMemory, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.register_actor("bob", "Bob").unwrap();
+        game.begin_turn(1).unwrap();
+        let doc = game
+            .remember(RememberRequest::new("An old fact for maintenance", "world").valid_until(9))
+            .unwrap();
+        game.record_episode(
+            EpisodeRequest::new(1, "Alice promised to return the silver key")
+                .kind("promise")
+                .importance(5),
+        )
+        .unwrap();
+        game.commit_turn().unwrap();
+        game.begin_turn(5).unwrap();
+        let promise = game
+            .add_commitment(
+                CommitmentRequest::new(
+                    "alice",
+                    CommitmentKind::Promise,
+                    "Return the silver key to Bob",
+                )
+                .counterparty("bob")
+                .due_at(8),
+            )
+            .unwrap();
+        game.commit_turn().unwrap();
+        game.begin_turn(10).unwrap();
+        game.commit_turn().unwrap();
+        (dir, game, doc, promise.commitment_id)
+    }
+
+    fn aggressive_maintenance() -> MaintenancePolicy {
+        MaintenancePolicy::new(
+            crate::lifecycle::LifecyclePolicy::new(1)
+                .archive_at_or_below(5)
+                .archive_expired(true),
+        )
+        .with_consolidation(
+            crate::consolidation::ConsolidationPolicy::new("episode_summary")
+                .min_importance(5)
+                .include_archived(true),
+        )
+    }
+
+    #[test]
+    fn interrupted_maintenance_replays_and_completes_on_open() {
+        let (dir, mut game, doc_id, commitment_id) = maintenance_fixture();
+        let policy = aggressive_maintenance();
+        let mut intent = game.state.clone();
+        intent.pending_maintenance = Some(PendingMaintenance {
+            turn: game.state.current.turn,
+            game_time: game.state.current.game_time,
+            policy: policy.clone(),
+        });
+        game.write_state(&intent).unwrap();
+        game.state = intent;
+        // 模拟 Hub 已经完成整理，但游戏层的到期承诺 / intent 清除尚未落盘就退出。
+        let already = game
+            .hub
+            .apply_memory_lifecycle(10, policy.lifecycle)
+            .unwrap();
+        assert!(!already.archived_knowledge.is_empty());
+        let already_consolidated = game
+            .hub
+            .consolidate_episodes(policy.consolidation.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(already_consolidated.created, 1);
+        drop(game);
+
+        let mut reopened = GameMemory::open(dir.path()).unwrap();
+        let report = reopened
+            .take_maintenance_recovery_report()
+            .expect("open 应完成持久维护意图并保留一次性报告");
+        assert_eq!(report.turn, 3);
+        assert_eq!(report.game_time, 10);
+        assert_eq!(report.expired_commitments, 1);
+        assert!(report.consolidation.is_some());
+        assert!(reopened.state.pending_maintenance.is_none());
+        assert_eq!(
+            reopened.get_commitment(&commitment_id).unwrap().status,
+            CommitmentStatus::Expired
+        );
+        assert_eq!(
+            reopened.hub.get_knowledge(&doc_id).unwrap().status,
+            crate::lifecycle::LifecycleStatus::Archived
+        );
+        assert_eq!(reopened.hub.list_knowledge(None).len(), 2);
+        assert_eq!(reopened.commitment_history(Some(&commitment_id)).len(), 2);
+        assert!(reopened.take_maintenance_recovery_report().is_none());
+    }
+
+    #[test]
+    fn retrying_maintenance_resumes_the_persisted_policy_not_a_new_argument() {
+        let (_dir, mut game, doc_id, commitment_id) = maintenance_fixture();
+        let original = MaintenancePolicy::new(
+            crate::lifecycle::LifecyclePolicy::new(100)
+                .archive_at_or_below(0)
+                .archive_expired(false),
+        );
+        let mut intent = game.state.clone();
+        intent.pending_maintenance = Some(PendingMaintenance {
+            turn: game.state.current.turn,
+            game_time: game.state.current.game_time,
+            policy: original,
+        });
+        game.write_state(&intent).unwrap();
+        game.state = intent;
+        let blocked = game
+            .remember(RememberRequest::new(
+                "Must wait for maintenance recovery",
+                "world",
+            ))
+            .unwrap_err();
+        assert!(matches!(blocked, MemoryError::Corrupt(_)));
+
+        // 重试者传入激进新策略；恢复必须只完成已经落盘的宽松原策略。
+        let report = game.maintain(&aggressive_maintenance()).unwrap();
+        assert_eq!(report.expired_commitments, 1);
+        assert!(report.lifecycle.archived_knowledge.is_empty());
+        assert!(report.consolidation.is_none());
+        assert_eq!(game.hub.list_knowledge(None).len(), 1);
+        assert_eq!(
+            game.hub.get_knowledge(&doc_id).unwrap().status,
+            crate::lifecycle::LifecycleStatus::Active
+        );
+        assert_eq!(
+            game.get_commitment(&commitment_id).unwrap().status,
+            CommitmentStatus::Expired
+        );
+        assert!(game.state.pending_maintenance.is_none());
+    }
+
+    #[test]
+    fn maintenance_intent_budget_failure_happens_before_hub_side_effects() {
+        let (_dir, mut game, doc_id, commitment_id) = maintenance_fixture();
+        let limit = game.store.state_write_limit;
+        game.store.state_write_limit = 1;
+        let error = game.maintain(&aggressive_maintenance()).unwrap_err();
+        assert!(matches!(error, MemoryError::InvalidInput(_)));
+        assert!(game.state.pending_maintenance.is_none());
+        assert_eq!(
+            game.hub.get_knowledge(&doc_id).unwrap().status,
+            crate::lifecycle::LifecycleStatus::Active
+        );
+        assert_eq!(
+            game.get_commitment(&commitment_id).unwrap().status,
+            CommitmentStatus::Open
+        );
+        game.store.state_write_limit = limit;
     }
 }

@@ -239,8 +239,15 @@ fn nested_belief_is_visible_only_from_its_outer_holder_and_can_be_narrowed() {
     ));
 
     drop(game);
-    let hub = MemoryHub::open(dir.path()).unwrap();
-    let stored = hub.get_knowledge("alice_about_bob").unwrap();
+    // 游戏工作区只能由 GameMemory 接管；持久化结果直接按磁盘契约读取。
+    let stored: KnowledgeDoc = serde_json::from_slice(
+        &fs::read(find_doc_file(
+            &dir.path().join("knowledge"),
+            "alice_about_bob",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(stored.holder.as_deref(), Some("alice"));
     assert_eq!(stored.confidence, Some(0.35));
     assert_eq!(stored.uncertainty, Some(BeliefUncertainty::Probable));
@@ -377,12 +384,14 @@ fn confirmed_nested_perspective_migration_uses_the_full_chain_in_commit_projecti
     game.commit_turn().unwrap();
     drop(game);
 
-    let hub = MemoryHub::open(dir.path()).unwrap();
-    let a = hub.get_knowledge("a").unwrap();
+    let root = dir.path().join("knowledge");
+    let a: KnowledgeDoc =
+        serde_json::from_slice(&fs::read(find_doc_file(&root, "a")).unwrap()).unwrap();
     assert_eq!(a.text, "shared new text");
     assert_eq!(a.holder.as_deref(), Some("alice"));
     assert_eq!(a.perspective, vec!["alice", "carol"]);
-    let b = hub.get_knowledge("b").unwrap();
+    let b: KnowledgeDoc =
+        serde_json::from_slice(&fs::read(find_doc_file(&root, "b")).unwrap()).unwrap();
     assert_eq!(b.text, "shared new text");
     assert_eq!(b.perspective, vec!["alice", "bob"]);
 }

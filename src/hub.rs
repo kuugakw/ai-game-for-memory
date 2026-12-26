@@ -351,17 +351,41 @@ impl LoadedStores {
 }
 
 impl MemoryHub {
-    /// 使用默认配置打开（或创建）一个 workspace。
+    /// 使用默认配置打开（或创建）一个普通记忆 workspace。
+    ///
+    /// 若目录已有 `game/state.json`，返回 [`MemoryError::Config`]；游戏工作区必须由
+    /// [`crate::GameMemory`] 接管，普通 Hub 的清理 / checkpoint / doctor 不理解游戏状态。
     pub fn open(workspace: impl AsRef<Path>) -> Result<Self> {
         Self::with_config(Config::new(workspace.as_ref()))
     }
 
     /// 使用完整配置打开（或创建）一个 workspace。
+    ///
+    /// 与 [`Self::open`] 相同，拒绝接管已有 `game/state.json` 的游戏工作区，避免把
+    /// Hub 的恢复 / 清空作用于只保存了一半真相的数据。该拒绝发生在修改 Hub 元数据前。
     pub fn with_config(config: Config) -> Result<Self> {
+        Self::with_config_inner(config, false)
+    }
+
+    /// 仅供同包的 `GameMemory` 打开可能已含游戏状态的 workspace。
+    ///
+    /// 普通公开构造入口拒绝接管含 `game/state.json` 的目录：Hub 的清理、checkpoint
+    /// 与诊断不认识游戏层的回执 / 约束，分开使用两个句柄会绕过 GameMemory 的恢复协议。
+    pub(crate) fn with_config_for_game(config: Config) -> Result<Self> {
+        Self::with_config_inner(config, true)
+    }
+
+    fn with_config_inner(config: Config, allow_game_workspace: bool) -> Result<Self> {
         config.validate()?;
         let workspace = config.workspace.clone();
         fs::create_dir_all(&workspace)?;
         let lock = WorkspaceLock::acquire(&workspace)?;
+        if !allow_game_workspace && workspace.join("game").join("state.json").try_exists()? {
+            return Err(MemoryError::Config(
+                "该 workspace 已包含游戏层状态（game/state.json）；普通 MemoryHub 不会接管或清理游戏数据，请用 GameMemory 打开它"
+                    .into(),
+            ));
+        }
 
         let meta_path = workspace.join("meta.json");
         let mut meta_to_upgrade: Option<Value> = None;

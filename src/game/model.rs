@@ -1148,7 +1148,7 @@ pub struct TurnCommitReport {
 }
 
 /// 由宿主显式触发的游戏时间整理策略。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaintenancePolicy {
     /// 生命周期归档策略。
     pub lifecycle: LifecyclePolicy,
