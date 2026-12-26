@@ -10,6 +10,12 @@ homepage = "https://github.com/kuugakw/ai-game-for-memory"
 readme = "README.md"
 keywords = ["memory", "agent", "game", "offline", "rag"]
 categories = ["game-development", "artificial-intelligence"]
+exclude = ["bridge"]
+
+[workspace]
+members = ["bridge"]
+default-members = [".", "bridge"]
+resolver = "2"
 
 [lib]
 name = "ai_game_for_memory"

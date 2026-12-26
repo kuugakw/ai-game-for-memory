@@ -1,0 +1,21 @@
+[package]
+name = "agfm-engine-bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85.1"
+description = "Versioned, safe-Rust JSON handle for embedding ai-game-for-memory in game loops."
+license = "MIT"
+repository = "https://github.com/kuugakw/ai-game-for-memory"
+publish = false
+
+[lib]
+name = "agfm_engine_bridge"
+path = "src/lib.rs"
+
+[dependencies]
+ai-game-for-memory = { path = "..", version = "0.8.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -16,14 +16,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::episode::EpisodeRequest;
-use crate::error::MemoryError;
-use crate::game::{
-    ActorProfile, EpisodeCausality, EventIngestRequest, EventIngestResult, GameInfo,
-    GameLoadReport, GameMemory, GameSaveReport, HostStateRef, RecallBundle, RecallMode,
-    RecallOptions, TurnCommitReport,
+use ai_game_for_memory::{
+    ActorProfile, EpisodeCausality, EpisodeRequest, EventIngestRequest, EventIngestResult,
+    GameInfo, GameLoadReport, GameMemory, GameSaveReport, HostStateRef, MemoryError, RecallBundle,
+    RecallMode, RecallOptions, RememberRequest, TurnCommitReport,
 };
-use crate::knowledge::RememberRequest;
 
 /// 当前 JSON 线协议版本。请求必须显式携带 `protocol_version`；不兼容版本在反序列化
 /// 业务命令前拒绝，响应信封也总回报本版本。类型化 [`EngineMemory::execute`] 不需要版本字段。

@@ -9,12 +9,20 @@ fn source(path: &str) -> String {
 
 #[test]
 fn engine_handle_depends_only_on_public_game_facade_not_storage_internals() {
-    let engine = source("src/engine.rs");
+    let engine = source("bridge/src/lib.rs");
     assert!(!engine.contains("crate::hub"));
     assert!(!engine.contains("MemoryHub"));
     assert!(!engine.contains("crate::game::bundle"));
     assert!(!engine.contains("game.hub"));
     assert!(engine.contains("game: GameMemory"));
+    let bridge_manifest = source("bridge/Cargo.toml");
+    assert!(bridge_manifest.contains("name = \"agfm-engine-bridge\""));
+    assert!(bridge_manifest.contains("ai-game-for-memory = { path = \"..\""));
+    assert!(bridge_manifest.contains("publish = false"));
+    let root_manifest = source("Cargo.toml");
+    assert!(root_manifest.contains("members = [\"bridge\"]"));
+    assert!(root_manifest.contains("default-members = [\".\", \"bridge\"]"));
+    assert!(root_manifest.contains("exclude = [\"bridge\"]"));
 }
 
 #[test]
@@ -44,14 +52,25 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
         "Hub stays private inside GameMemory"
     );
     assert!(!game.contains("pub hub: MemoryHub"));
+    assert!(game.contains("TurnTransaction::new(self).commit()"));
+    assert!(
+        !game.contains("fn preflight_pending_knowledge"),
+        "turn commit ordering belongs to the transaction module"
+    );
+    let turn = source("src/game/turn.rs");
+    assert!(turn.contains("pub(super) struct TurnTransaction"));
+    assert!(turn.contains("fn preflight_pending_knowledge"));
+    assert!(turn.contains("self.hub.remember"));
+    assert!(turn.contains("self.write_state(&next)?"));
 }
 
 #[test]
 fn architecture_overview_names_the_real_entry_layers_and_current_storage_versions() {
     let design = source("docs/DESIGN.md");
     for required in [
-        "| `src/engine.rs` |",
+        "| `bridge/src/lib.rs` |",
         "| `src/game/mod.rs` |",
+        "| `src/game/turn.rs` |",
         "| `src/game/continuity.rs` |",
         "| `src/game/bundle.rs` |",
         "`GAME_VERSION = 5`",

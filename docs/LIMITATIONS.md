@@ -26,7 +26,7 @@
 
 20. v0.8 的资源硬上限只覆盖 `GameMemory` 的整状态 32 MiB、pending 条目 1024 与单批 256 个 trigger / observation 请求；它不是通用配额、速率限制或恶意输入隔离系统，也不限制 `save_game_bundle` 的宿主负载大小或累计磁盘占用。`MemoryHub` 直接调用、单字段长度、已提交条目总数与文件数仍由可信宿主控制。多 NPC 优化只减少召回 / 热路径的无关深拷贝与逐次写盘，**没有建立按 actor 的持久索引**：部分过滤仍扫全局 observation / relationship / usage 表，成对关系仍占 O(N²) 存储，单次召回仍随全局回执表、其他角色成对数据、本角色已知事件与候选文本量增长。commit / save 仍处理整状态。JSONL 仍逐条不 fsync；Windows 发布物仍无签名标签 / Trusted Publishing provenance，详见 [SECURITY.md](../SECURITY.md)。
 
-21. 未发布的 `EngineMemory` 是安全 Rust 句柄与 JSON 命令协议，不是 C ABI、引擎插件、托管运行时或网络服务；调用线程 / 互斥、跨语言编组、JSON 字节数组大负载的传输与引擎应用宿主字节仍由宿主负责。错误 `message` 不稳定，只应依赖 `code`。`examples/retention_benchmark.rs` 是固定 seed、单角色、约十次检查点的工作负载，测三类最早锚点是否在召回上限内及样本延迟 / 磁盘大小；没有统计重复、并发吞吐、真实引擎帧预算、任意检索质量、SLA 或跨平台性能比较结论，也不建立自动生命周期衰减，因此不能把它当成通用性能或长期遗忘曲线证明。
+21. 未发布的独立包 `agfm-engine-bridge` 提供 `EngineMemory` 安全 Rust 句柄与版本化 JSON 命令协议，不是 C ABI、引擎插件、托管运行时或网络服务；核心包不包含该协议。调用线程 / 互斥、跨语言编组、JSON 字节数组大负载的传输与引擎应用宿主字节仍由宿主负责。错误 `message` 不稳定，只应依赖 `code`。`examples/retention_benchmark.rs` 是固定 seed、单角色、约十次检查点的工作负载，测三类最早锚点是否在召回上限内及样本延迟 / 磁盘大小；没有统计重复、并发吞吐、真实引擎帧预算、任意检索质量、SLA 或跨平台性能比较结论，也不建立自动生命周期衰减，因此不能把它当成通用性能或长期遗忘曲线证明。
 
 **后续可做（按价值排序）**
 

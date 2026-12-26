@@ -1,6 +1,8 @@
+use agfm_engine_bridge::{
+    EngineCommand, EngineMemory, EngineRecallRequest, ENGINE_PROTOCOL_VERSION,
+};
 use ai_game_for_memory::{
-    BeliefUncertainty, EngineCommand, EngineMemory, EngineRecallRequest, EpisodeRequest,
-    EventIngestRequest, HostStateRef, RememberRequest,
+    BeliefUncertainty, EpisodeRequest, EventIngestRequest, HostStateRef, RememberRequest,
 };
 use serde_json::{json, Value};
 
@@ -32,7 +34,7 @@ fn json_handle_runs_game_loop_and_atomic_host_restore_across_restart() {
         "invalid_response"
     );
     let future_response = serde_json::json!({
-        "protocol_version": ai_game_for_memory::ENGINE_PROTOCOL_VERSION + 1,
+        "protocol_version": ENGINE_PROTOCOL_VERSION + 1,
         "ok": true,
         "result": {}
     });
@@ -54,10 +56,7 @@ fn json_handle_runs_game_loop_and_atomic_host_restore_across_restart() {
         "unsupported_protocol_version"
     );
     let current = call_raw(&mut engine, r#"{"protocol_version":1,"op":"status"}"#);
-    assert_eq!(
-        current["protocol_version"],
-        ai_game_for_memory::ENGINE_PROTOCOL_VERSION
-    );
+    assert_eq!(current["protocol_version"], ENGINE_PROTOCOL_VERSION);
     assert_eq!(current["ok"], true);
     let actor = call(
         &mut engine,

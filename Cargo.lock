@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "agfm-engine-bridge"
+version = "0.1.0"
+dependencies = [
+ "ai-game-for-memory",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ai-game-for-memory"
 version = "0.8.1"
 dependencies = [
