@@ -77,6 +77,12 @@
 投影关系 / 账本、最后原子写回游戏状态；`GameMemory::commit_turn` 仅委托。该对象不拥有锁、磁盘
 或新的持久状态，因此它收口的是职责和排序，不是把跨文件 saga 偷换成跨文件事务。
 
+`GameStateStore` 拥有当前状态、`game/state.json` 路径、旧档兼容预算与一次性恢复报告，并独占
+编码 / 预算检查 / 原子写；`GameMemory` 仍先在每个写入口检查 Hub 隔离门，再委托仓库。社交 API
+（承诺、关系、派系、地点、历史）集中在 `src/game/social.rs` 的领域 `impl`，只通过
+`GameMemory::write_state` 写盘，不直接接触 Hub、路径或第二写通道。`GameMemory` 的 Deref 仅为
+兼容已有内部字段访问，不把状态仓库或 Domain 方法暴露成新的公开入口。
+
 workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-memory` 不依赖 bridge；bridge
 `agfm-engine-bridge` 依赖根包路径与版本，当前 `publish = false`，待包含所需游戏 API 的核心版本
 发布后再单独发版。根包的 `exclude = ["bridge"]` 防止桥接源码混入核心发布包。
@@ -97,6 +103,8 @@ workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-me
 | `bridge/src/lib.rs` | 独立 crate 的 `EngineMemory` 安全句柄、带版本的 JSON 命令协议、错误码归一化；不直接拥有 Store |
 | `src/game/mod.rs` | `GameMemory` 回合缓冲、提交入口、恢复、存档绑定、角色可见性与模型上下文 |
 | `src/game/turn.rs` | `TurnTransaction`：提交门、顺序投影 / Hub 写入、应用 pending、最后写回 `state.json` |
+| `src/game/store.rs` | `GameStateStore`：游戏状态、路径、序列化、体积 / pending 预算、恢复报告与原子写 |
+| `src/game/social.rs` | 社交领域编排：承诺、关系、派系声望、地点与对应历史；无第二写通道 |
 | `src/game/cognition.rs` | `GameMemory` 认知操作：观察、转述、召回强度、摘要、遗忘等 |
 | `src/game/continuity.rs` | `GameContinuityState / PendingContinuity` 的附加账本所有权；flatten 保持磁盘兼容 |
 | `src/game/bundle.rs` | 原子宿主存档包：内容寻址负载、待应用栅栏与孤儿回收 |

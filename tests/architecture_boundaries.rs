@@ -62,6 +62,28 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     assert!(turn.contains("fn preflight_pending_knowledge"));
     assert!(turn.contains("self.hub.remember"));
     assert!(turn.contains("self.write_state(&next)?"));
+    assert!(game.contains("store: GameStateStore"));
+    assert!(!game.contains("pub store: GameStateStore"));
+    assert!(game.contains("self.store.write_state(state)"));
+    assert!(
+        !game.contains("fn encode_state"),
+        "game-state serialization belongs to GameStateStore"
+    );
+    let store = source("src/game/store.rs");
+    assert!(store.contains("pub struct GameStateStore"));
+    assert!(store.contains("pub(super) fn write_state"));
+    assert!(store.contains("pub(super) fn refresh_limits_after_recovery"));
+    assert!(store.contains("util::write_atomic(&self.state_path"));
+    assert!(!store.contains("MemoryHub"));
+    assert!(!game.contains("pub fn add_commitment"));
+    let social = source("src/game/social.rs");
+    assert!(social.contains("pub fn add_commitment"));
+    assert!(social.contains("pub fn relationship_history"));
+    assert!(social.contains("impl GameMemory"));
+    assert!(
+        !social.contains("self.hub") && !social.contains("util::write_atomic"),
+        "social operations must use GameMemory's single state-write / Hub boundary"
+    );
 }
 
 #[test]
@@ -72,6 +94,8 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/mod.rs` |",
         "| `src/game/turn.rs` |",
         "| `src/game/continuity.rs` |",
+        "| `src/game/store.rs` |",
+        "| `src/game/social.rs` |",
         "| `src/game/bundle.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",
