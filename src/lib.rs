@@ -10,7 +10,7 @@
 //! - 概念关系图支持有类型 / 权重的关系与可解释多跳关联，并按知识视角 / 有效期 / 归档状态筛选结果；
 //! - 可按重要度 / 类型 / 时间策略显式批量巩固 Episode 摘要为知识，证据幂等且冲突不自动确认；
 //! - 全量 Memory checkpoint 可恢复全部业务层，并支持保留旧检查点的命名时间线分支；
-//! - [`GameMemory`] 提供游戏循环层：角色可见性、场景召回、模型上下文、显式回合提交与游戏存档绑定；
+//! - 默认启用 `game` feature 时，`GameMemory` 提供游戏循环层：角色可见性、场景召回、模型上下文、显式回合提交与游戏存档绑定；禁用默认 feature 可只构建通用记忆核心；
 //! - 完整文档见仓库 README 与 `docs/DESIGN.md`。
 //!
 //! ```
@@ -41,6 +41,7 @@ pub mod decision;
 pub mod doctor;
 pub mod episode;
 pub mod error;
+#[cfg(feature = "game")]
 pub mod game;
 pub mod graph;
 pub mod hub;
@@ -71,6 +72,7 @@ pub use episode::{
     EpisodeStore, DEFAULT_EPISODE_TOP_K, MAX_EPISODE_IMPORTANCE, MIN_EPISODE_IMPORTANCE,
 };
 pub use error::{MemoryError, Result};
+#[cfg(feature = "game")]
 pub use game::*;
 pub use graph::{
     AssociatedKnowledge, AssociationOptions, AssociationResult, Concept, ConceptHit,

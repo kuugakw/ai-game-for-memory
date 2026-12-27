@@ -2,7 +2,7 @@
 
 > [主页](../README.md) · [文档索引](README.md) · [使用指南](USAGE.md) · [v0.8.1 发布说明](release-notes-v0.8.1.md) · [v0.8.0 发布说明](release-notes-v0.8.0.md)
 
-`GameMemory` 是面向游戏循环的高层入口：在底层 `MemoryHub` 之上管理角色可见性、角色获知、触发式召回、上下文、回合、承诺 / 计划、关系、叙事摘要和游戏存档。`MemoryHub` 仍是存储 / 检索内核；`GameMemory` 私有持有它，不暴露可变 Hub。
+`GameMemory` 是面向游戏循环的高层入口：在底层 `MemoryHub` 之上管理角色可见性、角色获知、触发式召回、上下文、回合、承诺 / 计划、关系、叙事摘要和游戏存档。`MemoryHub` 仍是存储 / 检索内核；`GameMemory` 私有持有它，不暴露可变 Hub。根包默认 feature `game` 启用这一层；只需通用记忆核心时可用 `default-features = false`，此时 `GameMemory` 及游戏专用内部助手不编译，核心 `MemoryHub` 与 `agfm` CLI 保持可用。
 
 可运行切片：
 

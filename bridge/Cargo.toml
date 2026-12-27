@@ -13,7 +13,7 @@ name = "agfm_engine_bridge"
 path = "src/lib.rs"
 
 [dependencies]
-ai-game-for-memory = { path = "..", version = "0.8.1" }
+ai-game-for-memory = { path = "..", version = "0.8.1", features = ["game"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

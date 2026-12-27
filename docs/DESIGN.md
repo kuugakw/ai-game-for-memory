@@ -69,6 +69,10 @@
 
 `GameMemory` 私有持有 `MemoryHub`；`EngineMemory` 位于 workspace 成员 `agfm-engine-bridge`，
 只依赖 `ai-game-for-memory` 的公开外观，核心不依赖亦不导出 bridge，没有反向依赖或第二套存储。
+根包默认启用 `game` feature，包含 `GameMemory`、回合与游戏存档；`default-features = false`
+会从编译、公开导出和文档移除整个 `src/game`，仅供游戏层调用的 `pub(crate)` 预检 / 快照助手
+也不再编译。bridge 显式声明需要 `game`。这给通用核心一个可验证的编译边界，但仍是同一发布包
+内的可选模块，不是两个独立版本化 crate。
 核心回合状态与 `GameContinuityState / PendingContinuity` 在 Rust 内是不同所有者，但为了让
 `GAME_VERSION = 5` 的旧 JSON 无需迁移，附加账本仍用 `serde(flatten)` 写为原来的扁平字段。
 这降低了新增认知字段对回合主结构的侵入，**没有**把 `game/state.json` 与 Hub 文件变成同一事务。

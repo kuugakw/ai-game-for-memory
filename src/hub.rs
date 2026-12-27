@@ -354,7 +354,7 @@ impl MemoryHub {
     /// 使用默认配置打开（或创建）一个普通记忆 workspace。
     ///
     /// 若目录已有 `game/state.json`，返回 [`MemoryError::Config`]；游戏工作区必须由
-    /// [`crate::GameMemory`] 接管，普通 Hub 的清理 / checkpoint / doctor 不理解游戏状态。
+    /// `GameMemory` 接管，普通 Hub 的清理 / checkpoint / doctor 不理解游戏状态。
     pub fn open(workspace: impl AsRef<Path>) -> Result<Self> {
         Self::with_config(Config::new(workspace.as_ref()))
     }
@@ -371,6 +371,7 @@ impl MemoryHub {
     ///
     /// 普通公开构造入口拒绝接管含 `game/state.json` 的目录：Hub 的清理、checkpoint
     /// 与诊断不认识游戏层的回执 / 约束，分开使用两个句柄会绕过 GameMemory 的恢复协议。
+    #[cfg(feature = "game")]
     pub(crate) fn with_config_for_game(config: Config) -> Result<Self> {
         Self::with_config_inner(config, true)
     }
@@ -487,6 +488,7 @@ impl MemoryHub {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "game")]
     pub(crate) fn poison_for_test(&mut self, reason: &str) {
         self.poisoned = Some(reason.to_string());
     }
@@ -858,11 +860,13 @@ impl MemoryHub {
     }
 
     /// 游戏层缓冲写入前的只读预检，不改变任何状态。
+    #[cfg(feature = "game")]
     pub(crate) fn preflight_remember(&self, request: &RememberRequest) -> Result<()> {
         self.knowledge.validate_remember_for_game(request)
     }
 
     /// 游戏层缓冲 Episode 前的只读预检，不改变任何状态。
+    #[cfg(feature = "game")]
     pub(crate) fn preflight_episode(&self, request: &EpisodeRequest) -> Result<()> {
         self.episodes.validate_for_record(request)
     }

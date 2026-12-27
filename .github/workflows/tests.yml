@@ -31,6 +31,12 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo doc --locked --workspace --no-deps
+      - name: Core-only API, tests, lints and docs (no game feature)
+        run: |
+          cargo check --locked -p ai-game-for-memory --no-default-features --lib --bins
+          cargo test --locked -p ai-game-for-memory --no-default-features --lib
+          cargo clippy --locked -p ai-game-for-memory --no-default-features --lib --bins -- -D warnings
+          cargo doc --locked -p ai-game-for-memory --no-default-features --no-deps
       - run: cargo run --locked --quiet --example demo
       - run: cargo run --locked --quiet --example game_episode
       - run: cargo run --locked --quiet --example game_beliefs

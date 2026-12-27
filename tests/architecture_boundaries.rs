@@ -23,6 +23,16 @@ fn engine_handle_depends_only_on_public_game_facade_not_storage_internals() {
     assert!(root_manifest.contains("members = [\"bridge\"]"));
     assert!(root_manifest.contains("default-members = [\".\", \"bridge\"]"));
     assert!(root_manifest.contains("exclude = [\"bridge\"]"));
+    assert!(root_manifest.contains("[features]"));
+    assert!(root_manifest.contains("default = [\"game\"]"));
+    assert!(root_manifest.contains("game = []"));
+    assert!(
+        bridge_manifest.contains("features = [\"game\"]"),
+        "the engine bridge requires the game facade explicitly"
+    );
+    let root_lib = source("src/lib.rs");
+    assert!(root_lib.contains("#[cfg(feature = \"game\")]\npub mod game;"));
+    assert!(root_lib.contains("#[cfg(feature = \"game\")]\npub use game::*;"));
 }
 
 #[test]
@@ -66,7 +76,8 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     let hub = source("src/hub.rs");
     assert!(
         hub.contains("pub(crate) fn with_config_for_game(config: Config)")
-            && hub.contains("Self::with_config_inner(config, true)"),
+            && hub.contains("Self::with_config_inner(config, true)")
+            && hub.contains("#[cfg(feature = \"game\")]\n    pub(crate) fn with_config_for_game"),
         "only the crate-internal game constructor may opt into an existing game workspace"
     );
     assert!(

@@ -36,7 +36,11 @@ MemoryHub — Rust 库 / agfm CLI
 ```toml
 [dependencies]
 ai-game-for-memory = "0.8.1"
+# 仅使用通用 MemoryHub、不启用 GameMemory 时：
+# ai-game-for-memory = { version = "0.8.1", default-features = false }
 ```
+
+默认 feature `game` 提供完整 SDK（含 `GameMemory`、回合与游戏存档）；`default-features = false` 会从编译、公开 API 和文档中移除游戏层，只保留通用记忆核心与 `agfm` 核心 CLI。该开关是同一发布包内的可选编译边界，不代表两个独立版本化的 crate。
 
 ```rust
 use ai_game_for_memory::{MemoryHub, RememberRequest, SearchOptions};
@@ -88,7 +92,7 @@ cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘
 
 ## 质量与边界
 
-当前发布在 Windows 与 Linux 上通过 **257 项测试**、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
+当前在 Windows 与 Linux 上通过 **295 项默认 feature 测试**、核心-only 构建门禁、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
 
 ## 来源与许可
 

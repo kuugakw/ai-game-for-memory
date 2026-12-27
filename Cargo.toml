@@ -12,6 +12,10 @@ keywords = ["memory", "agent", "game", "offline", "rag"]
 categories = ["game-development", "artificial-intelligence"]
 exclude = ["bridge"]
 
+[features]
+default = ["game"]
+game = []
+
 [workspace]
 members = ["bridge"]
 default-members = [".", "bridge"]

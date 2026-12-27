@@ -360,6 +360,7 @@ impl RememberRequest {
     }
 
     /// 规范化嵌套视角并同步最外层 `holder`；游戏层在持久化缓冲前调用。
+    #[cfg(feature = "game")]
     pub(crate) fn normalize_belief_metadata(&mut self) -> Result<()> {
         let mut holder = self.holder.take().map(|value| value.trim().to_string());
         let perspective = normalize_perspective(&self.perspective, &mut holder)?;
@@ -1187,6 +1188,7 @@ impl KnowledgeStore {
     }
 
     /// 游戏回合缓冲前的完整只读预检：普通字段与外部向量空间。
+    #[cfg(feature = "game")]
     pub(crate) fn validate_remember_for_game(&self, req: &RememberRequest) -> Result<()> {
         self.validate_request(req)?;
         if let Some(vector) = req.vector.as_deref() {

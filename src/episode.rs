@@ -170,6 +170,7 @@ impl Episode {
         )
     }
 
+    #[cfg(feature = "game")]
     pub(crate) fn request_snapshot(&self) -> EpisodeRequest {
         EpisodeRequest {
             episode_id: Some(self.episode_id.clone()),
@@ -256,6 +257,7 @@ impl EpisodeRequest {
 
     /// 按 EpisodeStore::record 的落盘规则规范化字段（ID 只 trim，不自动生成），
     /// 供纠正重试比较原始请求是否相同。
+    #[cfg(feature = "game")]
     pub(crate) fn normalized_for_equality(&self) -> Result<Self> {
         let episode_id = match &self.episode_id {
             Some(id) => {
@@ -305,6 +307,7 @@ impl EpisodeRequest {
     }
 
     /// 规范化可选的角色指派与因果前置，并让角色指派者自动并入参与者。
+    #[cfg(feature = "game")]
     pub(crate) fn normalize_causality(&mut self) -> Result<()> {
         let mut participants =
             normalized_list(std::mem::take(&mut self.participants), "participant")?;
@@ -617,6 +620,7 @@ impl EpisodeStore {
     }
 
     /// 游戏回合缓冲前的完整只读预检，不写盘、不改内存。
+    #[cfg(feature = "game")]
     pub(crate) fn validate_for_record(&self, request: &EpisodeRequest) -> Result<()> {
         required_trimmed(&request.summary, "summary")?;
         required_trimmed(&request.kind, "kind")?;
