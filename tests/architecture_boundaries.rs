@@ -172,6 +172,20 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
         "game-state validation must stay pure: no storage, lock or Hub ownership"
     );
     assert!(validation.contains("pending_maintenance 不能与未提交回合"));
+    let prompt = source("src/game/prompt.rs");
+    assert!(game.contains("mod prompt;"));
+    assert!(!game.contains("impl RecallBundle"));
+    assert!(!game.contains("fn truncate_to_estimated_tokens"));
+    assert!(prompt.contains("impl RecallBundle"));
+    assert!(prompt.contains("pub fn render_prompt"));
+    assert!(prompt.contains("fn truncate_to_estimated_tokens"));
+    assert!(
+        !prompt.contains("write_state")
+            && !prompt.contains("MemoryHub")
+            && !prompt.contains("self.hub")
+            && !prompt.contains("util::write_atomic"),
+        "model prompt projection must consume recalled data without storage or state mutation"
+    );
 }
 
 #[test]
@@ -187,6 +201,7 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/archive.rs` |",
         "| `src/game/validation.rs` |",
         "| `src/game/bundle.rs` |",
+        "| `src/game/prompt.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",
     ] {
