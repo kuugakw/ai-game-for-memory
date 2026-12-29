@@ -186,6 +186,20 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
             && !prompt.contains("util::write_atomic"),
         "model prompt projection must consume recalled data without storage or state mutation"
     );
+    let recall = source("src/game/recall.rs");
+    assert!(game.contains("mod recall;"));
+    assert!(!game.contains("pub fn recall_for"));
+    assert!(!game.contains("fn score_episode_candidate"));
+    assert!(recall.contains("pub fn recall_for(&self"));
+    assert!(recall.contains("fn score_episode_candidate"));
+    assert!(recall.contains("self.ensure_no_pending_load()?"));
+    assert!(
+        !recall.contains("write_state")
+            && !recall.contains("self.hub.remember")
+            && !recall.contains("record_episode(")
+            && !recall.contains("util::write_atomic"),
+        "recall projection must not persist state or commit memory writes"
+    );
 }
 
 #[test]
@@ -202,6 +216,7 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/validation.rs` |",
         "| `src/game/bundle.rs` |",
         "| `src/game/prompt.rs` |",
+        "| `src/game/recall.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",
     ] {

@@ -115,7 +115,7 @@ workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-me
 |---|---|
 | `src/hub.rs` | `MemoryHub` 编排、`stats`、`full_cleanup`、`clear_all` |
 | `bridge/src/lib.rs` | 独立 crate 的 `EngineMemory` 安全句柄、带版本的 JSON 命令协议、错误码归一化；不直接拥有 Store |
-| `src/game/mod.rs` | `GameMemory` 回合缓冲、提交 / 存档 / 恢复的薄公开入口、角色 / 场景可见性与基础召回写入路径 |
+| `src/game/mod.rs` | `GameMemory` 薄公开入口：角色 / 场景管理、显式回合缓冲、提交 / 存档 / 维护委托与状态摘要 |
 | `src/game/archive.rs` | `GameArchive`：保存槽绑定、自动保护槽、读档 / 中断恢复、Hub 恢复与意图次序 |
 | `src/game/validation.rs` | 纯游戏状态不变量：快照 / pending 投影、状态全集、关系态度、宿主引用 |
 | `src/game/turn.rs` | `TurnTransaction`：提交门、顺序投影 / Hub 写入、应用 pending、最后写回 `state.json` |
@@ -127,6 +127,7 @@ workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-me
 | `src/game/model.rs` | 游戏层公共模型与 `GameSnapshot`（组合 continuity，对旧访问保留 Deref） |
 | `src/game/overlay.rs` | pending 覆盖已提交值的纯合并规则（全局 / 按角色共用） |
 | `src/game/prompt.rs` | `RecallBundle::render_prompt`：只读召回结果到有预算模型上下文的确定性投影；不召回、不写状态 |
+| `src/game/recall.rs` | `GameMemory::recall_for`：按角色 scope / 场景 / 意图合并有效视图，生成候选、解释与排序；不写盘或提交回执 |
 | `src/staging.rs` | 第一层：流水记录、滚动文件、崩溃尾巴修复、扫描 |
 | `src/archival.rs` | 第二层：路由、幂等、START_MARKER、计数 |
 | `src/snapshot.rs` | 第三层：快照 CRUD、名称 / 前缀解析、安全 ID |
