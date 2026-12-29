@@ -200,6 +200,37 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
             && !recall.contains("util::write_atomic"),
         "recall projection must not persist state or commit memory writes"
     );
+    let cognition = source("src/game/cognition.rs");
+    let observation = source("src/game/cognition/observation.rs");
+    assert!(cognition.contains("mod observation;"));
+    assert!(cognition.contains("fn run_state_batch<I, T>"));
+    for signature in [
+        "pub fn observe(",
+        "pub fn observe_many(",
+        "fn observe_inner(",
+        "pub fn retell_observation(",
+        "pub fn observation_chain(",
+        "pub fn retract_observation(",
+        "pub fn observations(",
+        "pub fn get_observation(",
+    ] {
+        assert!(
+            observation.contains(signature),
+            "observation module lacks {signature}"
+        );
+        assert!(
+            !cognition.contains(signature),
+            "cognition parent still owns {signature}"
+        );
+    }
+    assert!(
+        !observation.contains("fn run_state_batch")
+            && observation.contains("self.run_state_batch(\"observe_many\"")
+            && observation.contains("self.write_state")
+            && !observation.contains("self.hub")
+            && !observation.contains("util::write_atomic"),
+        "observation writes stay behind parent batch/state guards and never touch Hub or files directly"
+    );
 }
 
 #[test]
@@ -217,6 +248,7 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/bundle.rs` |",
         "| `src/game/prompt.rs` |",
         "| `src/game/recall.rs` |",
+        "| `src/game/cognition/observation.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",
     ] {

@@ -121,7 +121,8 @@ workspace 的两个包职责分离但发布节奏不同：根包 `ai-game-for-me
 | `src/game/turn.rs` | `TurnTransaction`：提交门、顺序投影 / Hub 写入、应用 pending、最后写回 `state.json` |
 | `src/game/store.rs` | `GameStateStore`：游戏状态、路径、序列化、体积 / pending 预算、恢复报告与原子写 |
 | `src/game/social.rs` | 社交领域编排：承诺、关系、派系声望、地点与对应历史；无第二写通道 |
-| `src/game/cognition.rs` | `GameMemory` 认知操作：观察、转述、召回强度、摘要、遗忘等 |
+| `src/game/cognition.rs` | 认知共享有效视图、`run_state_batch`、摘要 / 更正、使用强度 / 触发、遗忘、审计、到期与事件入口 |
+| `src/game/cognition/observation.rs` | 角色观察写入状态机：`observe / observe_many / retell_observation / retract_observation` 与只读查询 / 派生链；不直接写 Hub |
 | `src/game/continuity.rs` | `GameContinuityState / PendingContinuity` 的附加账本所有权；flatten 保持磁盘兼容 |
 | `src/game/bundle.rs` | 原子宿主存档包：内容寻址负载、待应用栅栏与孤儿回收 |
 | `src/game/model.rs` | 游戏层公共模型与 `GameSnapshot`（组合 continuity，对旧访问保留 Deref） |
