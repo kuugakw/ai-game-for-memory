@@ -21,6 +21,7 @@
 - **Character 默认 Episode 只按 Active 观察可见**；World 模式才是 scope 可访问 OR 有观察。`retract_observation(id, reason)` 将该观察及其所有仍 Active 的转述后代标 Retracted、默认不再召回，仍保留审计记录；即使根已撤回，幂等重试仍会修复旧数据里遗留的 Active 后代，已经继承的转述链可继续审计。同 ID 不能复用，纠正请撤回后新建。
 - `retract_episode(id, reason)` 做事实性撤回：Episode 保留审计但从所有召回隐藏，其 Active 观察自动撤回，引用它的 Active 摘要自动失效；`correct_episode(id, replacement_request, reason)` 可同时写替代 Episode，替代事件需宿主重新 observe。`episode_corrections()` / `get_episode_correction(id)` 可查。完全相同的更正重试是幂等成功（显式或自动 replacement ID、同回合 pending 或提交后都可），不会重复缓冲替换；同目标换原因 / ID 或改替换内容则拒绝。
 - 观察只表达“谁通过什么渠道知道”，不自动判断真假、意图或嵌套信念；谎言的撤回 / 覆盖和人物是否在场仍由宿主决定。
+- **更正状态机归属**：`retract_episode / correct_episode / apply_episode_correction / episode_corrections / get_episode_correction` 与私有的摘要失效级联由子模块 `cognition/correction.rs` 独占。它复用父模块的有效更正 / 摘要视图及回合写保护，只经 `write_state` 写游戏层，不提交任何 Hub 写入；唯一直接的 Hub 访问是幂等重试时只读 `get_episode(replacement_id)` 比较替代事件。事实性撤回仍自动撤回该 Episode 的 Active 观察，其他角色的独立观察保留。
 
 ## 2. 触发式召回、使用强度与上下文
 

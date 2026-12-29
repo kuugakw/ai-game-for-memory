@@ -231,6 +231,37 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
             && !observation.contains("util::write_atomic"),
         "observation writes stay behind parent batch/state guards and never touch Hub or files directly"
     );
+    let correction = source("src/game/cognition/correction.rs");
+    assert!(cognition.contains("mod correction;"));
+    assert!(cognition.contains("pub(super) fn effective_episode_corrections"));
+    for signature in [
+        "fn cascade_summary_invalidation(",
+        "pub fn retract_episode(",
+        "pub fn correct_episode(",
+        "fn apply_episode_correction(",
+        "pub fn episode_corrections(",
+        "pub fn get_episode_correction(",
+    ] {
+        assert!(
+            correction.contains(signature),
+            "correction module lacks {signature}"
+        );
+        assert!(
+            !cognition.contains(signature),
+            "cognition parent still owns {signature}"
+        );
+    }
+    assert!(
+        correction.contains("self.effective_episode_corrections()")
+            && correction.contains("self.pending_turn_for_mutation()?")
+            && correction.contains("self.write_state")
+            && correction.matches("self.hub").count() == 1
+            && correction.contains(".get_episode(replacement_id)")
+            && !correction.contains("self.hub.remember")
+            && !correction.contains("self.hub.record_episode")
+            && !correction.contains("util::write_atomic"),
+        "episode corrections reuse guarded state writes; the sole direct Hub access must be the read-only retry comparison"
+    );
 }
 
 #[test]
@@ -249,6 +280,7 @@ fn architecture_overview_names_the_real_entry_layers_and_current_storage_version
         "| `src/game/prompt.rs` |",
         "| `src/game/recall.rs` |",
         "| `src/game/cognition/observation.rs` |",
+        "| `src/game/cognition/correction.rs` |",
         "`GAME_VERSION = 5`",
         "`SCHEMA_VERSION = 3`",
     ] {
