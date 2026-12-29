@@ -5,6 +5,21 @@
 
 use super::*;
 
+/// 单次召回内按 `(来源, 记忆 ID)` 借用索引的已衰减使用强度，避免排序比较器反复拼接 key。
+type UsageStrengths<'a> = BTreeMap<(RecallSource, &'a str), f32>;
+
+fn usage_strength_from(
+    strengths: &UsageStrengths<'_>,
+    source: RecallSource,
+    memory_id: &str,
+) -> f32 {
+    strengths.get(&(source, memory_id)).copied().unwrap_or(0.0)
+}
+
+fn usage_boost_from(strengths: &UsageStrengths<'_>, source: RecallSource, memory_id: &str) -> f64 {
+    1.0 + 0.08 * f64::from(usage_strength_from(strengths, source, memory_id))
+}
+
 impl GameMemory {
     /// 按角色可访问 scope、当前有效期、当前场景与意图组装召回候选。
     ///
@@ -50,10 +65,21 @@ impl GameMemory {
         // NPC 数量增长时，全局状态里的成对关系与观察数量会按 O(N²) 增长。
         // 单角色召回只构造自己的候选闭包，不能先克隆整张全局表再过滤。
         let usage = self.effective_usage_for_actor(&actor.actor_id);
+        let strengths: UsageStrengths<'_> = usage
+            .iter()
+            .filter_map(|(key, entry)| {
+                (key == &cognition::usage_key(&actor.actor_id, entry.source, &entry.memory_id))
+                    .then_some((
+                        (entry.source, entry.memory_id.as_str()),
+                        entry.strength(current_turn),
+                    ))
+            })
+            .collect();
         let observations = self.effective_observations_for_actor(&actor.actor_id);
+        let best_observations =
+            cognition::best_observations_for_actor(&observations, &actor.actor_id);
         let effective_summaries =
             self.effective_summaries_for_actor(actor, options.mode == RecallMode::Character);
-        let episode_sequences = self.effective_episode_sequences();
         let effective_commitments = self.effective_commitments_for_actor(
             &actor.actor_id,
             options.mode == RecallMode::Character,
@@ -98,13 +124,7 @@ impl GameMemory {
             self.hub.search(&query, &search)?
         };
         for hit in &mut knowledge {
-            hit.score *= Self::usage_boost(
-                &usage,
-                &actor.actor_id,
-                RecallSource::Knowledge,
-                &hit.doc_id,
-                current_turn,
-            );
+            hit.score *= usage_boost_from(&strengths, RecallSource::Knowledge, &hit.doc_id);
         }
         knowledge.sort_by(|left, right| {
             right
@@ -137,9 +157,7 @@ impl GameMemory {
                         let id = hit.episode.episode_id.clone();
                         let observation = options
                             .include_observations
-                            .then(|| {
-                                cognition::best_observation(&observations, &actor.actor_id, &id)
-                            })
+                            .then(|| best_observations.get(id.as_str()).copied())
                             .flatten();
                         let (rank, why) = score_episode_candidate(
                             &actor.actor_id,
@@ -147,8 +165,7 @@ impl GameMemory {
                             &query,
                             &hit,
                             observation,
-                            &usage,
-                            current_turn,
+                            &strengths,
                         );
                         let replace = by_id.get(&id).is_none_or(|(_, current, _)| rank > *current);
                         if replace {
@@ -172,8 +189,7 @@ impl GameMemory {
                     if by_id.contains_key(&episode_id) {
                         continue;
                     }
-                    let Some(observation) =
-                        cognition::best_observation(&observations, &actor.actor_id, &episode_id)
+                    let Some(observation) = best_observations.get(episode_id.as_str()).copied()
                     else {
                         continue;
                     };
@@ -226,8 +242,7 @@ impl GameMemory {
                         &query,
                         &hit,
                         Some(observation),
-                        &usage,
-                        current_turn,
+                        &strengths,
                     );
                     by_id.insert(episode_id, (hit, rank, why));
                 }
@@ -236,8 +251,7 @@ impl GameMemory {
                 by_id.retain(|episode_id, _| {
                     // observed_only 也必须验证整条祖先链。只查“存在 Active 后代”会让
                     // 已撤回祖先的遗留数据在 World 模式重新泄漏。
-                    cognition::best_observation(&observations, &actor.actor_id, episode_id)
-                        .is_some()
+                    best_observations.contains_key(episode_id.as_str())
                 });
             }
             by_id.retain(|episode_id, _| {
@@ -248,6 +262,11 @@ impl GameMemory {
                 )) && !self.episode_is_corrected(episode_id)
             });
             episodes = by_id.into_values().collect();
+            let episode_sequences = if episodes.is_empty() {
+                HashMap::new()
+            } else {
+                self.effective_episode_sequences()
+            };
             let sequence =
                 |episode_id: &str| episode_sequences.get(episode_id).copied().unwrap_or(0);
             if query.is_empty() {
@@ -259,19 +278,15 @@ impl GameMemory {
                         .cmp(&left.0.episode.game_time)
                         .then_with(|| right.0.episode.importance.cmp(&left.0.episode.importance))
                         .then_with(|| {
-                            Self::usage_strength(
-                                &usage,
-                                &actor.actor_id,
+                            usage_strength_from(
+                                &strengths,
                                 RecallSource::Episode,
                                 &right.0.episode.episode_id,
-                                current_turn,
                             )
-                            .total_cmp(&Self::usage_strength(
-                                &usage,
-                                &actor.actor_id,
+                            .total_cmp(&usage_strength_from(
+                                &strengths,
                                 RecallSource::Episode,
                                 &left.0.episode.episode_id,
-                                current_turn,
                             ))
                         })
                         .then_with(|| {
@@ -350,19 +365,15 @@ impl GameMemory {
                         .then_with(|| due(&left.0).cmp(&due(&right.0)))
                 }
                 .then_with(|| {
-                    Self::usage_strength(
-                        &usage,
-                        &actor.actor_id,
+                    usage_strength_from(
+                        &strengths,
                         RecallSource::Commitment,
                         &right.0.commitment_id,
-                        current_turn,
                     )
-                    .total_cmp(&Self::usage_strength(
-                        &usage,
-                        &actor.actor_id,
+                    .total_cmp(&usage_strength_from(
+                        &strengths,
                         RecallSource::Commitment,
                         &left.0.commitment_id,
-                        current_turn,
                     ))
                 })
                 .then_with(|| left.0.commitment_id.cmp(&right.0.commitment_id))
@@ -370,38 +381,36 @@ impl GameMemory {
             commitments.truncate(options.max_commitments);
         }
 
-        let mut relationships = effective_relationships;
-        relationships.sort_by(|left, right| {
-            right
-                .attitude
-                .salience()
-                .total_cmp(&left.attitude.salience())
-                .then_with(|| {
-                    Self::usage_strength(
-                        &usage,
-                        &actor.actor_id,
-                        RecallSource::Relationship,
-                        &format!("{}->{}", right.from, right.to),
-                        current_turn,
-                    )
-                    .total_cmp(&Self::usage_strength(
-                        &usage,
-                        &actor.actor_id,
-                        RecallSource::Relationship,
-                        &format!("{}->{}", left.from, left.to),
-                        current_turn,
-                    ))
-                })
-                .then_with(|| left.to.cmp(&right.to))
-        });
-        relationships.retain(|relationship| {
+        let mut relationships: Vec<(Relationship, String, f32)> = effective_relationships
+            .into_iter()
+            .map(|relationship| {
+                let memory_id = format!("{}->{}", relationship.from, relationship.to);
+                let strength =
+                    usage_strength_from(&strengths, RecallSource::Relationship, &memory_id);
+                (relationship, memory_id, strength)
+            })
+            .collect();
+        relationships.retain(|(_, memory_id, _)| {
             !suppressions.contains_key(&cognition::usage_key(
                 &actor.actor_id,
                 RecallSource::Relationship,
-                &format!("{}->{}", relationship.from, relationship.to),
+                memory_id,
             ))
         });
+        relationships.sort_by(|left, right| {
+            right
+                .0
+                .attitude
+                .salience()
+                .total_cmp(&left.0.attitude.salience())
+                .then_with(|| right.2.total_cmp(&left.2))
+                .then_with(|| left.0.to.cmp(&right.0.to))
+        });
         relationships.truncate(options.max_relationships);
+        let relationships: Vec<Relationship> = relationships
+            .into_iter()
+            .map(|(relationship, _, _)| relationship)
+            .collect();
 
         let mut summaries: Vec<(StorySummary, f64)> = Vec::new();
         if options.max_summaries > 0 {
@@ -418,12 +427,7 @@ impl GameMemory {
                         let scope = self.effective_episode_scope(episode_id);
                         scope.as_deref().is_some_and(|scope| {
                             Self::actor_has_scope(actor, scope)
-                                || cognition::best_observation(
-                                    &observations,
-                                    &actor.actor_id,
-                                    episode_id,
-                                )
-                                .is_some()
+                                || best_observations.contains_key(episode_id.as_str())
                         })
                     });
                 if !audience
@@ -461,13 +465,7 @@ impl GameMemory {
                     }
                     matched as f64
                         * (1.0 + f64::from(summary.importance) * 0.05)
-                        * Self::usage_boost(
-                            &usage,
-                            &actor.actor_id,
-                            RecallSource::Summary,
-                            &summary.summary_id,
-                            current_turn,
-                        )
+                        * usage_boost_from(&strengths, RecallSource::Summary, &summary.summary_id)
                 };
                 summaries.push((summary.clone(), rank));
             }
@@ -478,19 +476,15 @@ impl GameMemory {
                         .updated_game_time
                         .cmp(&left.0.updated_game_time)
                         .then_with(|| {
-                            Self::usage_strength(
-                                &usage,
-                                &actor.actor_id,
+                            usage_strength_from(
+                                &strengths,
                                 RecallSource::Summary,
                                 &right.0.summary_id,
-                                current_turn,
                             )
-                            .total_cmp(&Self::usage_strength(
-                                &usage,
-                                &actor.actor_id,
+                            .total_cmp(&usage_strength_from(
+                                &strengths,
                                 RecallSource::Summary,
                                 &left.0.summary_id,
-                                current_turn,
                             ))
                         })
                         .then_with(|| right.0.importance.cmp(&left.0.importance))
@@ -520,13 +514,7 @@ impl GameMemory {
                 },
                 |holder| format!("{holder} 的信念（未必为真）"),
             );
-            let strength = Self::usage_strength(
-                &usage,
-                &actor.actor_id,
-                RecallSource::Knowledge,
-                &hit.doc_id,
-                current_turn,
-            );
+            let strength = usage_strength_from(&strengths, RecallSource::Knowledge, &hit.doc_id);
             let usage_note = (strength > 0.0)
                 .then(|| format!("；角色使用强度 {strength:.3}"))
                 .unwrap_or_default();
@@ -542,7 +530,9 @@ impl GameMemory {
         for (hit, rank, why) in &episodes {
             let id = &hit.episode.episode_id;
             let observation = options.include_observations.then(|| {
-                cognition::best_observation(&observations, &actor.actor_id, id)
+                best_observations
+                    .get(id.as_str())
+                    .copied()
                     .map(|item| {
                         format!(
                             "；{}观察（来源 {:?} / {:?}，置信度 {:.2}，获知于 {}）",
@@ -556,13 +546,7 @@ impl GameMemory {
                     .unwrap_or_default()
             });
             let observation = observation.unwrap_or_default();
-            let strength = Self::usage_strength(
-                &usage,
-                &actor.actor_id,
-                RecallSource::Episode,
-                id,
-                current_turn,
-            );
+            let strength = usage_strength_from(&strengths, RecallSource::Episode, id);
             let usage_note = (strength > 0.0)
                 .then(|| format!("；角色使用强度 {strength:.3}"))
                 .unwrap_or_default();
@@ -576,12 +560,10 @@ impl GameMemory {
             });
         }
         for (commitment, matched) in &commitments {
-            let strength = Self::usage_strength(
-                &usage,
-                &actor.actor_id,
+            let strength = usage_strength_from(
+                &strengths,
                 RecallSource::Commitment,
                 &commitment.commitment_id,
-                current_turn,
             );
             let usage_note = (strength > 0.0)
                 .then(|| format!("；角色使用强度 {strength:.3}"))
@@ -605,13 +587,7 @@ impl GameMemory {
         }
         for relationship in &relationships {
             let memory_id = format!("{}->{}", relationship.from, relationship.to);
-            let strength = Self::usage_strength(
-                &usage,
-                &actor.actor_id,
-                RecallSource::Relationship,
-                &memory_id,
-                current_turn,
-            );
+            let strength = usage_strength_from(&strengths, RecallSource::Relationship, &memory_id);
             let usage_note = (strength > 0.0)
                 .then(|| format!("；角色使用强度 {strength:.3}"))
                 .unwrap_or_default();
@@ -631,13 +607,8 @@ impl GameMemory {
             });
         }
         for (summary, rank) in &summaries {
-            let strength = Self::usage_strength(
-                &usage,
-                &actor.actor_id,
-                RecallSource::Summary,
-                &summary.summary_id,
-                current_turn,
-            );
+            let strength =
+                usage_strength_from(&strengths, RecallSource::Summary, &summary.summary_id);
             let usage_note = (strength > 0.0)
                 .then(|| format!("；角色使用强度 {strength:.3}"))
                 .unwrap_or_default();
@@ -660,7 +631,9 @@ impl GameMemory {
                     return None;
                 }
                 let id = &hit.episode.episode_id;
-                cognition::best_observation(&observations, &actor.actor_id, id)
+                best_observations
+                    .get(id.as_str())
+                    .copied()
                     .map(|observation| (id.clone(), observation.clone()))
             })
             .collect();
@@ -719,8 +692,7 @@ fn score_episode_candidate(
     query: &str,
     hit: &EpisodeHit,
     observation: Option<&Observation>,
-    usage: &BTreeMap<String, MemoryUsage>,
-    current_turn: u64,
+    strengths: &UsageStrengths<'_>,
 ) -> (f64, String) {
     let mut boost = 1.0f64;
     let mut why = format!("检索分 {:.4}", hit.score);
@@ -768,13 +740,7 @@ fn score_episode_candidate(
             why.push_str(&format!("；转述第 {} 手", observation.hop_count));
         }
     }
-    let strength = GameMemory::usage_strength(
-        usage,
-        actor_id,
-        RecallSource::Episode,
-        &hit.episode.episode_id,
-        current_turn,
-    );
+    let strength = usage_strength_from(strengths, RecallSource::Episode, &hit.episode.episode_id);
     if strength > 0.0 {
         boost *= 1.0 + 0.08 * f64::from(strength);
         why.push_str(&format!("；角色使用强度 {strength:.3}"));

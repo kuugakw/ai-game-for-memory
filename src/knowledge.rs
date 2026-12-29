@@ -1026,6 +1026,10 @@ struct DocIndex {
     len: usize,
     vector: Vec<f32>,
     has_external_vector: bool,
+    /// 仅正文的规范化分词集合，供写入时的 Jaccard 冲突检测复用。
+    text_terms: HashSet<String>,
+    /// 仅正文的规范化文本，供同视角同文检查复用。
+    canonical_text: String,
 }
 
 /// 知识存储 + 检索引擎。
@@ -1293,7 +1297,10 @@ impl KnowledgeStore {
                     doc.doc_id != existing.doc_id
                         && same_perspective(doc, &category, &scope, holder.as_deref(), &perspective)
                         && same_validity(doc, valid_from, valid_until)
-                        && text::canonical_text(&doc.text) == canonical
+                        && self
+                            .index
+                            .get(&doc.doc_id)
+                            .is_some_and(|index| index.canonical_text == canonical)
                 }) {
                     return Err(MemoryError::InvalidInput(format!(
                         "目标视角已有同文条目 {}，不能把 {} 覆盖后移入同一视角",
@@ -1333,7 +1340,10 @@ impl KnowledgeStore {
         if let Some(existing) = self.docs.values().find(|doc| {
             same_perspective(doc, &category, &scope, holder.as_deref(), &perspective)
                 && same_validity(doc, valid_from, valid_until)
-                && text::canonical_text(&doc.text) == canonical
+                && self
+                    .index
+                    .get(&doc.doc_id)
+                    .is_some_and(|index| index.canonical_text == canonical)
         }) {
             return Ok(RememberResult {
                 status: RememberStatus::Unchanged,
@@ -1347,14 +1357,17 @@ impl KnowledgeStore {
         if self.conflict_threshold > 0.0 {
             let new_set = text::token_set(&text);
             let mut best: Option<(String, f64)> = None;
-            for doc in self.docs.values() {
+            for (doc_id, doc) in &self.docs {
                 if !same_perspective(doc, &category, &scope, holder.as_deref(), &perspective) {
                     continue;
                 }
                 if !doc.overlaps_validity(valid_from, valid_until) {
                     continue;
                 }
-                let similarity = text::jaccard(&new_set, &text::token_set(&doc.text));
+                let Some(index) = self.index.get(doc_id) else {
+                    continue;
+                };
+                let similarity = jaccard_with_index(&new_set, index);
                 if similarity >= self.conflict_threshold
                     && best
                         .as_ref()
@@ -2107,6 +2120,28 @@ impl KnowledgeStore {
             bm25: f64,
             vector: f64,
         }
+        struct FinalRow<'a> {
+            doc: &'a KnowledgeDoc,
+            score: f64,
+            bm25: f64,
+            vector: f64,
+            bm25_rank: Option<usize>,
+            vector_rank: Option<usize>,
+        }
+        fn select_top(mut rows: Vec<FinalRow<'_>>, top_k: usize) -> Vec<FinalRow<'_>> {
+            let compare = |left: &FinalRow<'_>, right: &FinalRow<'_>| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| left.doc.doc_id.cmp(&right.doc.doc_id))
+            };
+            if rows.len() > top_k {
+                rows.select_nth_unstable_by(top_k, compare);
+                rows.truncate(top_k);
+            }
+            rows.sort_unstable_by(compare);
+            rows
+        }
         let mut rows: Vec<Row<'_>> = Vec::with_capacity(candidates.len());
         for id in &candidates {
             let Some(index) = self.index.get(*id) else {
@@ -2167,25 +2202,35 @@ impl KnowledgeStore {
                         .total_cmp(&a.bm25)
                         .then_with(|| a.doc.doc_id.cmp(&b.doc.doc_id))
                 });
-                let mut hits = Vec::new();
-                for (index, row) in ranked.iter().enumerate() {
-                    hits.push(self.build_hit(
-                        row.doc,
-                        row.bm25 * row.doc.trust_weight(),
-                        row.bm25,
-                        row.vector,
-                        Some(index + 1),
-                        None,
-                        &query_tokens,
-                    ));
-                }
-                hits.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.doc_id.cmp(&b.doc_id))
-                });
-                hits.truncate(top_k);
-                Ok(hits)
+                let selected = select_top(
+                    ranked
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, row)| FinalRow {
+                            doc: row.doc,
+                            score: row.bm25 * row.doc.trust_weight(),
+                            bm25: row.bm25,
+                            vector: row.vector,
+                            bm25_rank: Some(index + 1),
+                            vector_rank: None,
+                        })
+                        .collect(),
+                    top_k,
+                );
+                Ok(selected
+                    .into_iter()
+                    .map(|row| {
+                        self.build_hit(
+                            row.doc,
+                            row.score,
+                            row.bm25,
+                            row.vector,
+                            row.bm25_rank,
+                            row.vector_rank,
+                            &query_tokens,
+                        )
+                    })
+                    .collect())
             }
             SearchMode::Vector => {
                 let mut ranked: Vec<&Row<'_>> =
@@ -2195,25 +2240,35 @@ impl KnowledgeStore {
                         .total_cmp(&a.vector)
                         .then_with(|| a.doc.doc_id.cmp(&b.doc.doc_id))
                 });
-                let mut hits = Vec::new();
-                for (index, row) in ranked.iter().enumerate() {
-                    hits.push(self.build_hit(
-                        row.doc,
-                        row.vector * row.doc.trust_weight(),
-                        row.bm25,
-                        row.vector,
-                        None,
-                        Some(index + 1),
-                        &query_tokens,
-                    ));
-                }
-                hits.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.doc_id.cmp(&b.doc_id))
-                });
-                hits.truncate(top_k);
-                Ok(hits)
+                let selected = select_top(
+                    ranked
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, row)| FinalRow {
+                            doc: row.doc,
+                            score: row.vector * row.doc.trust_weight(),
+                            bm25: row.bm25,
+                            vector: row.vector,
+                            bm25_rank: None,
+                            vector_rank: Some(index + 1),
+                        })
+                        .collect(),
+                    top_k,
+                );
+                Ok(selected
+                    .into_iter()
+                    .map(|row| {
+                        self.build_hit(
+                            row.doc,
+                            row.score,
+                            row.bm25,
+                            row.vector,
+                            row.bm25_rank,
+                            row.vector_rank,
+                            &query_tokens,
+                        )
+                    })
+                    .collect())
             }
             SearchMode::Hybrid => {
                 let mut bm25_ranked: Vec<&Row<'_>> =
@@ -2242,7 +2297,7 @@ impl KnowledgeStore {
                 for (index, row) in vector_ranked.iter().enumerate() {
                     vector_ranks.insert(row.doc.doc_id.as_str(), index + 1);
                 }
-                let mut hits = Vec::new();
+                let mut scored = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let bm25_rank = bm25_ranks.get(row.doc.doc_id.as_str()).copied();
                     let vector_rank = vector_ranks.get(row.doc.doc_id.as_str()).copied();
@@ -2256,23 +2311,29 @@ impl KnowledgeStore {
                     if let Some(rank) = vector_rank {
                         fused += self.hybrid_vector_weight / (RRF_K + rank as f64);
                     }
-                    hits.push(self.build_hit(
-                        row.doc,
-                        fused * row.doc.trust_weight(),
-                        row.bm25,
-                        row.vector,
+                    scored.push(FinalRow {
+                        doc: row.doc,
+                        score: fused * row.doc.trust_weight(),
+                        bm25: row.bm25,
+                        vector: row.vector,
                         bm25_rank,
                         vector_rank,
-                        &query_tokens,
-                    ));
+                    });
                 }
-                hits.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.doc_id.cmp(&b.doc_id))
-                });
-                hits.truncate(top_k);
-                Ok(hits)
+                Ok(select_top(scored, top_k)
+                    .into_iter()
+                    .map(|row| {
+                        self.build_hit(
+                            row.doc,
+                            row.score,
+                            row.bm25,
+                            row.vector,
+                            row.bm25_rank,
+                            row.vector_rank,
+                            &query_tokens,
+                        )
+                    })
+                    .collect())
             }
         }
     }
@@ -2522,6 +2583,8 @@ fn updated_doc(
 
 fn build_index(doc: &KnowledgeDoc) -> DocIndex {
     let mut tokens = text::tokenize(&doc.text);
+    let text_terms: HashSet<String> = tokens.iter().cloned().collect();
+    let canonical_text = text::canonical_text(&doc.text);
     for tag in &doc.tags {
         tokens.extend(text::tokenize(tag));
     }
@@ -2537,6 +2600,29 @@ fn build_index(doc: &KnowledgeDoc) -> DocIndex {
         len,
         vector,
         has_external_vector,
+        text_terms,
+        canonical_text,
+    }
+}
+
+fn jaccard_with_index(terms: &HashSet<String>, index: &DocIndex) -> f64 {
+    let intersection = if terms.len() <= index.text_terms.len() {
+        terms
+            .iter()
+            .filter(|term| index.text_terms.contains(term.as_str()))
+            .count()
+    } else {
+        index
+            .text_terms
+            .iter()
+            .filter(|term| terms.contains(term.as_str()))
+            .count()
+    };
+    let union = terms.len() + index.text_terms.len() - intersection;
+    if union == 0 {
+        0.0
+    } else {
+        intersection as f64 / union as f64
     }
 }
 
@@ -2596,5 +2682,31 @@ mod tests {
         let index = build_index(&d);
         assert!(index.tf.contains_key("uniquetag"));
         assert!(index.tf.contains_key("specialcat"));
+    }
+
+    #[test]
+    fn cached_conflict_terms_match_fresh_text_only_jaccard() {
+        let mut indexed = doc(
+            "a",
+            "Ａｌｐｈａ beta beta 龙 龙 火",
+            true,
+            Provenance::Authored,
+        );
+        indexed.tags = vec!["sharedtag".to_string()];
+        indexed.category = "sharedcat".to_string();
+        let index = build_index(&indexed);
+        let candidate = "alpha BETA gamma 龙";
+        let expected = text::jaccard(&text::token_set(&indexed.text), &text::token_set(candidate));
+        let actual = jaccard_with_index(&text::token_set(candidate), &index);
+        assert_eq!(actual.to_bits(), expected.to_bits());
+        assert_eq!(index.canonical_text, text::canonical_text(&indexed.text));
+        assert!(!index.text_terms.contains("sharedtag"));
+        assert!(!index.text_terms.contains("sharedcat"));
+
+        let empty = doc("b", " \n\t", true, Provenance::Authored);
+        assert_eq!(
+            jaccard_with_index(&HashSet::new(), &build_index(&empty)),
+            0.0
+        );
     }
 }

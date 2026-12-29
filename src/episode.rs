@@ -1024,7 +1024,11 @@ impl EpisodeStore {
                 / count
         };
 
-        let mut hits = Vec::new();
+        struct ScoredEpisode<'a> {
+            episode: &'a Episode,
+            score: f64,
+        }
+        let mut scored = Vec::new();
         for episode in candidates {
             let index = self.index.get(&episode.episode_id);
             let score = if terms.is_empty() {
@@ -1049,13 +1053,9 @@ impl EpisodeStore {
                 }
                 score
             };
-            hits.push(EpisodeHit {
-                episode: episode.clone(),
-                score,
-                snippet: text::snippet(&episode.summary, &query_tokens, 120),
-            });
+            scored.push(ScoredEpisode { episode, score });
         }
-        hits.sort_by(|a, b| {
+        let compare = |a: &ScoredEpisode<'_>, b: &ScoredEpisode<'_>| {
             let relevance = if terms.is_empty() {
                 // 空查询是“最近发生了什么”的浏览：游戏时间优先于重要度与词面分数。
                 b.episode
@@ -1071,10 +1071,21 @@ impl EpisodeStore {
             relevance
                 .then_with(|| compare_recorded_at(&b.episode.recorded_at, &a.episode.recorded_at))
                 .then_with(|| a.episode.episode_id.cmp(&b.episode.episode_id))
-        });
+        };
         let top_k = options.top_k.unwrap_or(DEFAULT_EPISODE_TOP_K);
-        hits.truncate(top_k);
-        Ok(hits)
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, compare);
+            scored.truncate(top_k);
+        }
+        scored.sort_unstable_by(compare);
+        Ok(scored
+            .into_iter()
+            .map(|row| EpisodeHit {
+                snippet: text::snippet(&row.episode.summary, &query_tokens, 120),
+                episode: row.episode.clone(),
+                score: row.score,
+            })
+            .collect())
     }
 
     fn validate_search_options(&self, options: &EpisodeSearchOptions) -> Result<()> {

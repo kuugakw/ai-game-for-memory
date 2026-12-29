@@ -58,14 +58,43 @@ pub(super) fn best_observation<'a>(
                 && observation.status == ObservationStatus::Active
                 && observation_chain_is_active(observations, &observation.observation_id)
         })
-        .max_by(|left, right| {
-            left.channel
-                .precedence()
-                .cmp(&right.channel.precedence())
-                .then_with(|| left.confidence.total_cmp(&right.confidence))
-                .then_with(|| left.learned_at.cmp(&right.learned_at))
-                .then_with(|| left.observation_id.cmp(&right.observation_id))
-        })
+        .max_by(|left, right| observation_priority(left, right))
+}
+
+/// 一次扫描选定指定角色每个 Episode 的最佳有效观察，供召回期间反复查询。
+///
+/// 优先级与 [`best_observation`] 完全一致；旧状态里同 `(actor, episode)` 的重复
+/// Active 记录仍按渠道、置信度、获知时间、ID 决胜，坏链继续 fail-closed。
+pub(super) fn best_observations_for_actor<'a>(
+    observations: &'a BTreeMap<String, Observation>,
+    actor_id: &str,
+) -> HashMap<&'a str, &'a Observation> {
+    let mut best: HashMap<&'a str, &'a Observation> = HashMap::new();
+    for observation in observations.values() {
+        if observation.actor_id != actor_id
+            || observation.status != ObservationStatus::Active
+            || !observation_chain_is_active(observations, &observation.observation_id)
+        {
+            continue;
+        }
+        let episode_id = observation.episode_id.as_str();
+        let replace = best
+            .get(episode_id)
+            .is_none_or(|current| observation_priority(current, observation).is_lt());
+        if replace {
+            best.insert(episode_id, observation);
+        }
+    }
+    best
+}
+
+fn observation_priority(left: &Observation, right: &Observation) -> std::cmp::Ordering {
+    left.channel
+        .precedence()
+        .cmp(&right.channel.precedence())
+        .then_with(|| left.confidence.total_cmp(&right.confidence))
+        .then_with(|| left.learned_at.cmp(&right.learned_at))
+        .then_with(|| left.observation_id.cmp(&right.observation_id))
 }
 
 /// 召回 / 摘要证据可见性必须 fail-closed：观察自身 Active 还不够，派生的整条
@@ -315,7 +344,7 @@ impl GameMemory {
     /// 同一 Episode 的有效因果序号，供召回同分时排序；不克隆全部回执。
     pub(super) fn effective_episode_sequences(&self) -> HashMap<String, u64> {
         // 回执只读序号，故意保留引用而不是复用按值克隆的 overlay，避免复制 payload hash 等字段。
-        let mut effective: BTreeMap<&str, &EventReceipt> = self
+        let mut effective: HashMap<&str, &EventReceipt> = self
             .state
             .current
             .event_receipts
@@ -357,35 +386,6 @@ impl GameMemory {
                 .pending
                 .as_ref()
                 .is_some_and(|pending| pending.episode_corrections.contains_key(episode_id))
-    }
-
-    pub(super) fn usage_strength(
-        usage: &BTreeMap<String, MemoryUsage>,
-        actor_id: &str,
-        source: RecallSource,
-        memory_id: &str,
-        current_turn: u64,
-    ) -> f32 {
-        usage
-            .get(&usage_key(actor_id, source, memory_id))
-            .map_or(0.0, |entry| entry.strength(current_turn))
-    }
-
-    pub(super) fn usage_boost(
-        usage: &BTreeMap<String, MemoryUsage>,
-        actor_id: &str,
-        source: RecallSource,
-        memory_id: &str,
-        current_turn: u64,
-    ) -> f64 {
-        1.0 + 0.08
-            * f64::from(Self::usage_strength(
-                usage,
-                actor_id,
-                source,
-                memory_id,
-                current_turn,
-            ))
     }
 
     pub(super) fn pending_or_hub_episode_fact(&self, episode_id: &str) -> Option<(String, i64)> {
@@ -2394,5 +2394,200 @@ impl GameMemory {
             });
         }
         Ok(steps)
+    }
+}
+
+#[cfg(test)]
+mod observation_index_tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn observation(
+        id: &str,
+        actor_id: &str,
+        episode_id: &str,
+        channel: ObservationChannel,
+        confidence: f32,
+        learned_at: i64,
+        status: ObservationStatus,
+        parent: Option<&str>,
+    ) -> Observation {
+        Observation {
+            observation_id: id.to_string(),
+            actor_id: actor_id.to_string(),
+            episode_id: episode_id.to_string(),
+            channel,
+            source_actor_id: None,
+            source_note: None,
+            confidence,
+            learned_at,
+            status,
+            created_turn: 1,
+            updated_turn: 1,
+            retracted_turn: None,
+            retraction_reason: None,
+            derived_from_observation_id: parent.map(str::to_string),
+            hop_count: u8::from(parent.is_some()),
+            origin_actor_id: None,
+        }
+    }
+
+    #[test]
+    fn indexed_best_observation_matches_pairwise_selection_and_chain_filter() {
+        let mut observations = BTreeMap::new();
+        for item in [
+            observation(
+                "heard_certain",
+                "alice",
+                "lane",
+                ObservationChannel::Heard,
+                1.0,
+                100,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "witnessed_root",
+                "bob",
+                "market",
+                ObservationChannel::Witnessed,
+                0.9,
+                3,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "witnessed_retold",
+                "alice",
+                "market",
+                ObservationChannel::Witnessed,
+                0.4,
+                1,
+                ObservationStatus::Active,
+                Some("witnessed_root"),
+            ),
+            observation(
+                "read_high_confidence",
+                "alice",
+                "market",
+                ObservationChannel::Read,
+                0.99,
+                99,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "retracted",
+                "alice",
+                "market",
+                ObservationChannel::Witnessed,
+                1.0,
+                100,
+                ObservationStatus::Retracted,
+                None,
+            ),
+            observation(
+                "broken_chain",
+                "alice",
+                "market",
+                ObservationChannel::Witnessed,
+                1.0,
+                100,
+                ObservationStatus::Active,
+                Some("missing"),
+            ),
+            observation(
+                "other_actor",
+                "carol",
+                "market",
+                ObservationChannel::Witnessed,
+                1.0,
+                100,
+                ObservationStatus::Active,
+                None,
+            ),
+        ] {
+            observations.insert(item.observation_id.clone(), item);
+        }
+
+        let indexed = best_observations_for_actor(&observations, "alice");
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(
+            indexed.get("market").unwrap().observation_id,
+            "witnessed_retold"
+        );
+        assert_eq!(indexed.get("lane").unwrap().observation_id, "heard_certain");
+        for episode_id in ["market", "lane", "missing"] {
+            assert_eq!(
+                indexed.get(episode_id).copied(),
+                best_observation(&observations, "alice", episode_id)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_best_observation_preserves_legacy_tie_break_priority() {
+        let mut observations = BTreeMap::new();
+        for item in [
+            observation(
+                "a",
+                "alice",
+                "event",
+                ObservationChannel::Witnessed,
+                0.8,
+                5,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "z",
+                "alice",
+                "event",
+                ObservationChannel::Witnessed,
+                0.8,
+                5,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "later",
+                "alice",
+                "event",
+                ObservationChannel::Witnessed,
+                0.8,
+                6,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "less_confident",
+                "alice",
+                "event",
+                ObservationChannel::Witnessed,
+                0.7,
+                100,
+                ObservationStatus::Active,
+                None,
+            ),
+            observation(
+                "read_more_confident",
+                "alice",
+                "event",
+                ObservationChannel::Read,
+                1.0,
+                100,
+                ObservationStatus::Active,
+                None,
+            ),
+        ] {
+            observations.insert(item.observation_id.clone(), item);
+        }
+
+        let indexed = best_observations_for_actor(&observations, "alice");
+        assert_eq!(indexed.get("event").unwrap().observation_id, "later");
+        assert_eq!(
+            indexed.get("event").copied(),
+            best_observation(&observations, "alice", "event")
+        );
     }
 }
