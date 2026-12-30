@@ -527,9 +527,80 @@ pub struct EpisodeHit {
     pub snippet: String,
 }
 
+/// 已按原始相关性排序的轻量 Episode 候选；供游戏世界召回在应用角色加权前使用。
+#[derive(Debug, Clone)]
+pub(crate) struct RankedEpisode {
+    pub(crate) episode_id: String,
+    pub(crate) score: f64,
+}
+
 struct EpisodeIndex {
     tf: HashMap<String, u32>,
     len: usize,
+}
+
+struct NormalizedEpisodeFilters {
+    participants: Vec<String>,
+    roles: Vec<(String, EpisodeRole)>,
+    location: Option<String>,
+    kind: Option<String>,
+}
+
+impl NormalizedEpisodeFilters {
+    fn new(options: &EpisodeSearchOptions) -> Self {
+        Self {
+            participants: options
+                .participants
+                .iter()
+                .map(|participant| text::canonical_text(participant.trim()))
+                .collect(),
+            roles: options
+                .participant_roles
+                .iter()
+                .map(|assignment| {
+                    (
+                        text::canonical_text(assignment.participant.trim()),
+                        assignment.role,
+                    )
+                })
+                .collect(),
+            location: options.location.as_deref().map(text::canonical_text),
+            kind: options.kind.as_deref().map(text::canonical_text),
+        }
+    }
+
+    fn matches(&self, episode: &Episode, options: &EpisodeSearchOptions) -> bool {
+        self.location.as_ref().is_none_or(|location| {
+            episode
+                .location
+                .as_ref()
+                .is_some_and(|value| canonical_equals(location, value))
+        }) && self
+            .kind
+            .as_ref()
+            .is_none_or(|kind| canonical_equals(kind, &episode.kind))
+            && options
+                .from_game_time
+                .is_none_or(|from| episode.game_time >= from)
+            && options
+                .to_game_time
+                .is_none_or(|to| episode.game_time <= to)
+            && options
+                .min_importance
+                .is_none_or(|min| episode.importance >= min)
+            && (options.include_archived || episode.status == LifecycleStatus::Active)
+            && self.participants.iter().all(|required| {
+                episode
+                    .participants
+                    .iter()
+                    .any(|actual| canonical_equals(required, actual))
+            })
+            && self.roles.iter().all(|(participant, role)| {
+                episode.participant_roles.iter().any(|actual| {
+                    actual.role == *role && canonical_equals(participant, &actual.participant)
+                })
+            })
+    }
 }
 
 /// Episode 存储与内存 BM25 索引。
@@ -927,77 +998,47 @@ impl EpisodeStore {
         if !trimmed.is_empty() && query_tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let query_terms: Vec<String> = query_tokens
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        let terms = sorted_unique_terms(&query_tokens);
         let filter_scope = options.scope.as_deref().map(text::canonical_text);
-        let filter_participants: Vec<String> = options
-            .participants
-            .iter()
-            .map(|participant| text::canonical_text(participant.trim()))
-            .collect();
-        let filter_roles: Vec<(String, EpisodeRole)> = options
-            .participant_roles
-            .iter()
-            .map(|assignment| {
-                (
-                    text::canonical_text(assignment.participant.trim()),
-                    assignment.role,
-                )
-            })
-            .collect();
-        let filter_location = options.location.as_deref().map(text::canonical_text);
-        let filter_kind = options.kind.as_deref().map(text::canonical_text);
-
+        let filters = NormalizedEpisodeFilters::new(options);
         let candidates: Vec<&Episode> = self
             .episodes
             .values()
             .filter(|episode| {
                 filter_scope
                     .as_ref()
-                    .is_none_or(|scope| canonical_equals(scope, &episode.scope))
-                    && filter_location.as_ref().is_none_or(|location| {
-                        episode
-                            .location
-                            .as_ref()
-                            .is_some_and(|value| canonical_equals(location, value))
-                    })
-                    && filter_kind
-                        .as_ref()
-                        .is_none_or(|kind| canonical_equals(kind, &episode.kind))
-                    && options
-                        .from_game_time
-                        .is_none_or(|from| episode.game_time >= from)
-                    && options
-                        .to_game_time
-                        .is_none_or(|to| episode.game_time <= to)
-                    && options
-                        .min_importance
-                        .is_none_or(|min| episode.importance >= min)
-                    && (options.include_archived || episode.status == LifecycleStatus::Active)
-                    && filter_participants.iter().all(|required| {
-                        episode
-                            .participants
-                            .iter()
-                            .any(|actual| canonical_equals(required, actual))
-                    })
-                    && filter_roles.iter().all(|(participant, role)| {
-                        episode.participant_roles.iter().any(|actual| {
-                            actual.role == *role
-                                && canonical_equals(participant, &actual.participant)
-                        })
-                    })
+                    .is_none_or(|scope| text::canonical_text(&episode.scope) == *scope)
+                    && filters.matches(episode, options)
             })
             .collect();
+        let top_k = options.top_k.unwrap_or(DEFAULT_EPISODE_TOP_K);
+        let ranked = self.rank_candidates(&terms, &candidates, Some(top_k));
+        Ok(ranked
+            .into_iter()
+            .map(|row| {
+                let episode = self
+                    .episodes
+                    .get(&row.episode_id)
+                    .expect("排名候选必须仍存在于 EpisodeStore");
+                EpisodeHit {
+                    snippet: text::snippet(&episode.summary, &query_tokens, 120),
+                    episode: episode.clone(),
+                    score: row.score,
+                }
+            })
+            .collect())
+    }
 
-        let mut terms = query_terms.clone();
-        terms.sort();
+    /// 一组候选共享同一作用域的 BM25 语料统计，返回完整的相关性排序。
+    fn rank_candidates(
+        &self,
+        terms: &[String],
+        candidates: &[&Episode],
+        top_k: Option<usize>,
+    ) -> Vec<RankedEpisode> {
         let mut document_frequency: HashMap<&str, usize> = HashMap::new();
         if !terms.is_empty() {
-            for term in &terms {
+            for term in terms {
                 let frequency = candidates
                     .iter()
                     .filter(|episode| {
@@ -1038,7 +1079,7 @@ impl EpisodeStore {
                     continue;
                 };
                 let mut score = 0.0;
-                for term in &terms {
+                for term in terms {
                     let tf = *index.tf.get(term).unwrap_or(&0) as f64;
                     if tf == 0.0 {
                         continue;
@@ -1072,20 +1113,62 @@ impl EpisodeStore {
                 .then_with(|| compare_recorded_at(&b.episode.recorded_at, &a.episode.recorded_at))
                 .then_with(|| a.episode.episode_id.cmp(&b.episode.episode_id))
         };
-        let top_k = options.top_k.unwrap_or(DEFAULT_EPISODE_TOP_K);
-        if scored.len() > top_k {
-            scored.select_nth_unstable_by(top_k, compare);
-            scored.truncate(top_k);
+        if let Some(top_k) = top_k {
+            if scored.len() > top_k {
+                scored.select_nth_unstable_by(top_k, compare);
+                scored.truncate(top_k);
+            }
         }
         scored.sort_unstable_by(compare);
-        Ok(scored
+        scored
             .into_iter()
-            .map(|row| EpisodeHit {
-                snippet: text::snippet(&row.episode.summary, &query_tokens, 120),
-                episode: row.episode.clone(),
+            .map(|row| RankedEpisode {
+                episode_id: row.episode.episode_id.clone(),
                 score: row.score,
             })
-            .collect())
+            .collect()
+    }
+
+    /// 游戏世界召回专用：多作用域只扫描一次 Episode，但仍在各作用域自己的候选集合内
+    /// 计算 BM25 文档频率与平均长度，数值与逐作用域调用 [`Self::search`] 相同。
+    /// `scopes` 是调用方合并的去重规范化作用域；`options.scope` 在此入口不参与过滤。
+    #[cfg(feature = "game")]
+    pub(crate) fn search_ranked_in_scopes(
+        &self,
+        query: &str,
+        options: &EpisodeSearchOptions,
+        scopes: &[String],
+    ) -> Result<Vec<RankedEpisode>> {
+        self.validate_search_options(options)?;
+        if scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        let query_tokens = text::tokenize(trimmed);
+        if !trimmed.is_empty() && query_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms = sorted_unique_terms(&query_tokens);
+        let filters = NormalizedEpisodeFilters::new(options);
+        let wanted: HashSet<String> = scopes
+            .iter()
+            .map(|scope| text::canonical_text(scope))
+            .collect();
+        let mut grouped: HashMap<String, Vec<&Episode>> = HashMap::new();
+        for episode in self.episodes.values() {
+            if !filters.matches(episode, options) {
+                continue;
+            }
+            let scope = text::canonical_text(&episode.scope);
+            if wanted.contains(&scope) {
+                grouped.entry(scope).or_default().push(episode);
+            }
+        }
+        let mut ranked = Vec::new();
+        for candidates in grouped.values() {
+            ranked.extend(self.rank_candidates(&terms, candidates, None));
+        }
+        Ok(ranked)
     }
 
     fn validate_search_options(&self, options: &EpisodeSearchOptions) -> Result<()> {
@@ -1205,6 +1288,17 @@ fn normalized_episode_refs(values: Vec<String>, field: &str) -> Result<Vec<Strin
     Ok(result)
 }
 
+fn sorted_unique_terms(query_tokens: &[String]) -> Vec<String> {
+    let mut terms: Vec<String> = query_tokens
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    terms.sort();
+    terms
+}
+
 fn canonical_equals(left: &str, right: &str) -> bool {
     text::canonical_text(left) == text::canonical_text(right)
 }
@@ -1246,5 +1340,55 @@ fn build_index(episode: &Episode) -> EpisodeIndex {
     EpisodeIndex {
         tf: text::token_frequencies(&tokens),
         len,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(feature = "game")]
+    fn multi_scope_ranked_scores_match_independent_scope_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EpisodeStore::new(dir.path()).unwrap();
+        for (id, scope, summary) in [
+            ("a1", "ScopeA", "lantern at north gate"),
+            ("a2", "ScopeA", "lantern lantern north gate"),
+            ("b1", "ScopeB", "lantern by the south river dock keeper"),
+            ("b2", "ScopeB", "market bells and quiet streets"),
+        ] {
+            store
+                .record(EpisodeRequest::new(1, summary).episode_id(id).scope(scope))
+                .unwrap();
+        }
+        let options = EpisodeSearchOptions::default().top_k(usize::MAX);
+        let mut expected = BTreeMap::new();
+        for scope in ["ScopeA", "ScopeB"] {
+            for hit in store
+                .search("lantern", &options.clone().scope(scope))
+                .unwrap()
+            {
+                expected.insert(hit.episode.episode_id, hit.score.to_bits());
+            }
+        }
+        let scopes = ["ScopeA".to_string(), "ScopeB".to_string()];
+        let actual: BTreeMap<String, u64> = store
+            .search_ranked_in_scopes("lantern", &options, &scopes)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.episode_id, row.score.to_bits()))
+            .collect();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(actual, expected);
+
+        let empty_actual: BTreeMap<String, u64> = store
+            .search_ranked_in_scopes("", &options, &scopes)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.episode_id, row.score.to_bits()))
+            .collect();
+        assert_eq!(empty_actual.len(), 4);
+        assert!(empty_actual.values().all(|bits| *bits == 0u64));
     }
 }

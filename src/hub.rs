@@ -1108,6 +1108,19 @@ impl MemoryHub {
         self.episodes.search(query, options)
     }
 
+    /// 游戏世界召回专用：一次扫描返回多个作用域各自的原始相关性排序。
+    /// 只返回 ID 与分数，是否按角色加权、克隆完整 Episode 由调用方决定。
+    #[cfg(feature = "game")]
+    pub(crate) fn search_episodes_ranked_in_scopes(
+        &self,
+        query: &str,
+        options: &EpisodeSearchOptions,
+        scopes: &[String],
+    ) -> Result<Vec<crate::episode::RankedEpisode>> {
+        self.episodes
+            .search_ranked_in_scopes(query, options, scopes)
+    }
+
     /// 删除一条事件并同步移除索引；返回是否确实删除了。
     pub fn remove_episode(&mut self, episode_id: &str) -> Result<bool> {
         self.ensure_usable()?;

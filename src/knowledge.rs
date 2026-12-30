@@ -8,7 +8,7 @@
 //! - **hybrid 用 RRF 排名融合**，不再把 BM25 与余弦分数做无意义的线性混合；
 //! - **已确认知识优先**：最终分数乘以可解释的 trust 权重。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1032,6 +1032,47 @@ struct DocIndex {
     canonical_text: String,
 }
 
+/// 同视角判定使用的规范化槽位键。`category` 与旧比较一样保持原样，其余标识按
+/// `text::canonical_text` 等价比较；`perspective` 为空时以 `holder` 作为单层链。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PerspectiveKey {
+    category: String,
+    scope: String,
+    chain: Vec<String>,
+}
+
+impl PerspectiveKey {
+    fn from_parts(
+        category: &str,
+        scope: &str,
+        holder: Option<&str>,
+        perspective: &[String],
+    ) -> Self {
+        let chain = if perspective.is_empty() {
+            holder.into_iter().map(text::canonical_text).collect()
+        } else {
+            perspective
+                .iter()
+                .map(|value| text::canonical_text(value))
+                .collect()
+        };
+        Self {
+            category: category.to_string(),
+            scope: text::canonical_text(scope),
+            chain,
+        }
+    }
+
+    fn of_doc(doc: &KnowledgeDoc) -> Self {
+        Self::from_parts(
+            &doc.category,
+            &doc.scope,
+            doc.holder.as_deref(),
+            &doc.perspective,
+        )
+    }
+}
+
 /// 知识存储 + 检索引擎。
 pub struct KnowledgeStore {
     dir: PathBuf,
@@ -1040,6 +1081,7 @@ pub struct KnowledgeStore {
     hybrid_vector_weight: f64,
     docs: BTreeMap<String, KnowledgeDoc>,
     index: HashMap<String, DocIndex>,
+    perspective_buckets: HashMap<PerspectiveKey, BTreeSet<String>>,
     protected_paths: HashSet<String>,
 }
 
@@ -1073,10 +1115,62 @@ impl KnowledgeStore {
             hybrid_vector_weight,
             docs: BTreeMap::new(),
             index: HashMap::new(),
+            perspective_buckets: HashMap::new(),
             protected_paths: HashSet::new(),
         };
         store.load()?;
         Ok(store)
+    }
+
+    /// 原子更新内存文档、检索索引和视角桶；调用方负责先成功落盘。
+    fn install_doc(&mut self, doc: KnowledgeDoc) {
+        let doc_id = doc.doc_id.clone();
+        let new_key = PerspectiveKey::of_doc(&doc);
+        if let Some(previous) = self.docs.get(&doc_id) {
+            let old_key = PerspectiveKey::of_doc(previous);
+            if old_key != new_key {
+                let mut remove_empty = false;
+                if let Some(bucket) = self.perspective_buckets.get_mut(&old_key) {
+                    bucket.remove(&doc_id);
+                    remove_empty = bucket.is_empty();
+                }
+                if remove_empty {
+                    self.perspective_buckets.remove(&old_key);
+                }
+            }
+        }
+        self.index.insert(doc_id.clone(), build_index(&doc));
+        self.perspective_buckets
+            .entry(new_key)
+            .or_default()
+            .insert(doc_id.clone());
+        self.docs.insert(doc_id, doc);
+    }
+
+    fn remove_indexed_doc(&mut self, doc_id: &str) -> Option<KnowledgeDoc> {
+        let removed = self.docs.remove(doc_id)?;
+        self.index.remove(doc_id);
+        let key = PerspectiveKey::of_doc(&removed);
+        let mut remove_empty = false;
+        if let Some(bucket) = self.perspective_buckets.get_mut(&key) {
+            bucket.remove(doc_id);
+            remove_empty = bucket.is_empty();
+        }
+        if remove_empty {
+            self.perspective_buckets.remove(&key);
+        }
+        Some(removed)
+    }
+
+    fn perspective_docs<'a>(
+        &'a self,
+        key: &PerspectiveKey,
+    ) -> impl Iterator<Item = &'a KnowledgeDoc> + 'a {
+        self.perspective_buckets
+            .get(key)
+            .into_iter()
+            .flat_map(|bucket| bucket.iter())
+            .filter_map(|doc_id| self.docs.get(doc_id))
     }
 
     /// 知识目录。
@@ -1092,6 +1186,7 @@ impl KnowledgeStore {
     fn load(&mut self) -> Result<()> {
         self.docs.clear();
         self.index.clear();
+        self.perspective_buckets.clear();
         self.protected_paths.clear();
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -1119,9 +1214,7 @@ impl KnowledgeStore {
                 self.protected_paths.insert(util::path_identity(&path));
                 continue;
             }
-            let index = build_index(&doc);
-            self.index.insert(doc.doc_id.clone(), index);
-            self.docs.insert(doc.doc_id.clone(), doc);
+            self.install_doc(doc);
         }
         Ok(())
     }
@@ -1142,9 +1235,7 @@ impl KnowledgeStore {
             )));
         }
         util::write_json_atomic(&path, &doc)?;
-        let index = build_index(&doc);
-        self.index.insert(doc.doc_id.clone(), index);
-        self.docs.insert(doc.doc_id.clone(), doc);
+        self.install_doc(doc);
         Ok(())
     }
 
@@ -1209,11 +1300,14 @@ impl KnowledgeStore {
                     let category = req.category.trim();
                     let scope = req.scope.trim();
                     let holder = req.holder.as_deref().map(str::trim);
-                    if let Some(other) = self.docs.values().find(|other| {
+                    let key = PerspectiveKey::from_parts(category, scope, holder, &req.perspective);
+                    if let Some(other) = self.perspective_docs(&key).find(|other| {
                         other.doc_id != existing.doc_id
-                            && same_perspective(other, category, scope, holder, &req.perspective)
                             && same_validity(other, req.valid_from, req.valid_until)
-                            && text::canonical_text(&other.text) == canonical
+                            && self
+                                .index
+                                .get(&other.doc_id)
+                                .is_some_and(|index| index.canonical_text == canonical)
                     }) {
                         return Err(MemoryError::InvalidInput(format!(
                             "目标视角已有同文条目 {}，不能把 {} 覆盖后移入同一视角",
@@ -1293,9 +1387,10 @@ impl KnowledgeStore {
                     });
                 }
                 let canonical = text::canonical_text(&text);
-                if let Some(other) = self.docs.values().find(|doc| {
+                let key =
+                    PerspectiveKey::from_parts(&category, &scope, holder.as_deref(), &perspective);
+                if let Some(other) = self.perspective_docs(&key).find(|doc| {
                     doc.doc_id != existing.doc_id
-                        && same_perspective(doc, &category, &scope, holder.as_deref(), &perspective)
                         && same_validity(doc, valid_from, valid_until)
                         && self
                             .index
@@ -1337,9 +1432,9 @@ impl KnowledgeStore {
         // 同视角的规范化完全相同条目与阈值无关：即使 conflict_threshold=0
         // 关闭了“相似文本”拦截，重复写入同一句事实仍应幂等。
         let canonical = text::canonical_text(&text);
-        if let Some(existing) = self.docs.values().find(|doc| {
-            same_perspective(doc, &category, &scope, holder.as_deref(), &perspective)
-                && same_validity(doc, valid_from, valid_until)
+        let key = PerspectiveKey::from_parts(&category, &scope, holder.as_deref(), &perspective);
+        if let Some(existing) = self.perspective_docs(&key).find(|doc| {
+            same_validity(doc, valid_from, valid_until)
                 && self
                     .index
                     .get(&doc.doc_id)
@@ -1357,14 +1452,11 @@ impl KnowledgeStore {
         if self.conflict_threshold > 0.0 {
             let new_set = text::token_set(&text);
             let mut best: Option<(String, f64)> = None;
-            for (doc_id, doc) in &self.docs {
-                if !same_perspective(doc, &category, &scope, holder.as_deref(), &perspective) {
-                    continue;
-                }
+            for doc in self.perspective_docs(&key) {
                 if !doc.overlaps_validity(valid_from, valid_until) {
                     continue;
                 }
-                let Some(index) = self.index.get(doc_id) else {
+                let Some(index) = self.index.get(&doc.doc_id) else {
                     continue;
                 };
                 let similarity = jaccard_with_index(&new_set, index);
@@ -1688,17 +1780,19 @@ impl KnowledgeStore {
         }
         if perspective_changed || validity_changed {
             let canonical = text::canonical_text(&existing.text);
-            if let Some(other) = self.docs.values().find(|other| {
+            let key = PerspectiveKey::from_parts(
+                &doc.category,
+                &doc.scope,
+                doc.holder.as_deref(),
+                &doc.perspective,
+            );
+            if let Some(other) = self.perspective_docs(&key).find(|other| {
                 other.doc_id != existing.doc_id
-                    && same_perspective(
-                        other,
-                        &doc.category,
-                        &doc.scope,
-                        doc.holder.as_deref(),
-                        &doc.perspective,
-                    )
                     && same_validity(other, doc.valid_from, doc.valid_until)
-                    && text::canonical_text(&other.text) == canonical
+                    && self
+                        .index
+                        .get(&other.doc_id)
+                        .is_some_and(|index| index.canonical_text == canonical)
             }) {
                 return Err(MemoryError::InvalidInput(format!(
                     "目标视角 / 有效期（category={} / scope={} / holder={} / valid_from={:?} / valid_until={:?}）已有同文条目 {}，不能把 {} 移入同一槽位",
@@ -1714,27 +1808,15 @@ impl KnowledgeStore {
             if self.conflict_threshold > 0.0 {
                 let tokens = text::token_set(&existing.text);
                 if let Some((other_id, similarity)) = self
-                    .docs
-                    .values()
-                    .filter(|other| {
-                        other.doc_id != existing.doc_id
-                            && same_perspective(
-                                other,
-                                &doc.category,
-                                &doc.scope,
-                                doc.holder.as_deref(),
-                                &doc.perspective,
-                            )
+                    .perspective_docs(&key)
+                    .filter_map(|other| {
+                        let index = self.index.get(&other.doc_id)?;
+                        (other.doc_id != existing.doc_id
                             && other.overlaps_validity(doc.valid_from, doc.valid_until)
                             // 同文可借助不同有效期端点表达不同时代的同一命题；
                             // 已有测试允许仅移动有效期让同文重叠。这里只拦近似改写。
-                            && text::canonical_text(&other.text) != canonical
-                    })
-                    .map(|other| {
-                        (
-                            other.doc_id.as_str(),
-                            text::jaccard(&tokens, &text::token_set(&other.text)),
-                        )
+                            && index.canonical_text != canonical)
+                            .then(|| (other.doc_id.as_str(), jaccard_with_index(&tokens, index)))
                     })
                     .filter(|(_, similarity)| *similarity >= self.conflict_threshold)
                     .max_by(|left, right| {
@@ -1938,8 +2020,7 @@ impl KnowledgeStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        self.docs.remove(doc_id);
-        self.index.remove(doc_id);
+        self.remove_indexed_doc(doc_id);
         Ok(true)
     }
 
@@ -2009,6 +2090,7 @@ impl KnowledgeStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.docs.clear();
                 self.index.clear();
+                self.perspective_buckets.clear();
                 self.protected_paths.clear();
                 return Ok(0);
             }
@@ -2035,6 +2117,7 @@ impl KnowledgeStore {
         }
         self.docs.clear();
         self.index.clear();
+        self.perspective_buckets.clear();
         self.protected_paths.clear();
         Ok(removed)
     }
@@ -2043,6 +2126,7 @@ impl KnowledgeStore {
     pub(crate) fn reset_after_clear(&mut self) {
         self.docs.clear();
         self.index.clear();
+        self.perspective_buckets.clear();
         self.protected_paths.clear();
     }
 
@@ -2497,32 +2581,6 @@ fn valid_loaded_belief_metadata(doc: &KnowledgeDoc) -> bool {
         && same_identifier(holder, &doc.perspective[0])
 }
 
-fn same_perspective(
-    doc: &KnowledgeDoc,
-    category: &str,
-    scope: &str,
-    holder: Option<&str>,
-    perspective: &[String],
-) -> bool {
-    let left_chain: Vec<&str> = if doc.perspective.is_empty() {
-        doc.holder.iter().map(String::as_str).collect()
-    } else {
-        doc.perspective.iter().map(String::as_str).collect()
-    };
-    let right_chain: Vec<&str> = if perspective.is_empty() {
-        holder.into_iter().collect()
-    } else {
-        perspective.iter().map(String::as_str).collect()
-    };
-    doc.category == category
-        && same_identifier(&doc.scope, scope)
-        && left_chain.len() == right_chain.len()
-        && left_chain
-            .iter()
-            .zip(&right_chain)
-            .all(|(left, right)| same_identifier(left, right))
-}
-
 fn same_validity(doc: &KnowledgeDoc, valid_from: Option<i64>, valid_until: Option<i64>) -> bool {
     doc.valid_from == valid_from && doc.valid_until == valid_until
 }
@@ -2661,6 +2719,19 @@ mod tests {
         }
     }
 
+    fn assert_index_consistent(store: &KnowledgeStore) {
+        assert_eq!(store.docs.len(), store.index.len());
+        let mut expected: HashMap<PerspectiveKey, BTreeSet<String>> = HashMap::new();
+        for (doc_id, doc) in &store.docs {
+            assert!(store.index.contains_key(doc_id));
+            expected
+                .entry(PerspectiveKey::of_doc(doc))
+                .or_default()
+                .insert(doc_id.clone());
+        }
+        assert_eq!(store.perspective_buckets, expected);
+    }
+
     #[test]
     fn trust_weight_prefers_verified_and_penalizes_model() {
         let verified = doc("a", "x", true, Provenance::Model);
@@ -2708,5 +2779,69 @@ mod tests {
             jaccard_with_index(&HashSet::new(), &build_index(&empty)),
             0.0
         );
+    }
+
+    #[test]
+    fn perspective_buckets_follow_canonical_lookup_moves_removes_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = KnowledgeStore::new(dir.path(), 10, 0.99, 0.5).unwrap();
+        let first = store
+            .remember(
+                RememberRequest::new("red lantern signal", "cat")
+                    .scope("ScopeA")
+                    .holder("Alice"),
+            )
+            .unwrap()
+            .doc
+            .unwrap()
+            .doc_id;
+        let second = store
+            .remember(
+                RememberRequest::new("amber compass calibration", "cat")
+                    .scope("ScopeA")
+                    .holder("Bob"),
+            )
+            .unwrap()
+            .doc
+            .unwrap()
+            .doc_id;
+        assert_ne!(first, second);
+        assert_index_consistent(&store);
+
+        let duplicate = store
+            .remember(
+                RememberRequest::new("RED LANTERN SIGNAL", "cat")
+                    .scope("scopea")
+                    .holder("alice"),
+            )
+            .unwrap();
+        assert_eq!(duplicate.status, RememberStatus::Unchanged);
+        assert_eq!(duplicate.doc.unwrap().doc_id, first);
+        assert_eq!(store.docs.len(), 2);
+
+        let moved = store
+            .update_metadata(&first, KnowledgeUpdate::new().holder("Carol"))
+            .unwrap();
+        assert_eq!(moved.holder.as_deref(), Some("Carol"));
+        assert_index_consistent(&store);
+
+        let mut reopened = KnowledgeStore::new(dir.path(), 10, 0.99, 0.5).unwrap();
+        assert_index_consistent(&reopened);
+        assert_eq!(reopened.docs.len(), 2);
+        let moved_duplicate = reopened
+            .remember(
+                RememberRequest::new("red lantern signal", "cat")
+                    .scope("scopea")
+                    .holder("carol"),
+            )
+            .unwrap();
+        assert_eq!(moved_duplicate.status, RememberStatus::Unchanged);
+        assert_eq!(moved_duplicate.doc.unwrap().doc_id, first);
+
+        assert!(reopened.remove(&first).unwrap());
+        assert_index_consistent(&reopened);
+        assert_eq!(reopened.clear_all().unwrap(), 1);
+        assert_index_consistent(&reopened);
+        assert!(reopened.perspective_buckets.is_empty());
     }
 }

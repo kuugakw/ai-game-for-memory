@@ -4,9 +4,20 @@
 //! 使用强度。提示预算投影属于 `prompt.rs`；这里负责可见性、候选合并、解释与排序。
 
 use super::*;
+use crate::episode::Episode;
 
 /// 单次召回内按 `(来源, 记忆 ID)` 借用索引的已衰减使用强度，避免排序比较器反复拼接 key。
 type UsageStrengths<'a> = BTreeMap<(RecallSource, &'a str), f32>;
+
+/// 角色加权前的轻量 Episode 候选；完整正文与 snippet 只为最终预算内的条目物化。
+struct EpisodeCandidate {
+    episode_id: String,
+    game_time: i64,
+    importance: u8,
+    score: f64,
+    /// 主动观察路径已经按原有规则生成摘要时直接复用；世界检索候选留到入选后生成。
+    snippet: Option<String>,
+}
 
 fn usage_strength_from(
     strengths: &UsageStrengths<'_>,
@@ -143,34 +154,52 @@ impl GameMemory {
 
         let mut episodes: Vec<(EpisodeHit, f64, String)> = Vec::new();
         if options.max_episodes > 0 {
-            let mut by_id: HashMap<String, (EpisodeHit, f64, String)> = HashMap::new();
+            let mut by_id: HashMap<String, (EpisodeCandidate, f64, String)> = HashMap::new();
             if !character_mode && !options.observed_only {
-                for scope in &actor.accessible_scopes {
-                    let search = EpisodeSearchOptions::default()
-                        // 场景 / 亲历 / 观察 / 使用强度 boost 发生在合并后的全局排序；先拿到
-                        // 全部原始命中，否则低原始名次条目会在 per-scope 预截断时丢掉。
-                        .top_k(usize::MAX)
-                        .scope(scope.clone())
-                        .game_time_range(i64::MIN, now)
-                        .include_archived(include_closed);
-                    for hit in self.hub.search_episodes(&query, &search)? {
-                        let id = hit.episode.episode_id.clone();
-                        let observation = options
-                            .include_observations
-                            .then(|| best_observations.get(id.as_str()).copied())
-                            .flatten();
-                        let (rank, why) = score_episode_candidate(
-                            &actor.actor_id,
-                            scene.as_ref(),
-                            &query,
-                            &hit,
-                            observation,
-                            &strengths,
+                let search = EpisodeSearchOptions::default()
+                    // 场景 / 亲历 / 观察 / 使用强度 boost 发生在合并后的全局排序；
+                    // 轻量候选取全量，完整正文与 snippet 只在最终截断后物化。
+                    .top_k(usize::MAX)
+                    .game_time_range(i64::MIN, now)
+                    .include_archived(include_closed);
+                let scopes: Vec<String> = actor.accessible_scopes.iter().cloned().collect();
+                let ranked = self
+                    .hub
+                    .search_episodes_ranked_in_scopes(&query, &search, &scopes)?;
+                for row in ranked {
+                    let Some(episode) = self.hub.get_episode(&row.episode_id) else {
+                        continue;
+                    };
+                    let id = row.episode_id;
+                    let observation = options
+                        .include_observations
+                        .then(|| best_observations.get(id.as_str()).copied())
+                        .flatten();
+                    let (rank, why) = score_episode_candidate(
+                        &actor.actor_id,
+                        scene.as_ref(),
+                        &query,
+                        episode,
+                        row.score,
+                        observation,
+                        &strengths,
+                    );
+                    let replace = by_id.get(&id).is_none_or(|(_, current, _)| rank > *current);
+                    if replace {
+                        by_id.insert(
+                            id.clone(),
+                            (
+                                EpisodeCandidate {
+                                    episode_id: id,
+                                    game_time: episode.game_time,
+                                    importance: episode.importance,
+                                    score: row.score,
+                                    snippet: None,
+                                },
+                                rank,
+                                why,
+                            ),
                         );
-                        let replace = by_id.get(&id).is_none_or(|(_, current, _)| rank > *current);
-                        if replace {
-                            by_id.insert(id, (hit, rank, why));
-                        }
                     }
                 }
             }
@@ -231,20 +260,23 @@ impl GameMemory {
                             ),
                         )
                     };
-                    let hit = EpisodeHit {
-                        episode: episode.clone(),
-                        score,
-                        snippet,
-                    };
                     let (rank, why) = score_episode_candidate(
                         &actor.actor_id,
                         scene.as_ref(),
                         &query,
-                        &hit,
+                        episode,
+                        score,
                         Some(observation),
                         &strengths,
                     );
-                    by_id.insert(episode_id, (hit, rank, why));
+                    let candidate = EpisodeCandidate {
+                        episode_id: episode_id.clone(),
+                        game_time: episode.game_time,
+                        importance: episode.importance,
+                        score,
+                        snippet: Some(snippet),
+                    };
+                    by_id.insert(episode_id, (candidate, rank, why));
                 }
             }
             if character_mode || options.observed_only {
@@ -261,8 +293,9 @@ impl GameMemory {
                     episode_id,
                 )) && !self.episode_is_corrected(episode_id)
             });
-            episodes = by_id.into_values().collect();
-            let episode_sequences = if episodes.is_empty() {
+            let mut candidates: Vec<(EpisodeCandidate, f64, String)> =
+                by_id.into_values().collect();
+            let episode_sequences = if candidates.is_empty() {
                 HashMap::new()
             } else {
                 self.effective_episode_sequences()
@@ -270,44 +303,64 @@ impl GameMemory {
             let sequence =
                 |episode_id: &str| episode_sequences.get(episode_id).copied().unwrap_or(0);
             if query.is_empty() {
-                episodes.sort_by(|left, right| {
+                candidates.sort_by(|left, right| {
                     right
                         .0
-                        .episode
                         .game_time
-                        .cmp(&left.0.episode.game_time)
-                        .then_with(|| right.0.episode.importance.cmp(&left.0.episode.importance))
+                        .cmp(&left.0.game_time)
+                        .then_with(|| right.0.importance.cmp(&left.0.importance))
                         .then_with(|| {
                             usage_strength_from(
                                 &strengths,
                                 RecallSource::Episode,
-                                &right.0.episode.episode_id,
+                                &right.0.episode_id,
                             )
                             .total_cmp(&usage_strength_from(
                                 &strengths,
                                 RecallSource::Episode,
-                                &left.0.episode.episode_id,
+                                &left.0.episode_id,
                             ))
                         })
                         .then_with(|| {
-                            sequence(&right.0.episode.episode_id)
-                                .cmp(&sequence(&left.0.episode.episode_id))
+                            sequence(&right.0.episode_id).cmp(&sequence(&left.0.episode_id))
                         })
-                        .then_with(|| left.0.episode.episode_id.cmp(&right.0.episode.episode_id))
+                        .then_with(|| left.0.episode_id.cmp(&right.0.episode_id))
                 });
             } else {
-                episodes.sort_by(|left, right| {
+                candidates.sort_by(|left, right| {
                     right
                         .1
                         .total_cmp(&left.1)
                         .then_with(|| {
-                            sequence(&right.0.episode.episode_id)
-                                .cmp(&sequence(&left.0.episode.episode_id))
+                            sequence(&right.0.episode_id).cmp(&sequence(&left.0.episode_id))
                         })
-                        .then_with(|| left.0.episode.episode_id.cmp(&right.0.episode.episode_id))
+                        .then_with(|| left.0.episode_id.cmp(&right.0.episode_id))
                 });
             }
-            episodes.truncate(options.max_episodes);
+            candidates.truncate(options.max_episodes);
+            let snippet_tokens = text::tokenize(&query);
+            episodes = candidates
+                .into_iter()
+                .map(|(candidate, rank, why)| {
+                    let episode = self
+                        .hub
+                        .get_episode(&candidate.episode_id)
+                        .expect("入选 Episode 候选必须仍存在")
+                        .clone();
+                    let snippet = candidate
+                        .snippet
+                        .unwrap_or_else(|| text::snippet(&episode.summary, &snippet_tokens, 120));
+                    (
+                        EpisodeHit {
+                            episode,
+                            score: candidate.score,
+                            snippet,
+                        },
+                        rank,
+                        why,
+                    )
+                })
+                .collect();
         }
 
         let mut commitments: Vec<(Commitment, usize)> = Vec::new();
@@ -690,15 +743,15 @@ fn score_episode_candidate(
     actor_id: &str,
     scene: Option<&Scene>,
     query: &str,
-    hit: &EpisodeHit,
+    episode: &Episode,
+    raw_score: f64,
     observation: Option<&Observation>,
     strengths: &UsageStrengths<'_>,
 ) -> (f64, String) {
     let mut boost = 1.0f64;
-    let mut why = format!("检索分 {:.4}", hit.score);
+    let mut why = format!("检索分 {:.4}", raw_score);
     if let Some(location) = scene.and_then(|scene| scene.location.as_deref()) {
-        if hit
-            .episode
+        if episode
             .location
             .as_deref()
             .is_some_and(|value| text::canonical_text(value) == text::canonical_text(location))
@@ -707,8 +760,7 @@ fn score_episode_candidate(
             why.push_str("；同地点 +15%");
         }
     }
-    let actor_participated = hit
-        .episode
+    let actor_participated = episode
         .participants
         .iter()
         .any(|participant| text::canonical_text(participant) == text::canonical_text(actor_id));
@@ -717,7 +769,7 @@ fn score_episode_candidate(
         why.push_str("；角色亲历 +10%");
     }
     if scene.is_some_and(|scene| {
-        hit.episode.participants.iter().any(|participant| {
+        episode.participants.iter().any(|participant| {
             scene
                 .participant_ids
                 .iter()
@@ -740,7 +792,7 @@ fn score_episode_candidate(
             why.push_str(&format!("；转述第 {} 手", observation.hop_count));
         }
     }
-    let strength = usage_strength_from(strengths, RecallSource::Episode, &hit.episode.episode_id);
+    let strength = usage_strength_from(strengths, RecallSource::Episode, &episode.episode_id);
     if strength > 0.0 {
         boost *= 1.0 + 0.08 * f64::from(strength);
         why.push_str(&format!("；角色使用强度 {strength:.3}"));
@@ -748,7 +800,7 @@ fn score_episode_candidate(
     let rank = if query.is_empty() {
         boost
     } else {
-        hit.score * boost
+        raw_score * boost
     };
     (rank, why)
 }
