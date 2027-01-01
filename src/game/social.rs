@@ -120,17 +120,13 @@ impl GameMemory {
             pending.turn_id,
             pending.game_time,
         );
-        let mut next = self.state.clone();
-        let pending = next
-            .pending
-            .as_mut()
-            .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合".into()))?;
-        pending
-            .commitment_upserts
-            .insert(commitment_id, commitment.clone());
-        pending.commitment_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .commitment_upserts
+                .insert(commitment_id, commitment.clone());
+            pending.commitment_events.push(event);
+            Ok(())
+        })?;
         Ok(commitment)
     }
 
@@ -211,14 +207,13 @@ impl GameMemory {
             pending.turn_id,
             pending.game_time,
         );
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending
-            .commitment_upserts
-            .insert(id.to_string(), commitment.clone());
-        next_pending.commitment_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .commitment_upserts
+                .insert(id.to_string(), commitment.clone());
+            pending.commitment_events.push(event);
+            Ok(())
+        })?;
         Ok(commitment)
     }
 
@@ -270,14 +265,13 @@ impl GameMemory {
             pending.turn_id,
             pending.game_time,
         );
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending
-            .commitment_upserts
-            .insert(id.to_string(), commitment.clone());
-        next_pending.commitment_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .commitment_upserts
+                .insert(id.to_string(), commitment.clone());
+            pending.commitment_events.push(event);
+            Ok(())
+        })?;
         Ok(commitment)
     }
 
@@ -479,15 +473,14 @@ impl GameMemory {
             turn: pending.turn_id,
             game_time: pending.game_time,
         };
-        let mut next = self.state.clone();
-        let pending = next.pending.as_mut().expect("已确认打开回合");
-        pending.relationship_deletes.remove(&key);
-        pending
-            .relationship_upserts
-            .insert(key, relationship.clone());
-        pending.relationship_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.relationship_deletes.remove(&key);
+            pending
+                .relationship_upserts
+                .insert(key, relationship.clone());
+            pending.relationship_events.push(event);
+            Ok(())
+        })?;
         Ok(relationship)
     }
 
@@ -563,15 +556,14 @@ impl GameMemory {
             turn: pending.turn_id,
             game_time: pending.game_time,
         };
-        let mut next = self.state.clone();
-        let pending = next.pending.as_mut().expect("已确认打开回合");
-        pending.relationship_deletes.remove(&key);
-        pending
-            .relationship_upserts
-            .insert(key, relationship.clone());
-        pending.relationship_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.relationship_deletes.remove(&key);
+            pending
+                .relationship_upserts
+                .insert(key, relationship.clone());
+            pending.relationship_events.push(event);
+            Ok(())
+        })?;
         Ok(relationship)
     }
 
@@ -636,15 +628,14 @@ impl GameMemory {
         if events.is_empty() {
             return Ok(false);
         }
-        let mut next = self.state.clone();
-        let pending = next.pending.as_mut().expect("已确认打开回合");
-        pending.relationship_upserts.remove(&key);
-        if existed_committed {
-            pending.relationship_deletes.insert(key);
-        }
-        pending.relationship_events.extend(events);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.relationship_upserts.remove(&key);
+            if existed_committed {
+                pending.relationship_deletes.insert(key);
+            }
+            pending.relationship_events.extend(events);
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -690,15 +681,14 @@ impl GameMemory {
             turn: pending.turn_id,
             game_time: pending.game_time,
         };
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending.relationship_deletes.remove(&key);
-        next_pending
-            .relationship_upserts
-            .insert(key, relationship.clone());
-        next_pending.relationship_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.relationship_deletes.remove(&key);
+            pending
+                .relationship_upserts
+                .insert(key, relationship.clone());
+            pending.relationship_events.push(event);
+            Ok(())
+        })?;
         Ok(relationship)
     }
 
@@ -757,15 +747,14 @@ impl GameMemory {
             turn: pending.turn_id,
             game_time: pending.game_time,
         };
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending.relationship_deletes.remove(&key);
-        next_pending
-            .relationship_upserts
-            .insert(key, relationship.clone());
-        next_pending.relationship_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.relationship_deletes.remove(&key);
+            pending
+                .relationship_upserts
+                .insert(key, relationship.clone());
+            pending.relationship_events.push(event);
+            Ok(())
+        })?;
         Ok(relationship)
     }
 
@@ -805,18 +794,17 @@ impl GameMemory {
             game_time: pending.game_time,
         };
         let existed_committed = self.state.current.relationships.contains_key(&key);
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending.relationship_deletes.remove(&key);
-        next_pending.relationship_upserts.remove(&key);
-        if relationship.private_explicit {
-            next_pending.relationship_upserts.insert(key, relationship);
-        } else if existed_committed {
-            next_pending.relationship_deletes.insert(key);
-        }
-        next_pending.relationship_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.relationship_deletes.remove(&key);
+            pending.relationship_upserts.remove(&key);
+            if relationship.private_explicit {
+                pending.relationship_upserts.insert(key, relationship);
+            } else if existed_committed {
+                pending.relationship_deletes.insert(key);
+            }
+            pending.relationship_events.push(event);
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -895,12 +883,12 @@ impl GameMemory {
             members: unique.into_iter().collect(),
             created_turn: self.state.current.turn,
         };
-        let mut next = self.state.clone();
-        next.current
-            .factions
-            .insert(faction_id.to_string(), faction.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_current_change(|current| {
+            current
+                .factions
+                .insert(faction_id.to_string(), faction.clone());
+            Ok(())
+        })?;
         Ok(faction)
     }
 
@@ -941,14 +929,12 @@ impl GameMemory {
             updated_turn: pending.turn_id,
             updated_game_time: pending.game_time,
         };
-        let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
-            .faction_reputation_upserts
-            .insert(key, record.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .faction_reputation_upserts
+                .insert(key, record.clone());
+            Ok(())
+        })?;
         Ok(record)
     }
 
@@ -1004,12 +990,12 @@ impl GameMemory {
             name: name.to_string(),
             links: BTreeMap::new(),
         };
-        let mut next = self.state.clone();
-        next.current
-            .locations
-            .insert(location_id.to_string(), location.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_current_change(|current| {
+            current
+                .locations
+                .insert(location_id.to_string(), location.clone());
+            Ok(())
+        })?;
         Ok(location)
     }
 
@@ -1028,18 +1014,13 @@ impl GameMemory {
         {
             return Err(MemoryError::NotFound("连接的地点至少一个尚未注册".into()));
         }
-        let mut next = self.state.clone();
-        let left = next
-            .current
-            .locations
-            .get_mut(from)
-            .expect("已校验地点存在");
-        left.links.insert(to.to_string(), distance);
-        let right = next.current.locations.get_mut(to).expect("已校验地点存在");
-        right.links.insert(from.to_string(), distance);
-        self.write_state(&next)?;
-        self.state = next;
-        Ok(())
+        self.write_current_change(|current| {
+            let left = current.locations.get_mut(from).expect("已校验地点存在");
+            left.links.insert(to.to_string(), distance);
+            let right = current.locations.get_mut(to).expect("已校验地点存在");
+            right.links.insert(from.to_string(), distance);
+            Ok(())
+        })
     }
 
     /// 地点图当前快照。

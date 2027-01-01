@@ -232,7 +232,7 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     assert!(
         !observation.contains("fn run_state_batch")
             && observation.contains("self.run_state_batch(\"observe_many\"")
-            && observation.contains("self.write_state")
+            && observation.contains("self.write_pending_change")
             && !observation.contains("self.hub")
             && !observation.contains("util::write_atomic"),
         "observation writes stay behind parent batch/state guards and never touch Hub or files directly"

@@ -156,14 +156,12 @@ impl GameMemory {
                 .observation_upserts
                 .insert(observation_id, observation.clone());
         } else {
-            let mut next = self.state.clone();
-            next.pending
-                .as_mut()
-                .expect("已确认打开回合")
-                .observation_upserts
-                .insert(observation_id, observation.clone());
-            self.write_state(&next)?;
-            self.state = next;
+            self.write_pending_change(|pending| {
+                pending
+                    .observation_upserts
+                    .insert(observation_id, observation.clone());
+                Ok(())
+            })?;
         }
         Ok(observation)
     }
@@ -306,14 +304,12 @@ impl GameMemory {
             hop_count: source.hop_count.saturating_add(1),
             origin_actor_id: source.origin_actor_id.clone().or(Some(speaker_id)),
         };
-        let mut next = self.state.clone();
-        next.pending
-            .as_mut()
-            .expect("已确认打开回合")
-            .observation_upserts
-            .insert(observation_id, observation.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .observation_upserts
+                .insert(observation_id, observation.clone());
+            Ok(())
+        })?;
         Ok(observation)
     }
 
@@ -402,31 +398,31 @@ impl GameMemory {
             }
         };
         let target_reason = reason.or_else(|| observation.retraction_reason.clone());
+        let turn_id = pending.turn_id;
         let mut retracted_target = observation.clone();
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        for candidate in std::mem::take(&mut to_retract) {
-            let mut item = observations[&candidate].clone();
-            item.status = ObservationStatus::Retracted;
-            item.updated_turn = pending.turn_id;
-            item.retracted_turn = Some(pending.turn_id);
-            item.retraction_reason = if candidate == id {
-                target_reason.clone()
-            } else {
-                Some(match &target_reason {
-                    Some(root_reason) => {
-                        format!("来源观察 `{id}` 已撤回：{root_reason}")
-                    }
-                    None => format!("来源观察 `{id}` 已撤回"),
-                })
-            };
-            if candidate == id {
-                retracted_target = item.clone();
+        self.write_pending_change(|pending| {
+            for candidate in std::mem::take(&mut to_retract) {
+                let mut item = observations[&candidate].clone();
+                item.status = ObservationStatus::Retracted;
+                item.updated_turn = turn_id;
+                item.retracted_turn = Some(turn_id);
+                item.retraction_reason = if candidate == id {
+                    target_reason.clone()
+                } else {
+                    Some(match &target_reason {
+                        Some(root_reason) => {
+                            format!("来源观察 `{id}` 已撤回：{root_reason}")
+                        }
+                        None => format!("来源观察 `{id}` 已撤回"),
+                    })
+                };
+                if candidate == id {
+                    retracted_target = item.clone();
+                }
+                pending.observation_upserts.insert(candidate, item);
             }
-            next_pending.observation_upserts.insert(candidate, item);
-        }
-        self.write_state(&next)?;
-        self.state = next;
+            Ok(())
+        })?;
         Ok(retracted_target)
     }
 

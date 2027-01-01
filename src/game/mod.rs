@@ -229,6 +229,54 @@ impl GameMemory {
         self.store.write_current_state()
     }
 
+    /// 原地修改 pending 并持久化；只保留 pending 的回滚副本，不再复制已提交快照、存档槽
+    /// 与恢复意图。修改闭包返回错误或写盘失败时恢复调用前的 pending。
+    fn write_pending_change<R>(
+        &mut self,
+        change: impl FnOnce(&mut PendingTurn) -> Result<R>,
+    ) -> Result<R> {
+        let Some(before) = self.state.pending.clone() else {
+            return Err(MemoryError::InvalidInput("当前没有打开的回合".into()));
+        };
+        let result = {
+            let pending = self.state.pending.as_mut().expect("已确认打开回合");
+            change(pending)
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(err) => {
+                self.state.pending = Some(before);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.write_current_state() {
+            self.state.pending = Some(before);
+            return Err(err);
+        }
+        Ok(value)
+    }
+
+    /// 原地修改已提交快照并持久化；只保留 current 的回滚副本，不复制 pending 与存档槽。
+    fn write_current_change<R>(
+        &mut self,
+        change: impl FnOnce(&mut GameSnapshot) -> Result<R>,
+    ) -> Result<R> {
+        let before = self.state.current.clone();
+        let result = change(&mut self.state.current);
+        let value = match result {
+            Ok(value) => value,
+            Err(err) => {
+                self.state.current = before;
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.write_current_state() {
+            self.state.current = before;
+            return Err(err);
+        }
+        Ok(value)
+    }
+
     /// 仅用于首次创建、旧 GAME_VERSION 升级与中断恢复收尾：这些写不增长新的用户输入，
     /// 必须能在新预算之外完成，否则旧 workspace 会卡在无法 open 的状态。
     fn write_state_unchecked(&self, state: &GameStateFile) -> Result<()> {
@@ -382,10 +430,10 @@ impl GameMemory {
             display_name,
             accessible_scopes,
         };
-        let mut next = self.state.clone();
-        next.current.actors.insert(actor_id, profile.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_current_change(|current| {
+            current.actors.insert(actor_id, profile.clone());
+            Ok(())
+        })?;
         Ok(profile)
     }
 
@@ -413,17 +461,14 @@ impl GameMemory {
                     .into(),
             ));
         }
-        let mut next = self.state.clone();
-        let actor = next
-            .current
-            .actors
-            .get_mut(actor_id)
-            .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
-        actor.accessible_scopes.insert(scope);
-        let result = actor.clone();
-        self.write_state(&next)?;
-        self.state = next;
-        Ok(result)
+        self.write_current_change(|current| {
+            let actor = current
+                .actors
+                .get_mut(actor_id)
+                .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
+            actor.accessible_scopes.insert(scope);
+            Ok(actor.clone())
+        })
     }
 
     /// 收回一个额外作用域；公共 `world` 与角色自己的私有 scope 不可收回。
@@ -440,17 +485,14 @@ impl GameMemory {
                 "不能收回公共 world 或角色自己的私有 scope".into(),
             ));
         }
-        let mut next = self.state.clone();
-        let actor = next
-            .current
-            .actors
-            .get_mut(actor_id)
-            .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
-        actor.accessible_scopes.remove(&scope);
-        let result = actor.clone();
-        self.write_state(&next)?;
-        self.state = next;
-        Ok(result)
+        self.write_current_change(|current| {
+            let actor = current
+                .actors
+                .get_mut(actor_id)
+                .ok_or_else(|| MemoryError::NotFound(format!("角色 `{actor_id}` 不存在")))?;
+            actor.accessible_scopes.remove(&scope);
+            Ok(actor.clone())
+        })
     }
 
     /// 设置当前场景；参与者必须是已注册角色。
@@ -483,10 +525,10 @@ impl GameMemory {
             location,
             participant_ids: participants,
         };
-        let mut next = self.state.clone();
-        next.current.scene = Some(scene.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_current_change(|current| {
+            current.scene = Some(scene.clone());
+            Ok(())
+        })?;
         Ok(scene)
     }
 
@@ -498,10 +540,10 @@ impl GameMemory {
     /// 清除当前场景。
     pub fn clear_scene(&mut self) -> Result<()> {
         self.ensure_admin_operation_allowed()?;
-        let mut next = self.state.clone();
-        next.current.scene = None;
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_current_change(|current| {
+            current.scene = None;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -712,16 +754,12 @@ impl GameMemory {
                 )));
             }
         }
-        let mut next = self.state.clone();
-        let pending = next
-            .pending
-            .as_mut()
-            .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合".into()))?;
-        pending.memory_ops.push(PendingMemoryOp::Remember {
-            request: Box::new(request),
-        });
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.memory_ops.push(PendingMemoryOp::Remember {
+                request: Box::new(request),
+            });
+            Ok(())
+        })?;
         Ok(doc_id)
     }
 
@@ -765,16 +803,12 @@ impl GameMemory {
             .episode_id
             .clone()
             .ok_or_else(|| MemoryError::Corrupt("准备 Episode 后缺少 ID".into()))?;
-        let mut next = self.state.clone();
-        let pending = next
-            .pending
-            .as_mut()
-            .ok_or_else(|| MemoryError::InvalidInput("当前没有打开的回合".into()))?;
-        pending
-            .memory_ops
-            .push(PendingMemoryOp::RecordEpisode { request });
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .memory_ops
+                .push(PendingMemoryOp::RecordEpisode { request });
+            Ok(())
+        })?;
         Ok(episode_id)
     }
 
@@ -1688,6 +1722,44 @@ mod tests {
         let reopened = GameMemory::open(dir.path()).unwrap();
         assert!(reopened.state.pending.is_none());
         assert!(reopened.hub.get_knowledge("doc_discard").is_none());
+    }
+
+    #[test]
+    fn narrower_rollback_snapshots_restore_current_and_existing_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        let state_path = game.state_path.clone();
+        let blocker = state_path.with_file_name("narrow-rollback-blocker");
+        fs::create_dir(&blocker).unwrap();
+        game.state_path = blocker.clone();
+        let before_current = serde_json::to_vec(&game.state).unwrap();
+
+        assert!(game.register_actor("bob", "Bob").is_err());
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), before_current);
+        assert!(game.actor("bob").is_none());
+
+        game.state_path = state_path.clone();
+        game.begin_turn(1).unwrap();
+        game.remember(RememberRequest::new("kept buffered fact", "world").doc_id("doc_kept"))
+            .unwrap();
+        let before_pending = serde_json::to_vec(&game.state).unwrap();
+        game.state_path = blocker;
+
+        assert!(game
+            .remember(RememberRequest::new("failed buffered fact", "world").doc_id("doc_failed"))
+            .is_err());
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), before_pending);
+        assert!(game.hub.get_knowledge("doc_failed").is_none());
+        let pending = game.state.pending.as_ref().unwrap();
+        assert_eq!(pending.memory_ops.len(), 1);
+
+        game.state_path = state_path;
+        assert!(game.discard_turn().unwrap());
+        drop(game);
+        let reopened = GameMemory::open(dir.path()).unwrap();
+        assert!(reopened.state.pending.is_none());
+        assert!(reopened.hub.get_knowledge("doc_kept").is_none());
     }
 
     #[test]

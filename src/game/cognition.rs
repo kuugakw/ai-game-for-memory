@@ -759,18 +759,17 @@ impl GameMemory {
                 recorded_game_time: now,
             });
         }
-        let mut next = self.state.clone();
-        let pending = next.pending.as_mut().expect("已确认打开回合");
-        pending
-            .summary_upserts
-            .insert(summary_id.clone(), story.clone());
-        pending
-            .summary_revisions
-            .entry(summary_id)
-            .or_default()
-            .extend(new_revisions);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .summary_upserts
+                .insert(summary_id.clone(), story.clone());
+            pending
+                .summary_revisions
+                .entry(summary_id)
+                .or_default()
+                .extend(new_revisions);
+            Ok(())
+        })?;
         Ok(story)
     }
 
@@ -843,31 +842,32 @@ impl GameMemory {
         summary.superseded_by = replacement;
         summary.updated_turn = pending.turn_id;
         summary.updated_game_time = pending.game_time;
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending
-            .summary_upserts
-            .insert(id.to_string(), summary.clone());
-        next_pending
-            .summary_revisions
-            .entry(id.to_string())
-            .or_default()
-            .extend(
-                previous
-                    .into_iter()
-                    .map(|old| StorySummaryRevision {
-                        recorded_turn: old.updated_turn,
-                        recorded_game_time: old.updated_game_time,
-                        summary: old,
-                    })
-                    .chain(std::iter::once(StorySummaryRevision {
-                        summary: summary.clone(),
-                        recorded_turn: pending.turn_id,
-                        recorded_game_time: pending.game_time,
-                    })),
-            );
-        self.write_state(&next)?;
-        self.state = next;
+        let turn_id = pending.turn_id;
+        let game_time = pending.game_time;
+        self.write_pending_change(|pending| {
+            pending
+                .summary_upserts
+                .insert(id.to_string(), summary.clone());
+            pending
+                .summary_revisions
+                .entry(id.to_string())
+                .or_default()
+                .extend(
+                    previous
+                        .into_iter()
+                        .map(|old| StorySummaryRevision {
+                            recorded_turn: old.updated_turn,
+                            recorded_game_time: old.updated_game_time,
+                            summary: old,
+                        })
+                        .chain(std::iter::once(StorySummaryRevision {
+                            summary: summary.clone(),
+                            recorded_turn: turn_id,
+                            recorded_game_time: game_time,
+                        })),
+                );
+            Ok(())
+        })?;
         Ok(summary)
     }
 
@@ -956,14 +956,17 @@ impl GameMemory {
             }
         }
         let update = entry.clone();
-        let mut next = self.state.clone();
-        if let Some(pending) = next.pending.as_mut() {
-            pending.usage_upserts.insert(key, update.clone());
+        if self.state.pending.is_some() {
+            self.write_pending_change(|pending| {
+                pending.usage_upserts.insert(key, update.clone());
+                Ok(())
+            })?;
         } else {
-            next.current.memory_usage.insert(key, update.clone());
+            self.write_current_change(|current| {
+                current.memory_usage.insert(key, update.clone());
+                Ok(())
+            })?;
         }
-        self.write_state(&next)?;
-        self.state = next;
         Ok(update)
     }
 
@@ -1000,14 +1003,11 @@ impl GameMemory {
             turn: pending.turn_id,
             game_time: pending.game_time,
         };
-        let mut next = self.state.clone();
-        let pending_next = next.pending.as_mut().expect("已确认打开回合");
-        pending_next.actor_suppression_deletes.remove(&key);
-        pending_next
-            .actor_suppressions
-            .insert(key, suppression.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.actor_suppression_deletes.remove(&key);
+            pending.actor_suppressions.insert(key, suppression.clone());
+            Ok(())
+        })?;
         Ok(suppression)
     }
 
@@ -1026,12 +1026,11 @@ impl GameMemory {
         if !effective.contains_key(&key) {
             return Ok(false);
         }
-        let mut next = self.state.clone();
-        let pending_next = next.pending.as_mut().expect("已确认打开回合");
-        pending_next.actor_suppressions.remove(&key);
-        pending_next.actor_suppression_deletes.insert(key);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending.actor_suppressions.remove(&key);
+            pending.actor_suppression_deletes.insert(key);
+            Ok(())
+        })?;
         let _ = pending;
         Ok(true)
     }
@@ -1188,21 +1187,18 @@ impl GameMemory {
         if suppressions.is_empty() {
             return Ok(suppressions);
         }
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        for suppression in &suppressions {
-            let key = usage_key(
-                &suppression.actor_id,
-                suppression.source,
-                &suppression.memory_id,
-            );
-            next_pending.actor_suppression_deletes.remove(&key);
-            next_pending
-                .actor_suppressions
-                .insert(key, suppression.clone());
-        }
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            for suppression in &suppressions {
+                let key = usage_key(
+                    &suppression.actor_id,
+                    suppression.source,
+                    &suppression.memory_id,
+                );
+                pending.actor_suppression_deletes.remove(&key);
+                pending.actor_suppressions.insert(key, suppression.clone());
+            }
+            Ok(())
+        })?;
         Ok(suppressions)
     }
 
@@ -1910,14 +1906,13 @@ impl GameMemory {
             ingested_turn: turn,
             ingested_game_time: now,
         };
-        let mut next = self.state.clone();
-        let pending = next.pending.as_mut().expect("已确认打开回合");
-        pending
-            .memory_ops
-            .push(PendingMemoryOp::RecordEpisode { request: episode });
-        pending.event_receipts.insert(key, receipt.clone());
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .memory_ops
+                .push(PendingMemoryOp::RecordEpisode { request: episode });
+            pending.event_receipts.insert(key, receipt.clone());
+            Ok(())
+        })?;
         Ok(EventIngestResult {
             receipt,
             replayed: false,
@@ -2185,14 +2180,13 @@ impl GameMemory {
             pending.game_time,
         );
         event.evidence_episode_ids = evidence;
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending
-            .commitment_upserts
-            .insert(id.to_string(), commitment.clone());
-        next_pending.commitment_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .commitment_upserts
+                .insert(id.to_string(), commitment.clone());
+            pending.commitment_events.push(event);
+            Ok(())
+        })?;
         Ok(commitment)
     }
 
@@ -2250,14 +2244,13 @@ impl GameMemory {
             pending.turn_id,
             pending.game_time,
         );
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending
-            .commitment_upserts
-            .insert(id.to_string(), commitment.clone());
-        next_pending.commitment_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .commitment_upserts
+                .insert(id.to_string(), commitment.clone());
+            pending.commitment_events.push(event);
+            Ok(())
+        })?;
         Ok(commitment)
     }
 
@@ -2316,14 +2309,13 @@ impl GameMemory {
             pending.turn_id,
             pending.game_time,
         );
-        let mut next = self.state.clone();
-        let next_pending = next.pending.as_mut().expect("已确认打开回合");
-        next_pending
-            .commitment_upserts
-            .insert(id.to_string(), commitment.clone());
-        next_pending.commitment_events.push(event);
-        self.write_state(&next)?;
-        self.state = next;
+        self.write_pending_change(|pending| {
+            pending
+                .commitment_upserts
+                .insert(id.to_string(), commitment.clone());
+            pending.commitment_events.push(event);
+            Ok(())
+        })?;
         Ok(commitment)
     }
 

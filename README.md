@@ -92,7 +92,7 @@ cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘
 
 ## 质量与边界
 
-当前在 Windows 与 Linux 上通过 **303 项默认 feature 测试**、核心-only 构建门禁、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
+当前在 Windows 与 Linux 上通过 **304 项默认 feature 测试**、核心-only 构建门禁、10 个示例、rustdoc、打包与发布 dry-run；说明见 [测试与质量门禁](docs/TESTING.md)。这是本地单写者记忆层，不是分布式数据库或身份认证系统；词面检索、启发式 token 估算、宿主驱动等边界见 [已知限制](docs/LIMITATIONS.md)。
 
 ## 来源与许可
 
