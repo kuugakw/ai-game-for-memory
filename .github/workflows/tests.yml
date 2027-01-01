@@ -37,6 +37,10 @@ jobs:
           cargo test --locked -p ai-game-for-memory --no-default-features --lib
           cargo clippy --locked -p ai-game-for-memory --no-default-features --lib --bins -- -D warnings
           cargo doc --locked -p ai-game-for-memory --no-default-features --no-deps
+      - name: Optional core-shadow prototype with real agfm-core 0.11.2
+        run: |
+          cargo test --locked -p ai-game-for-memory --features core-shadow --quiet
+          cargo clippy --locked -p ai-game-for-memory --features core-shadow --all-targets -- -D warnings
       - run: cargo run --locked --quiet --example demo
       - run: cargo run --locked --quiet --example game_episode
       - run: cargo run --locked --quiet --example game_beliefs

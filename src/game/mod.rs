@@ -9,6 +9,8 @@ mod archive;
 mod bundle;
 mod cognition;
 mod continuity;
+#[cfg(feature = "core-shadow")]
+mod core_shadow;
 mod model;
 mod overlay;
 mod prompt;
@@ -40,6 +42,8 @@ use self::continuity::PendingTurn;
 use self::store::GameStateStore;
 use self::turn::TurnTransaction;
 use self::validation::{validate_attitude, validate_host_state_ref, validate_state};
+#[cfg(feature = "core-shadow")]
+pub use core_shadow::{CoreShadowHit, CoreShadowSyncReport};
 pub use model::*;
 
 const GAME_FORMAT: &str = "agfm-game-memory";
@@ -203,6 +207,30 @@ impl GameMemory {
     /// 底层 workspace 根目录。
     pub fn workspace(&self) -> &Path {
         self.hub.workspace()
+    }
+
+    /// 把可完整映射的简单世界事实复制到独立、派生的 `agfm-core` 影子库。
+    ///
+    /// 只有默认 World scope、无 holder／perspective／uncertainty／游戏有效期、
+    /// 无外部向量且未归档的知识进入影子库；其余只计入 `skipped_unsupported`。
+    /// pending、维护、读档或宿主负载确认未完成时拒绝同步。它不参与正常游戏召回、
+    /// 回合提交或存档，是宿主审计／迁移验证入口；失败后重试会把影子按源快照收敛。
+    #[cfg(feature = "core-shadow")]
+    pub fn sync_core_shadow_world_facts(&mut self) -> Result<CoreShadowSyncReport> {
+        core_shadow::sync(self)
+    }
+
+    /// 在独立影子库内按 BM25 查询镜像的简单世界事实。
+    ///
+    /// 结果不是 Character／World 召回结果，没有角色可见性裁决，不能直接进入角色
+    /// prompt。影子库必须先由 [`Self::sync_core_shadow_world_facts`] 建立。
+    #[cfg(feature = "core-shadow")]
+    pub fn search_core_shadow_world_facts(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<Vec<CoreShadowHit>> {
+        core_shadow::search(self, query, top_k)
     }
 
     fn ensure_host_payload_applied(&self) -> Result<()> {

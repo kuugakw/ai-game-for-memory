@@ -15,6 +15,9 @@ exclude = ["bridge"]
 [features]
 default = ["game"]
 game = []
+# 可选实验：把简单、无视角的世界事实同步到独立 agfm-core 工作区，仅用于宿主审计检索。
+# 不参与游戏召回、回合提交、存档或旧工作区迁移。
+core-shadow = ["game", "dep:agfm-core"]
 
 [workspace]
 members = ["bridge"]
@@ -30,6 +33,7 @@ name = "agfm"
 path = "src/main.rs"
 
 [dependencies]
+agfm-core = { version = "=0.11.2", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 fs4 = "1.1"

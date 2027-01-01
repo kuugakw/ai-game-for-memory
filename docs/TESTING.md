@@ -22,7 +22,7 @@ cargo run --locked --example game_cognition
 cargo package --locked
 ```
 
-已发布的 v0.8.1 为 **266** 项测试（63 个单元测试 + 202 个集成测试 + 1 个文档测试）；当前 main 新增自包含原子存档包、结构化事件角色 / 因果、嵌套信念 / 离散不确定度、引擎句柄及热点路径优化，未发布分支为 **304** 项（78 单元 + 225 集成 + 1 文档）。已发布的 v0.8.0 为 **257** 项（60 个单元测试 + 196 个集成测试 + 1 个文档测试），v0.7.0 当时为 233 项。当前集成覆盖：流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 游戏宿主绑定 v0.7 / 多人 NPC 扩展 v0.8 / 游戏原子存档包 / 游戏结构化事件 / 游戏嵌套信念 / 引擎句柄协议 / 架构边界 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归。覆盖包括：
+已发布的 v0.8.1 为 **266** 项测试（63 个单元测试 + 202 个集成测试 + 1 个文档测试）；当前 main 新增自包含原子存档包、结构化事件角色 / 因果、嵌套信念 / 离散不确定度、引擎句柄及热点路径优化，未发布分支为 **305** 项（78 单元 + 226 集成 + 1 文档）；另可选 `core-shadow` feature 增加 3 项真实 `agfm-core 0.11.2` 影子库集成测试，不包含在默认数字中。已发布的 v0.8.0 为 **257** 项（60 个单元测试 + 196 个集成测试 + 1 个文档测试），v0.7.0 当时为 233 项。当前集成覆盖：流水 / 归档 / 快照 / 上下文 / 知识检索与视角 / 知识有效期 / 生命周期 / 知识图谱 / Episode / 批量巩固 / 全量检查点 / 审计回归 / 时间与文件名回归 / 游戏接入层 / 游戏认知层 / 游戏认知审计回归 / 游戏认知 v0.5 / 游戏生活层 v0.6 / 游戏社会层 v0.7 / 游戏宿主绑定 v0.7 / 多人 NPC 扩展 v0.8 / 游戏原子存档包 / 游戏结构化事件 / 游戏嵌套信念 / 引擎句柄协议 / 架构边界 / 决策 / 行为 / 总控与体检 / CLI 端到端 / 故障注入回归 / 游戏派生知识证据审计。覆盖包括：
 
 - 供应链门禁：Actions 全部 pin 到 commit SHA；独立 `audit` job 用 rustsec/audit-check 检查 `Cargo.lock`（仅有 checks: write 额外权限），Dependabot 每周检查 Cargo 与 Actions；`SECURITY.md` 说明私有漏洞报告与发布验证边界。
 - 流水按小时滚动、重启恢复序号与 `dedup_id`、半行修复、坏行跳过与 `doctor` 报告；
@@ -67,6 +67,8 @@ cargo package --locked
 - 索引一致性回归：知识 `PerspectiveKey` 视角桶覆盖 scope / holder 规范化等价查找、元数据移动后的旧桶移除与新桶加入、重开重建、删除与清空；`DocIndex` 缓存的正文字词仍与现算 Jaccard 逐位一致且排除标签、分类。Episode 多作用域轻量排序回归对每个 scope 独立查询的命中逐 ID 比较 `f64::to_bits()` 分数，并覆盖空查询；该路径复用各作用域自己的 BM25 文档频率与平均长度，不改变公开 `search` 的 top_k、排序与 snippet。
 - 状态写失败回滚回归：提交门写失败会恢复 `commit_started=false` 且不触碰 Hub；最终提交写失败会恢复磁盘上已持久化的 `commit_started=true` pending、内存序列化字节不变，恢复路径后重试可提交且重开可见；`begin_turn` / `discard_turn` 写失败分别恢复 `pending=None` 与原 pending，已缓冲 Hub 操作不外泄。序列化缓冲区仅在内存复用并清空内容，不属于 `GameStateFile` 或磁盘格式。
 - 窄回滚快照回归：在已有半回合 pending 的状态下，让下一次 `remember` 的普通缓冲写失败，整份内存状态序列化字节必须与调用前相同、既有 pending 仍保留且未写入 Hub；让 `register_actor` 写失败，整份状态字节同样不变且新角色不可见。辅助路径仍经同一 `write_current_state` 预算、提交门与原子写，不改变正常成功的状态投影。
+- 派生知识证据审计：Episode 经 `Episode` 证据巩固进知识后再被撤回，审计必须报告 `derived_knowledge_source_inactive`；指向不存在事件的证据报告 `derived_knowledge_source_missing`；非 Episode 引用不误报。已提交与 pending Remember 都检查，但只读报告，不自动归档或改变召回。
+- 可选独立内核影子库（仅 `core-shadow`）：真实读取 pinned `agfm-core 0.11.2`；只镜像 Active、world、无 holder／perspective／uncertainty／有效期／外部向量的简单事实；重复同步 `unchanged`、已提交事实更新会 `updated`，排除的信念／私有／限时知识不进入内核检索；同步不改 `game/state.json`；pending 时拒绝同步与搜索；未同步前搜索不创建目录；已有旧 schema 的专用目标在调用内核前拒绝且残留字节不变。CI 的 Windows、Ubuntu 都单独运行该 feature 的测试与 Clippy。
 - lib 的游戏关系视图回归在 pending 同时含同 key delete + upsert 时断言 `effective_relationship` 仍返回 upsert（与 overlay / commit 投影一致），覆盖旧状态或内部损坏数据的防御性边界；正常写 API 不产生这种冲突。
 - 决策 6 种闸门与“理由长度不影响结论”、行为三态与审计日志；
 - 独占锁与释放、格式版本、总体统计、`clear_all` 事务及未提交回滚 / 已提交清理恢复、活跃写者时独立 doctor 的 `busy` 报告、损坏体检、重启恢复；

@@ -1383,6 +1383,45 @@ impl GameMemory {
                 memory_ids: stale_settlement_events,
             });
         }
+        // 知识正文不因证据事件撤回而自动改写；与观察 / 摘要 / 承诺一样先只读报告。
+        // 同时检查已提交文档与本回合待写入的 Remember，避免刚引用了失效事件的知识
+        // 在提交前蒙混通过；不自动归档或删文，处置仍由宿主显式决定。
+        let mut checked_episode_evidence = BTreeSet::new();
+        let mut inspect_derived_knowledge =
+            |doc_id: &str, evidence: &[crate::knowledge::Evidence]| {
+                for item in evidence.iter().filter(|item| item.kind == "episode") {
+                    if !checked_episode_evidence
+                        .insert((doc_id.to_string(), item.reference.clone()))
+                    {
+                        continue;
+                    }
+                    if corrections.contains_key(&item.reference) {
+                        issues.push(GameAuditIssue {
+                            code: "derived_knowledge_source_inactive".into(),
+                            message: "知识仍引用已撤回 / 更正的 Episode 作为证据；知识正文不会自动失效，请复核来源并显式修订或停用该知识。".into(),
+                            memory_ids: vec![doc_id.to_string(), item.reference.clone()],
+                        });
+                    } else if self.effective_episode_scope(&item.reference).is_none() {
+                        issues.push(GameAuditIssue {
+                            code: "derived_knowledge_source_missing".into(),
+                            message: "知识的 Episode 证据引用不存在；请补录来源或显式修订证据，不要把它当作仍可追溯的结论。".into(),
+                            memory_ids: vec![doc_id.to_string(), item.reference.clone()],
+                        });
+                    }
+                }
+            };
+        for doc in self.hub.list_knowledge(None) {
+            inspect_derived_knowledge(&doc.doc_id, &doc.evidence);
+        }
+        if let Some(pending) = &self.state.pending {
+            for operation in &pending.memory_ops {
+                if let PendingMemoryOp::Remember { request } = operation {
+                    if let Some(doc_id) = request.doc_id.as_deref() {
+                        inspect_derived_knowledge(doc_id, &request.evidence);
+                    }
+                }
+            }
+        }
         let mut corrected_relationship_events = Vec::new();
         for event in self.state.current.relationship_events.iter().chain(
             self.state
