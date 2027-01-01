@@ -99,10 +99,15 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     assert!(turn.contains("pub(super) struct TurnTransaction"));
     assert!(turn.contains("fn preflight_pending_knowledge"));
     assert!(turn.contains("self.hub.remember"));
-    assert!(turn.contains("self.write_state(&next)?"));
+    assert!(
+        turn.contains("self.write_state(&next)")
+            && turn.contains("self.write_current_state()"),
+        "commit still persists through GameMemory durability gates, including the in-place commit marker"
+    );
     assert!(game.contains("store: GameStateStore"));
     assert!(!game.contains("pub store: GameStateStore"));
     assert!(game.contains("self.store.write_state(state)"));
+    assert!(game.contains("self.store.write_current_state()"));
     assert!(
         !game.contains("fn encode_state"),
         "game-state serialization belongs to GameStateStore"
@@ -110,6 +115,7 @@ fn low_level_memory_layers_do_not_depend_upward_on_game_or_engine() {
     let store = source("src/game/store.rs");
     assert!(store.contains("pub struct GameStateStore"));
     assert!(store.contains("pub(super) fn write_state"));
+    assert!(store.contains("pub(super) fn write_current_state"));
     assert!(store.contains("pub(super) fn refresh_limits_after_recovery"));
     assert!(store.contains(
         "self.state.pending_maintenance.is_some() && state.pending_maintenance.is_some()"

@@ -31,14 +31,19 @@ impl<'a> TurnTransaction<'a> {
         validate_state(&self.state)?;
         if !pending.commit_started {
             self.preflight_pending_knowledge(&pending)?;
-            let mut started = self.state.clone();
-            started
+            self.state
                 .pending
                 .as_mut()
                 .expect("已确认 pending 存在")
                 .commit_started = true;
-            self.write_state(&started)?;
-            self.state = started;
+            if let Err(err) = self.write_current_state() {
+                self.state
+                    .pending
+                    .as_mut()
+                    .expect("已确认 pending 仍存在")
+                    .commit_started = false;
+                return Err(err);
+            }
         }
         let mut memory = Vec::with_capacity(pending.memory_ops.len());
         for (index, operation) in pending.memory_ops.iter().enumerate() {
@@ -85,6 +90,10 @@ impl<'a> TurnTransaction<'a> {
             }
         }
 
+        // 提交门已经持久化；暂时取出 pending 后再克隆，避免为最终快照复制整份
+        // 待应用数据。Hub 写入或最终落盘失败时把未经消费的原 pending 放回内存，
+        // 与磁盘上 commit_started 的状态保持一致。
+        let live_pending = self.state.pending.take().expect("已确认 pending 仍存在");
         let mut next = self.state.clone();
         let commitments_applied = pending.commitment_upserts.len();
         let relationships_applied =
@@ -113,8 +122,10 @@ impl<'a> TurnTransaction<'a> {
         next.current.continuity.apply_pending(applied);
         next.current.turn = pending.turn_id;
         next.current.game_time = pending.game_time;
-        next.pending = None;
-        self.write_state(&next)?;
+        if let Err(err) = self.write_state(&next) {
+            self.state.pending = Some(live_pending);
+            return Err(err);
+        }
         self.state = next;
         Ok(TurnCommitReport {
             turn: pending.turn_id,

@@ -223,6 +223,12 @@ impl GameMemory {
         self.store.write_state(state)
     }
 
+    /// 原地持久化当前状态；调用方仅在写盘失败时撤销此前可逆的小改动。
+    fn write_current_state(&mut self) -> Result<()> {
+        self.hub.ensure_usable()?;
+        self.store.write_current_state()
+    }
+
     /// 仅用于首次创建、旧 GAME_VERSION 升级与中断恢复收尾：这些写不增长新的用户输入，
     /// 必须能在新预算之外完成，否则旧 workspace 会卡在无法 open 的状态。
     fn write_state_unchecked(&self, state: &GameStateFile) -> Result<()> {
@@ -540,10 +546,11 @@ impl GameMemory {
             .turn
             .checked_add(1)
             .ok_or_else(|| MemoryError::Corrupt("回合号已耗尽".into()))?;
-        let mut next = self.state.clone();
-        next.pending = Some(PendingTurn::new(turn_id, game_time, util::now_timestamp()));
-        self.write_state(&next)?;
-        self.state = next;
+        self.state.pending = Some(PendingTurn::new(turn_id, game_time, util::now_timestamp()));
+        if let Err(err) = self.write_current_state() {
+            self.state.pending = None;
+            return Err(err);
+        }
         Ok(turn_id)
     }
 
@@ -581,10 +588,11 @@ impl GameMemory {
                     .into(),
             ));
         }
-        let mut next = self.state.clone();
-        next.pending = None;
-        self.write_state(&next)?;
-        self.state = next;
+        let pending = self.state.pending.take().expect("已确认 pending 存在");
+        if let Err(err) = self.write_current_state() {
+            self.state.pending = Some(pending);
+            return Err(err);
+        }
         Ok(true)
     }
 
@@ -1583,6 +1591,103 @@ mod tests {
         game.commit_turn().unwrap();
         drop(game);
         GameMemory::open(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn failed_commit_marker_write_restores_pending_and_retry_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(1).unwrap();
+        game.remember(RememberRequest::new("retryable marker fact", "world").doc_id("doc_retry"))
+            .unwrap();
+        let before = serde_json::to_vec(&game.state).unwrap();
+        let state_path = game.state_path.clone();
+        let blocker = state_path.with_file_name("marker-write-blocker");
+        fs::create_dir(&blocker).unwrap();
+        game.state_path = blocker;
+
+        assert!(game.commit_turn().is_err());
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), before);
+        assert!(!game.state.pending.as_ref().unwrap().commit_started);
+        assert!(game.hub.get_knowledge("doc_retry").is_none());
+
+        game.state_path = state_path;
+        let report = game.commit_turn().unwrap();
+        assert_eq!(report.memory.len(), 1);
+        assert!(game.state.pending.is_none());
+        assert!(game.hub.get_knowledge("doc_retry").is_some());
+        drop(game);
+        GameMemory::open(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn failed_final_commit_write_restores_persisted_pending_and_retry_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        game.begin_turn(1).unwrap();
+        game.remember(RememberRequest::new("retryable final fact", "world").doc_id("doc_retry"))
+            .unwrap();
+        let mut started = game.state.clone();
+        started.pending.as_mut().unwrap().commit_started = true;
+        game.write_state_unchecked(&started).unwrap();
+        game.state = started;
+        let before_memory = serde_json::to_vec(&game.state).unwrap();
+        let state_path = game.state_path.clone();
+        let before_disk = fs::read(&state_path).unwrap();
+        let blocker = state_path.with_file_name("final-write-blocker");
+        fs::create_dir(&blocker).unwrap();
+        game.state_path = blocker;
+
+        assert!(game.commit_turn().is_err());
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), before_memory);
+        let pending = game.state.pending.as_ref().unwrap();
+        assert!(pending.commit_started);
+        assert_eq!(pending.memory_ops.len(), 1);
+        assert_eq!(fs::read(&state_path).unwrap(), before_disk);
+        assert!(game.hub.get_knowledge("doc_retry").is_some());
+
+        game.state_path = state_path;
+        let report = game.commit_turn().unwrap();
+        assert_eq!(report.memory.len(), 1);
+        assert!(game.state.pending.is_none());
+        drop(game);
+        let reopened = GameMemory::open(dir.path()).unwrap();
+        assert!(reopened.hub.get_knowledge("doc_retry").is_some());
+    }
+
+    #[test]
+    fn failed_begin_or_discard_write_restores_pending_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = GameMemory::open(dir.path()).unwrap();
+        game.register_actor("alice", "Alice").unwrap();
+        let state_path = game.state_path.clone();
+        let blocker = state_path.with_file_name("turn-boundary-blocker");
+        fs::create_dir(&blocker).unwrap();
+        game.state_path = blocker;
+
+        assert!(game.begin_turn(1).is_err());
+        assert!(game.state.pending.is_none());
+        game.state_path = state_path;
+        assert_eq!(game.begin_turn(1).unwrap(), 1);
+        game.remember(RememberRequest::new("discardable fact", "world").doc_id("doc_discard"))
+            .unwrap();
+        let before = serde_json::to_vec(&game.state).unwrap();
+
+        let state_path = game.state_path.clone();
+        game.state_path = state_path.with_file_name("turn-boundary-blocker");
+        assert!(game.discard_turn().is_err());
+        assert_eq!(serde_json::to_vec(&game.state).unwrap(), before);
+        assert!(game.state.pending.is_some());
+        game.state_path = state_path;
+        assert!(game.discard_turn().unwrap());
+        assert!(game.state.pending.is_none());
+        assert!(game.hub.get_knowledge("doc_discard").is_none());
+        drop(game);
+        let reopened = GameMemory::open(dir.path()).unwrap();
+        assert!(reopened.state.pending.is_none());
+        assert!(reopened.hub.get_knowledge("doc_discard").is_none());
     }
 
     #[test]
