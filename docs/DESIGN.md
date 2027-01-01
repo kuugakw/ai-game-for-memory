@@ -650,7 +650,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   发现 `game/state.json` 时在加载或修改前以 `Config` 拒绝接管；只有包内 `with_config_for_game` 供
   `GameMemory` 使用，从入口上避免普通 Hub 清理 / 恢复游戏工作区的核心半边真相。`doctor` 目前只诊断 Hub
   数据；已经手工以普通 Hub 改写的旧工作区不在检测范围。合法 game pending 在 open 时保留，需显式
-  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3、v0.7 为 4，当前未发布版本为
+  commit/discard（若 commit_started 只能提交到成功）。`GAME_VERSION` v0.5 为 3、v0.7 为 4，当前（v0.8.2）版本为
   `GAME_VERSION = 5`；旧 v1 / v2 / v3 / v4 状态缺新字段按 empty / 默认步骤加载后写回 v5；
   Hub 的 `SCHEMA_VERSION = 3`；重开时校验 current / 保存槽并把 pending
   投影为提交后快照再校验（观察置信度 / 摘要证据 / 状态 / 读者 / 有效替代 / 修订历史 / 历史时间 / 使用与反馈 /
@@ -750,7 +750,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   commit / save 仍是整状态与全量 checkpoint。探针只验证相对趋势和回归对照，不替代目标
   硬件上的容量规划；真正超大规模需要分片 / 增量存储，超出当前本地单写者设计。
 
-### 3.15.5 v0.8.1 后（未发布）：自包含原子存档包
+### 3.15.5 v0.8.2：自包含原子存档包
 
 - **为什么不把宿主字节写进 `state.json`**：宿主世界可能远大于记忆状态，而且每
   `commit_turn` 都重写整张表会让保存成本进入热路径。`save_game_bundle` 把原始字节作为
@@ -788,7 +788,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   内存峰值，不假装它是恶意输入隔离。该协议只保证一个工作区内已复制负载与记忆槽的可见
   一致性和摘要核验，不是跨目录文件系统的通用分布式事务。
 
-### 3.15.6 v0.8.1 后（未发布）：结构化事件角色与直接因果
+### 3.15.6 v0.8.2：结构化事件角色与直接因果
 
 - **强类型但不强迫**：`EpisodeRole` 是有限的常用角色枚举（Actor / Patient / Target /
   Beneficiary / Witness），`EpisodeParticipantRole` 是参与者 ID + 角色；不与自由文本摘要或
@@ -818,7 +818,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
   过滤，无倒排索引。代价是一次全表回执 / 事件扫描与克隆，面向任务分支的少量事件查询，
   不冒充大型因果图数据库或自动叙事理解。
 
-### 3.15.7 v0.8.1 后（未发布）：引擎无关安全句柄与长回合保留基准
+### 3.15.7 v0.8.2：引擎无关安全句柄与长回合保留基准
 
 - **边界选择**：核心和独立 bridge 包都保持安全 Rust，不引入 `unsafe` / cdylib，也不复制业务逻辑。`EngineMemory` 位于单向依赖核心的 `agfm-engine-bridge`，不占核心发布包或依赖图；宿主语言桥（C# / C++ / GDScript 等）把版本化 JSON 请求转交 `execute_json`，Rust 可调用类型化 `execute`。这是可嵌入的命令句柄协议，不是目标引擎插件，不声称已提供 C ABI、内部线程安全或异步消息泵。
 - **统一错误、命令与版本边界**：`EngineCommand` 内部标签 `op`（snake_case），`EngineReply` 内部标签 `kind`；所有响应包为 `protocol_version + ok + Option<result> + Option<error>`。线协议当前为 `ENGINE_PROTOCOL_VERSION = 1`；外部请求必须带同值 `protocol_version`，`encode_command` 是规范编码器。缺失字段为 `invalid_command`、其他版本为 `unsupported_protocol_version`，都在反序列化 / 执行业务命令前拒绝；错误响应也回报当前版本，解析器核验它。`EngineError.code` 稳定映射 `MemoryError`，`message` 仅日志。坏 JSON / 未知命令 / 缺参数都变成 `invalid_command`，未提交失败不会由适配层偷偷提交或丢弃；类型化方法返回 `Result<_, EngineError>` 且不经过线格式。协议只镜像闭环所需操作，高级 API 仍以原生 Rust 为准。
@@ -830,7 +830,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 - `MemoryError`：`Io / Json / Config / InvalidInput / Locked / NotFound / Corrupt / UnsupportedFormat`；
 - 读路径对坏行宽容（可用性），体检对坏行严格（可诊断性）；两者配合而不是互相替代；
 - `meta.json` 必须匹配 `format` 且含合法整数 `schema_version`；大于当前支持值直接拒绝打开（不拿旧规则写新格式），
-  缺失或类型错误按 `Corrupt` 拒绝。当前未发布为版本 3：v0.2.0 的版本 2 增加 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints；v3 防止旧二进制重写 Episode 时静默丢失结构化角色 / 因果字段。版本 1 / 2 仍可打开，所有 Store
+  缺失或类型错误按 `Corrupt` 拒绝。当前（v0.8.2）为版本 3：v0.2.0 的版本 2 增加 episodes、relations 概念图、知识视角、生命周期字段与 checkpoints；v3 防止旧二进制重写 Episode 时静默丢失结构化角色 / 因果字段。版本 1 / 2 仍可打开，所有 Store
   成功加载后把标记原子升级为 3，此后不支持版本 3 的旧二进制会拒绝打开，避免它忽略事件层 / 因果字段或用旧的
   `clear_all` 漏删事件；
 - `diagnose_workspace(path)` 是独立只读的体检入口：不构造 `MemoryHub`、不取独占锁、不创建目录或文件。
@@ -888,7 +888,7 @@ DSH 插件已经因此把决策逻辑改成：**声称不可逆就拒绝；声�
 | 长文档切块、渐进披露、缓存 | 为万级知识库优化 | v0.1 全量内存索引 + 摘要片段；无 LRU / chunk 评分 |
 | 重要性 + TTL + 使用追踪 | 插件面板 / 自动流程驱动 | 部分实现：`importance`、`pinned`、显式强化、按游戏时间计算的衰减、知识过期与不破坏性软归档；不按真实时间 TTL 自动调度，不自动推断重要度，不自动摘要 / 巩固，也不把重要度混入 BM25 打分 |
 | 知识关系图 | 概念 + 8 种关系 + 多跳 | 显式概念节点与知识引用；保留插件的关系类型思想但 `kind` 由宿主自定义，边带权重；做有界、带每跳衰减与路径解释的最佳分数联想，不自动抽边 / 不做图推理 / 向量图检索 |
-| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权未做；有限嵌套 perspective / uncertainty 只是未发布的显式归属与语气标签，不是自动认知推理或校准概率 |
+| 对话隔离 / 共享 / ACL | 插件核心场景 | 知识有 `scope / holder` + `KnowledgeView` 联合候选视角，Episode 有 scope；两者都是宿主负责的标签 / 过滤，不是权限系统。硬隔离仍可用独立 workspace；身份认证、授权未做；有限嵌套 perspective / uncertainty 只是 v0.8.2 引入的显式归属与语气标签，不是自动认知推理或校准概率 |
 | 面板 / MCP / HTTP / SQLite / 本地模型 / 同步 / 修复 | DSH 平台能力 | 全部不做 |
 | 细节经验 | 大小写文件名冲突、索引去重、标签 / 分类入索引、内容归一化、删除不留幽灵命中、路径脱敏、原子写、锁、体检、“模型自述”测试 | 全部吸收并写入测试 |
 

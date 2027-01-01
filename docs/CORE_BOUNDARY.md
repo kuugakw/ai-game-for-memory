@@ -16,7 +16,7 @@
 ## 对比基线
 
 - 通用内核：本地 `D:\ai\工作区\agfm-core`，`agfm-core 0.11.2`。对照时 `main` / `origin/main` 为 `aa52122`，已正式发布，磁盘 schema **7**，线协议 **v10**。
-- 游戏仓库：本仓库 `ai-game-for-memory`，Cargo 版本仍为已发布的 `0.8.1`；对照基线为 `fe4860a`。近期游戏写路径优化在未发布 `main` 上，未改版本或发布。
+- 游戏仓库：本仓库 `ai-game-for-memory`；做这次对照时为 `fe4860a`、已发布版本 `0.8.1`，当时写路径优化尚未发布。这些基线差异后来随 [v0.8.2](release-notes-v0.8.2.md) 发布，本文其余字段差异仍是后续选择性复用的依据。
 - 对照基线时本仓库 [Cargo.toml](../Cargo.toml) 与 `Cargo.lock` 没有 `agfm-core`；[bridge/Cargo.toml](../bridge/Cargo.toml) 只依赖本仓库。后续可选 `core-shadow` feature 已真实依赖 `=0.11.2`，但默认不编译，且只复制经过严格筛选的简单世界事实，见 [影子库](CORE_SHADOW.md)。
 - 本仓库内嵌实现使用 `FORMAT_NAME = "ai-game-for-memory"`、`SCHEMA_VERSION = 3`；`agfm-core 0.11.2` 使用 `FORMAT_NAME = "agfm-core"`、`SCHEMA_VERSION = 7`。两者不是同一磁盘格式。
 

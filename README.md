@@ -3,7 +3,7 @@
 [![tests](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml/badge.svg)](https://github.com/kuugakw/ai-game-for-memory/actions/workflows/tests.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85.1%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-0.8.1-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.8.1)
+[![Release](https://img.shields.io/badge/release-0.8.2-blue.svg)](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.8.2)
 [![crates.io](https://img.shields.io/crates/v/ai-game-for-memory.svg)](https://crates.io/crates/ai-game-for-memory)
 
 > 给**本地 / 离线 AI 应用与游戏**用的分层记忆引擎：纯 Rust、JSON / JSONL 文件、无数据库、无网络依赖。
@@ -12,7 +12,7 @@
 
 **仓库**：<https://github.com/kuugakw/ai-game-for-memory> · **crate**：`ai-game-for-memory` · **库导入名**：`ai_game_for_memory` · **命令行**：`agfm`
 
-当前版本 **0.8.1**：[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.8.1) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.8.1) · [更新记录](CHANGELOG.md)
+当前版本 **0.8.2**：[GitHub Release](https://github.com/kuugakw/ai-game-for-memory/releases/tag/v0.8.2) · [crates.io](https://crates.io/crates/ai-game-for-memory/0.8.2) · [更新记录](CHANGELOG.md)
 
 ## 它是什么
 
@@ -35,9 +35,9 @@ MemoryHub — Rust 库 / agfm CLI
 
 ```toml
 [dependencies]
-ai-game-for-memory = "0.8.1"
+ai-game-for-memory = "0.8.2"
 # 仅使用通用 MemoryHub、不启用 GameMemory 时：
-# ai-game-for-memory = { version = "0.8.1", default-features = false }
+# ai-game-for-memory = { version = "0.8.2", default-features = false }
 ```
 
 默认 feature `game` 提供完整 SDK（含 `GameMemory`、回合与游戏存档）；`default-features = false` 会从编译、公开 API 和文档中移除游戏层，只保留通用记忆核心与 `agfm` 核心 CLI。该开关是同一发布包内的可选编译边界，不代表两个独立版本化的 crate。
@@ -63,7 +63,7 @@ cargo run --example game_memory   # 角色可见性 → 模型上下文 → 存�
 cargo run --example game_cognition # 观察来源 → 触发召回 → 章节摘要 → 关系史 → 计划提醒 → 幂等事件
 ```
 
-也可以安装命令行：`cargo install ai-game-for-memory --version 0.8.1 --locked`，用 `agfm --help` 查看全部命令。
+也可以安装命令行：`cargo install ai-game-for-memory --version 0.8.2 --locked`，用 `agfm --help` 查看全部命令。
 
 ## 能力概览
 

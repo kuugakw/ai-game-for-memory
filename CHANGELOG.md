@@ -1,7 +1,8 @@
 # 更新记录
 
-## 未发布
+## 0.8.2 — 2027-01-01 · 游戏认知与存档能力、选择性独立内核原型、性能与结构收整
 
+- **发布验证**：Windows MSVC 与 WSL Debian、Rust 1.85.1 下完成正式版门禁；默认 feature 工作区 **305 项**（78 单元 + 226 集成 + 1 文档），开启 `core-shadow` 为 **308 项**（额外 3 项真实 `agfm-core 0.11.2` 集成测试），核心-only 为 **51 项** lib 测试；fmt、clippy、rustdoc、10 个示例、`cargo package --locked` 与 crates.io publish dry-run 通过。完整说明、兼容性与升级须知见 [v0.8.2 发布说明](docs/release-notes-v0.8.2.md)。
 - **游戏派生知识证据审计（只读）**：`audit_game_memory` 现在检查已提交知识与本回合 pending `Remember` 的 `kind="episode"` 证据。引用已经撤回／更正的事件报告 `derived_knowledge_source_inactive`；引用不存在且没有更正记录的报告 `derived_knowledge_source_missing`；非 Episode 证据与其他既有审计项不变。借鉴独立内核“派生知识证据失效”的问题意识，但读取游戏自己的更正账本与有效事件投影；不自动软归档、删文或改变召回。新增默认集成测试，工作区默认门禁 **305 项**。
 - **可选 `core-shadow`：真实依赖 `agfm-core 0.11.2` 的最小影子库原型**：feature 默认关闭，开启后才编译 crates.io pinned 依赖；旧内嵌内核、默认依赖树、磁盘格式、游戏回合、召回、存档与桥接不切换。`sync_core_shadow_world_facts` 只复制已提交、Active、world、无 holder／perspective／uncertainty／有效期／外部向量的简单事实到独立 `game/core-shadow` workspace，记录派生清单并按 doc_id 幂等更新／移除；`search_core_shadow_world_facts` 由真实内核做 BM25，仅作宿主审计，不是 Character／World 召回。目标必须是专用真实目录或空目录，已有旧格式／旧游戏标记、非 `agfm-core` schema 7 在调用内核前拒绝；pending／维护／读档／待宿主确认时 fail-closed，搜索不自动建库。新增 3 项 feature 集成测试（筛选、幂等更新、pending 拒绝、旧目标零污染、不改游戏状态），CI 两平台运行该 feature 测试与 Clippy；默认测试数不计这 3 项。边界、启用方式与后续候选见 [CORE_SHADOW.md](docs/CORE_SHADOW.md)。
 

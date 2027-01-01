@@ -110,7 +110,7 @@ assert_eq!(report.branch, "what-if");
   表示“这些作用域内的客观事实，加上 Alice 的信念”。`scopes([])` / `holders([])` 分别是不限制作用域 /
   不限制持有者；`.facts()` 表示 `holder=None`，`.holder(name)` 表示 `Some(name)`。作用域和持有者按
   NFKC + 小写 + 压缩空白比较。
-- **未发布的嵌套信念与离散不确定度**：`RememberRequest::perspective(["alice", "bob"])`（或 `KnowledgeUpdate::perspective`）保存外 → 内的归属链，最多 `MAX_BELIEF_NESTING = 8` 层；`holder` 恒为最外层，单层链与普通 `holder` 等价，内层角色不获得读取权。`uncertainty(BeliefUncertainty::{Speculative, Uncertain, Probable, Confident})` 只是宿主声明的秩序标签，不改数值 `confidence`、不参与排名、不是概率。`KnowledgeView::perspective([..])` 按完整链精确过滤（与 holders 为 AND）；`RecallOptions::belief_perspective([..])` 只在原 scope / holder 可见性内继续收窄，`SearchHit` 携带 `perspective / uncertainty`。长 1/2/3… 层与旧 holder 卡片是不同槽位，链进入冲突、自动 ID 与更新校验；旧 JSON 两字段缺省为空，`SCHEMA_VERSION=3` 拒绝旧二进制丢字段。
+- **v0.8.2 的嵌套信念与离散不确定度**：`RememberRequest::perspective(["alice", "bob"])`（或 `KnowledgeUpdate::perspective`）保存外 → 内的归属链，最多 `MAX_BELIEF_NESTING = 8` 层；`holder` 恒为最外层，单层链与普通 `holder` 等价，内层角色不获得读取权。`uncertainty(BeliefUncertainty::{Speculative, Uncertain, Probable, Confident})` 只是宿主声明的秩序标签，不改数值 `confidence`、不参与排名、不是概率。`KnowledgeView::perspective([..])` 按完整链精确过滤（与 holders 为 AND）；`RecallOptions::belief_perspective([..])` 只在原 scope / holder 可见性内继续收窄，`SearchHit` 携带 `perspective / uncertainty`。长 1/2/3… 层与旧 holder 卡片是不同槽位，链进入冲突、自动 ID 与更新校验；旧 JSON 两字段缺省为空，`SCHEMA_VERSION=3` 拒绝旧二进制丢字段。
 
 ```rust
 use ai_game_for_memory::{KnowledgeView, SearchOptions};
@@ -242,7 +242,7 @@ hub.remember_from_episode(
 - **字段**：`game_time`、`summary` 必填；`kind` 默认 `event`、`scope` 默认 `world`、
   `importance` 默认 3 且只接受 `1..=5`；可选 `participants / location / tags / source / details`；
   `recorded_at` 是实际保存时间，与游戏内时间分开。`participants` / `tags` 会 trim 并在规范化后去重。
-- **未发布的结构化事件扩展**：可选 `participant_roles` 用 `EpisodeRole::{Actor, Patient, Target, Beneficiary, Witness}` 标注“谁担任什么角色”，`.role(participant, role)` 自动并入普通参与者；可选 `caused_by` 保存直接前置 Episode ID，游戏层写入要求已存在或本回合更早缓冲，拒绝空 / 重复 / 自引用 / 未知前置。`EpisodeSearchOptions::role(participant, role)` 做精确角色过滤，命中与 `recall_for` 原样携带字段。`GameMemory::episode_causality` 返回直接前置与反向结果（含 pending；旧版仅有回执父边时读时回退，不改写旧事件文件）。这些字段缺省为空、旧 Episode 兼容，不参与 BM25 加分，不做因果推断 / 传递闭包。
+- **v0.8.2 的结构化事件扩展**：可选 `participant_roles` 用 `EpisodeRole::{Actor, Patient, Target, Beneficiary, Witness}` 标注“谁担任什么角色”，`.role(participant, role)` 自动并入普通参与者；可选 `caused_by` 保存直接前置 Episode ID，游戏层写入要求已存在或本回合更早缓冲，拒绝空 / 重复 / 自引用 / 未知前置。`EpisodeSearchOptions::role(participant, role)` 做精确角色过滤，命中与 `recall_for` 原样携带字段。`GameMemory::episode_causality` 返回直接前置与反向结果（含 pending；旧版仅有回执父边时读时回退，不改写旧事件文件）。这些字段缺省为空、旧 Episode 兼容，不参与 BM25 加分，不做因果推断 / 传递闭包。
 - **记录**：`record_episode` 原子写 `episodes/<stem>_<hash>.json`，成功后才进入索引；默认 ID
   `ep_<16hex>`，也可传 `episode_id`。事件只追加，重复显式 ID 返回 `InvalidInput`；
   若目标文件存在但加载失败，返回 `Corrupt` 拒绝覆盖，保留取证机会。
@@ -390,7 +390,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **触发幂等 / 使用反馈**：`TriggerRecallRequest::id` 对 actor + trigger + cue + due_window + options 幂等，同键重放不增加使用计数、异请求拒绝；`TriggeredRecall` 有 `trigger_id / replayed`。`record_memory_feedback(Used/Ignored)` 与 `MemoryUsage.{used_count,ignored_count}` 区分“被返回”和“实际用到”；强度含反馈权重，不再只是 ln(召回次数) × 时间衰减。
 - **证据化承诺 / 知情人**：`settle_commitment` 对 Fulfilled / Broken 强制 Episode 证据、原因与历史证据字段；`CommitmentRequest.known_to` 控制 Character 下的读者。`audit_game_memory` 只读提示 world 事实未转信念、孤立观察、过期 Open 承诺、无证据结算、`settlement_evidence_corrected`、`derived_observation_source_inactive`、`summary_evidence_unavailable_to_reader`、`relationship_evidence_corrected`、幽灵替代事件等。
 - **角色级遗忘**：`forget_memory_for_actor / restore_memory_for_actor / actor_suppressions` 按角色隐藏 / 恢复记忆，不删共享存储；v0.5 是显式遗忘，仍不自动按阈值后台归档。
-- **GAME_VERSION=4（v0.7）**：v1 / v2 / v3 旧状态自动加载缺省字段并写回 v4；摘要历史、更正、触发回执、遗忘结果 / 反馈、公开 / 私下关系、阵营声望、地点图、转述来源、保存槽宿主存档引用都随 commit / discard / save / load。自动遗忘策略参数只是调用参数，不持久化；持久化的是 apply 产生的 suppression。中断读档自动恢复报告用 `take_recovery_report()` 取走；`HostStateRef` 本身只做显式绑定核对。新增的 `save_game_bundle / load_game_bundle / host_payload / pending_host_payload / acknowledge_host_applied` 可把宿主真实状态字节按 SHA-256 内容寻址存为自包含存档包，并随存档槽原子发布、核验后读回，宿主确认应用前持久阻止其他变更；旧的 `save_game_with_host_state` 仍不读取或复制外部宿主文件。为保护新私有来源与待应用字段，当前未发布 `GAME_VERSION` 升为 5，v1-v4 自动迁移，旧二进制拒绝 v5。详细信息见 [游戏接入层](GAME_MEMORY.md)。
+- **GAME_VERSION=4（v0.7）**：v1 / v2 / v3 旧状态自动加载缺省字段并写回 v4；摘要历史、更正、触发回执、遗忘结果 / 反馈、公开 / 私下关系、阵营声望、地点图、转述来源、保存槽宿主存档引用都随 commit / discard / save / load。自动遗忘策略参数只是调用参数，不持久化；持久化的是 apply 产生的 suppression。中断读档自动恢复报告用 `take_recovery_report()` 取走；`HostStateRef` 本身只做显式绑定核对。新增的 `save_game_bundle / load_game_bundle / host_payload / pending_host_payload / acknowledge_host_applied` 可把宿主真实状态字节按 SHA-256 内容寻址存为自包含存档包，并随存档槽原子发布、核验后读回，宿主确认应用前持久阻止其他变更；旧的 `save_game_with_host_state` 仍不读取或复制外部宿主文件。为保护新私有来源与待应用字段，当前 v0.8.2 的 `GAME_VERSION` 升为 5，v1-v4 自动迁移，旧二进制拒绝 v5。详细信息见 [游戏接入层](GAME_MEMORY.md)。
 - **v0.8 的资源边界**：`GameMemory` 写回前检查完整状态不超过 `MAX_GAME_STATE_BYTES`（32 MiB）、pending 变化条目不超过 `MAX_PENDING_GAME_MUTATIONS`（1024）；超限返回 `InvalidInput`。这是对模型驱动缓冲写放大的总预算，不是单字段配额或 Hub 直接层的通用限制。
 - **v0.8 多 NPC 扩展**：`recall_for` / 触发提醒 / 反馈 / 遗忘预览 / 观察查重均按目标角色构造有效集合，不再深拷贝全局成对关系与所有观察；但部分过滤仍遍历全表，不是索引 / 复杂度降阶。新增原子批量 `trigger_recalls` / `observe_many`（每批 ≤ `MAX_GAME_BATCH_REQUESTS = 256`），全部成功只写盘一次、失败恢复整批前内存；单 NPC 继续使用原单次 API 即可。
 
@@ -403,7 +403,7 @@ hub.retire_behavior("handle_timeout")?;     // → retired
 - **幂等事件 / 确定性**：`ingest_event(EventIngestRequest)` 按调用方 idempotency_key + Episode 原始请求 SHA-256 + 规范化 source_event_id / parent_event_ids / sequence 去重，四项任一不同都拒绝；同键同请求（pending 或 committed）重放返回 EventReceipt，支持已存在或本回合先前父事件。`event_receipts / event_receipt_for_episode` 可查；同分 / 同游戏时间按 sequence 降序。自动 ID 由域 + turn + game_time + nonce 的 SHA-256 确定生成，便于重放。重开既校验已提交快照也把 pending 投影后校验，损坏记录不能经 commit 洗成已提交。完整说明见 [游戏接入层](GAME_MEMORY.md)，示例见 `examples/game_cognition.rs`。
 - **边界（v0.4 兼容说明）**：观察 / 摘要 / 原因 / 步骤全部是宿主或 GM 写入，不自动感知、抽事实、判谎、生成循环计划或改态度；v0.4 当时游戏关系只有三维有向数值、无阵营 / 声望图，当前 v0.6 / v0.7 能力见 14a；`game/state.json` 不属 Hub doctor / clear_all，随 GameMemory 保存槽回滚；历史 / 使用记录没有自动压缩配额。
 
-### 15. 引擎无关句柄与长回合保留基准（未发布）
+### 15. 引擎无关句柄与长回合保留基准（v0.8.2）
 
 - **句柄协议**：独立 workspace 包 `agfm-engine-bridge`（lib `agfm_engine_bridge`）提供引擎类型，核心包不反向依赖。`EngineMemory::open` 独占工作区；`execute(EngineCommand)` 类型化调用，`execute_json` 收发内部 `op` 标签命令和统一 `{protocol_version:1,ok,result?,error?}` 信封。跨语言请求必须由 `encode_command` 或桥接层显式携带 `protocol_version: 1`；缺失 `invalid_command`，其他版本 `unsupported_protocol_version`，响应也必带版本。覆盖注册角色、开回合、知识 / 嵌套信念、Episode、幂等事件、因果邻接、角色召回、提交 / 丢弃、状态，以及 `save / load / pending_host_payload` 的同一原子宿主存档栅栏。确认必须带完整 `expected HostStateRef`，过期／不同代确认是 `invalid_input`，不能解除新恢复；无待应用时幂等重放成功。严格信封解析只对成功返回 result。错误码稳定、消息仅诊断；坏 JSON 也返回 `invalid_command`，不退出宿主。字节字段在 JSON 中是数字数组。无 C ABI、内部锁、异步调度或第二轮业务语义，桥接层与调用线程由引擎负责。
 - **长回合基准**：`cargo run --release --example retention_benchmark -- 720 42` 用固定 seed 运行确定性知识 / Episode / 嵌套归因写入、周期性 Character 模式召回检查与至少两次重开（半程一次 + 最终关闭重开后再检查）。三类最早锚点都经 Alice 的默认可见性（最早 Episode 有 Witnessed 观察），报告命中、样本延迟与工作区字节；任一锚点未命中或重开次数不足非零退出。它检查保留而非统计显著性、通用吞吐或 SLA，不能代替目标引擎上的性能验收。
